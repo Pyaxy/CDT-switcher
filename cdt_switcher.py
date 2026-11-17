@@ -4,7 +4,7 @@
 # ===== Section 0: 常量 / 异常 / 日志 =====
 from __future__ import annotations
 
-import copy, fcntl, json, logging, math, os, queue, re, signal, socket, sqlite3, sys, threading, time
+import copy, fcntl, inspect, json, logging, math, os, queue, re, signal, socket, sqlite3, sys, threading, time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -15,6 +15,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests, yaml
 import billing_query as billing
+from status_page import parse_listen_address, start_status_server
+from status_snapshot import StatusSnapshotStore, build_snapshot
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from alibabacloud_tea_openapi.client import Client as OpenApiClient
@@ -214,6 +216,12 @@ class BillingCfg:
 
 
 @dataclass
+class StatusPageCfg:
+    enabled: bool = False
+    listen: str = "127.0.0.1:8788"
+
+
+@dataclass
 class SchedulingCfg:
     strategy: str = "balanced"
 
@@ -244,6 +252,7 @@ class Config:
     th: Thresholds
     billing: BillingCfg = field(default_factory=BillingCfg)
     scheduling: SchedulingCfg = field(default_factory=SchedulingCfg)
+    status_page: StatusPageCfg = field(default_factory=StatusPageCfg)
 
 
 # 环境变量 → Thresholds 字段（存在即覆盖，类型转换失败则告警忽略）
@@ -461,8 +470,13 @@ def load_config(path: str = "config.yaml") -> Config:
     strategy = scheduling_raw.get("strategy", "balanced")
     if strategy not in ("balanced", "priority"):
         raise ValueError("scheduling.strategy 必须是 balanced 或 priority")
+    page_raw = data.get("status_page", {})
+    if not isinstance(page_raw, dict) or type(page_raw.get("enabled", False)) is not bool:
+        raise ValueError("status_page 必须是对象，enabled 必须为布尔值")
+    page_cfg = StatusPageCfg(**{k: page_raw[k] for k in ("enabled", "listen") if k in page_raw})
+    parse_listen_address(page_cfg.listen)
     return Config(accounts=accounts, tg=tg, th=th, billing=bill_cfg,
-                  scheduling=SchedulingCfg(strategy=strategy))
+                  scheduling=SchedulingCfg(strategy=strategy), status_page=page_cfg)
 
 
 # ===== Section 2: 阿里云账号客户端 =====
@@ -816,6 +830,23 @@ class StateStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)"
             )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS tg_outbox ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "recipient INTEGER NOT NULL, "
+                "text TEXT NOT NULL, "
+                "status TEXT NOT NULL DEFAULT 'pending', "
+                "attempts INTEGER NOT NULL DEFAULT 0, "
+                "due_at REAL NOT NULL, "
+                "created_at REAL NOT NULL, "
+                "expires_at REAL NOT NULL, "
+                "updated_at REAL NOT NULL, "
+                "last_error TEXT NOT NULL DEFAULT '')"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tg_outbox_status_due "
+                "ON tg_outbox(status, due_at, id)"
+            )
             self._conn.commit()
 
     def add_runtime(self, account: str, seconds: int) -> None:
@@ -956,14 +987,154 @@ class StateStore:
             ).fetchall()
         return [(ts, kind, msg) for ts, kind, msg in rows]
 
+    DEFAULT_OUTBOX_RETENTION_SEC = 7 * 24 * 3600
+
+    def enqueue_tg_outbox(self, recipient: int, text: str, due_at: float,
+                          created_at: float, expires_at: float,
+                          max_pending: Optional[int] = None) -> bool:
+        """持久化待发 TG 消息；先清理已过期 pending 再检查上限。"""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tg_outbox SET status = 'dead', updated_at = ?, "
+                "last_error = CASE WHEN last_error = '' THEN 'expired' "
+                "ELSE 'expired (' || last_error || ')' END "
+                "WHERE status = 'pending' AND expires_at <= ?",
+                (float(created_at), float(created_at)),
+            )
+            if max_pending is not None:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM tg_outbox WHERE status = 'pending'"
+                ).fetchone()
+                if row and row[0] >= max_pending:
+                    self._conn.commit()
+                    return False
+            self._conn.execute(
+                "INSERT INTO tg_outbox "
+                "(recipient, text, status, attempts, due_at, created_at, expires_at, updated_at, last_error) "
+                "VALUES (?, ?, 'pending', 0, ?, ?, ?, ?, '')",
+                (int(recipient), text, float(due_at), float(created_at),
+                 float(expires_at), float(created_at)),
+            )
+            self._conn.commit()
+            return True
+
+    def drop_tg_outbox_for_unlisted(self, allowed_chat_ids) -> int:
+        """删除已从配置移除的接收者待发消息。"""
+        allowed = sorted({int(cid) for cid in allowed_chat_ids})
+        with self._lock:
+            if not allowed:
+                cur = self._conn.execute("DELETE FROM tg_outbox WHERE status = 'pending'")
+            else:
+                placeholders = ",".join("?" for _ in allowed)
+                cur = self._conn.execute(
+                    f"DELETE FROM tg_outbox WHERE status = 'pending' "
+                    f"AND recipient NOT IN ({placeholders})",
+                    allowed,
+                )
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
+    def expire_tg_outbox(self, now: Optional[float] = None) -> int:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE tg_outbox SET status = 'dead', updated_at = ?, "
+                "last_error = CASE WHEN last_error = '' THEN 'expired' "
+                "ELSE 'expired (' || last_error || ')' END "
+                "WHERE status = 'pending' AND expires_at <= ?",
+                (ts, ts),
+            )
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
+    def has_pending_tg_outbox(self) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM tg_outbox WHERE status = 'pending' LIMIT 1"
+            ).fetchone()
+        return row is not None
+
+    def next_tg_outbox_item(self, now: Optional[float] = None) -> tuple[
+        Optional[tuple[int, int, str, int, float]], Optional[float]
+    ]:
+        """返回 (到期单条消息, 下次唤醒时间)；不持有任何锁返回给调用方。"""
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, recipient, text, attempts, expires_at "
+                "FROM tg_outbox "
+                "WHERE status = 'pending' AND due_at <= ? "
+                "ORDER BY due_at ASC, id ASC LIMIT 1",
+                (ts,),
+            ).fetchone()
+            if row is not None:
+                return (int(row[0]), int(row[1]), str(row[2]), int(row[3]), float(row[4])), None
+            wake = self._conn.execute(
+                "SELECT MIN(CASE WHEN due_at < expires_at THEN due_at ELSE expires_at END) "
+                "FROM tg_outbox WHERE status = 'pending'"
+            ).fetchone()
+        next_wake_at = float(wake[0]) if wake and wake[0] is not None else None
+        return None, next_wake_at
+
+    def mark_tg_outbox_sent(self, msg_id: int, now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tg_outbox SET status = 'sent', attempts = attempts + 1, "
+                "updated_at = ?, last_error = '' WHERE id = ?",
+                (ts, int(msg_id)),
+            )
+            self._conn.commit()
+
+    def reschedule_tg_outbox(self, msg_id: int, due_at: float, reason: str,
+                             now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tg_outbox SET attempts = attempts + 1, due_at = ?, "
+                "updated_at = ?, last_error = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (float(due_at), ts, str(reason), int(msg_id)),
+            )
+            self._conn.commit()
+
+    def mark_tg_outbox_dead(self, msg_id: int, reason: str,
+                            now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tg_outbox SET status = 'dead', attempts = attempts + 1, "
+                "updated_at = ?, last_error = ? WHERE id = ?",
+                (ts, str(reason), int(msg_id)),
+            )
+            self._conn.commit()
+
+    def delete_tg_outbox(self, msg_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM tg_outbox WHERE id = ?", (int(msg_id),))
+            self._conn.commit()
+
+    def cleanup_tg_outbox(self, retention_sec: float = DEFAULT_OUTBOX_RETENTION_SEC,
+                          now: Optional[float] = None) -> int:
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - max(0.0, float(retention_sec))
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tg_outbox WHERE status IN ('sent', 'dead') AND updated_at <= ?",
+                (cutoff,),
+            )
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
     def cleanup_history(self, traffic_days: int, event_days: int,
-                        runtime_months: int) -> dict[str, int]:
+                        runtime_months: int, outbox_days: int = 7) -> dict[str, int]:
         """删除过期历史；SQLite 会复用空闲页，避免数据库无限增长。"""
         now = datetime.now(APP_TZ).replace(tzinfo=None)
         traffic_cutoff = (now - timedelta(days=traffic_days)).isoformat(timespec="seconds")
         event_cutoff = (now - timedelta(days=event_days)).isoformat(timespec="seconds")
         month_index = now.year * 12 + now.month - 1 - runtime_months
         runtime_cutoff = f"{month_index // 12:04d}-{month_index % 12 + 1:02d}"
+        outbox_cutoff = time.time() - max(0, outbox_days) * 86400
         with self._lock:
             t_cur = self._conn.execute(
                 "DELETE FROM traffic_snapshots WHERE ts < ?", (traffic_cutoff,)
@@ -980,6 +1151,10 @@ class StateStore:
             self._conn.execute(
                 "DELETE FROM bill_budget_alerts WHERE month < ?", (runtime_cutoff,)
             )
+            o_cur = self._conn.execute(
+                "DELETE FROM tg_outbox WHERE status IN ('sent', 'dead') AND updated_at <= ?",
+                (outbox_cutoff,),
+            )
             self._conn.commit()
             self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
         return {
@@ -987,6 +1162,7 @@ class StateStore:
             "events": max(0, e_cur.rowcount),
             "runtime": max(0, r_cur.rowcount),
             "billing": max(0, b_cur.rowcount),
+            "outbox": max(0, o_cur.rowcount),
         }
 
     def close(self) -> None:
@@ -1063,27 +1239,40 @@ class TGClient:
     RETRY_MAX_SEC = 300.0
     WARN_INTERVAL_SEC = 60.0
     MAX_QUEUE_SIZE = 1000
+    DEFAULT_TTL_SEC = 24 * 3600
+    CRITICAL_TTL_SEC = 7 * 24 * 3600
+    OUTBOX_RETENTION_SEC = 7 * 24 * 3600
+    OUTBOX_CLEANUP_INTERVAL_SEC = 3600.0
 
-    def __init__(self, cfg: TGCfg) -> None:
+    def __init__(self, cfg: TGCfg, store: Optional[StateStore] = None) -> None:
         self._cfg = cfg
         self._token = cfg.bot_token
+        self._store = store
         # 白名单 chat_id 集合，非白名单一律忽略
         self._chat_ids = set(cfg.chat_ids)
         # 内存维护的 update offset，避免重复收取同一条消息
         self._offset = 0
         # 退出事件：stop() 置位即让轮询线程退出
         self._stop_event = threading.Event()
+        self._send_wake = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
-        # 发送失败不丢消息：按 next_attempt_at 排序的内存重试队列。
+        # 发送失败不丢消息：无 store 时回退为内存重试队列；有 store 时持久化到 SQLite。
         self._send_queue: "queue.PriorityQueue" = queue.PriorityQueue(
             maxsize=self.MAX_QUEUE_SIZE
         )
         self._send_thread: Optional[threading.Thread] = None
         self._send_seq = 0
         self._send_lock = threading.Lock()
+        self._last_outbox_cleanup_at = 0.0
         # 同类网络告警做节流，并在下次输出时报告被抑制条数。
         self._warn_lock = threading.Lock()
         self._warn_state: dict[str, tuple[float, int]] = {}
+        if self._store is not None:
+            self._store.drop_tg_outbox_for_unlisted(self._chat_ids)
+            self._store.expire_tg_outbox()
+            self._maybe_cleanup_outbox()
+            if self._token and self._chat_ids and self._store.has_pending_tg_outbox():
+                self._ensure_send_worker()
 
     def _api_url(self, method: str) -> str:
         # 形如 https://api.telegram.org/bot<token>/<method>
@@ -1122,6 +1311,15 @@ class TGClient:
             return max(retry_after, 1.0)
         return min(self.RETRY_BASE_SEC * (2 ** min(attempt, 6)), self.RETRY_MAX_SEC)
 
+    def _maybe_cleanup_outbox(self, now: Optional[float] = None) -> None:
+        if self._store is None:
+            return
+        ts = time.time() if now is None else float(now)
+        if ts - self._last_outbox_cleanup_at < self.OUTBOX_CLEANUP_INTERVAL_SEC:
+            return
+        self._last_outbox_cleanup_at = ts
+        self._store.cleanup_tg_outbox(self.OUTBOX_RETENTION_SEC, now=ts)
+
     def _ensure_send_worker(self) -> None:
         with self._send_lock:
             if self._send_thread is not None and self._send_thread.is_alive():
@@ -1132,7 +1330,27 @@ class TGClient:
             self._send_thread.start()
 
     def _enqueue_send(self, cid: int, text: str, attempt: int = 0,
-                      delay: float = 0.0) -> bool:
+                      delay: float = 0.0, ttl_sec: Optional[float] = None) -> bool:
+        if self._store is not None:
+            now = time.time()
+            effective_ttl = self.DEFAULT_TTL_SEC if ttl_sec is None else float(ttl_sec)
+            enqueued = self._store.enqueue_tg_outbox(
+                cid, text,
+                due_at=now + delay,
+                created_at=now,
+                expires_at=now + effective_ttl,
+                max_pending=self.MAX_QUEUE_SIZE,
+            )
+            if not enqueued:
+                self._warn_throttled(
+                    "send-queue-full",
+                    "TG 待发队列已达上限 %s，丢弃一条消息以保护进程内存",
+                    self.MAX_QUEUE_SIZE,
+                )
+                return False
+            self._send_wake.set()
+            self._ensure_send_worker()
+            return True
         self._ensure_send_worker()
         with self._send_lock:
             self._send_seq += 1
@@ -1163,7 +1381,7 @@ class TGClient:
         status = int(resp.status_code)
         return False, status == 429 or status >= 500, self._retry_after(resp), f"HTTP {status}"
 
-    def send(self, text: str) -> None:
+    def send(self, text: str, ttl_sec: Optional[float] = None) -> None:
         # 发送线程与状态机解耦；网络失败进入重试队列，绝不拖死或打断切换。
         if not self._token or not self._chat_ids:
             return
@@ -1179,9 +1397,20 @@ class TGClient:
             chunk, text = text[:end], text[end:]
             safe = chunk.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
             for cid in self._chat_ids:
-                self._enqueue_send(cid, safe)
+                if ttl_sec is None:
+                    self._enqueue_send(cid, safe)
+                else:
+                    self._enqueue_send(cid, safe, ttl_sec=ttl_sec)
 
     def _send_loop(self) -> None:
+        if self._store is not None:
+            while not self._stop_event.is_set():
+                try:
+                    self._send_loop_store()
+                except Exception as exc:
+                    self._warn_throttled("outbox-worker", "通知发件箱处理失败 (%s)，稍后重试", type(exc).__name__)
+                    self._stop_event.wait(5)
+            return
         while not self._stop_event.is_set():
             try:
                 item = self._send_queue.get(timeout=0.5)
@@ -1219,6 +1448,59 @@ class TGClient:
                 cid, reason, wait,
             )
             self._enqueue_send(cid, text, attempt=next_attempt, delay=wait)
+
+    def _send_loop_store(self) -> None:
+        assert self._store is not None
+        while not self._stop_event.is_set():
+            now = time.time()
+            self._maybe_cleanup_outbox(now)
+            self._store.expire_tg_outbox(now)
+            self._store.drop_tg_outbox_for_unlisted(self._chat_ids)
+            item, next_wake_at = self._store.next_tg_outbox_item(now)
+            if item is None:
+                self._send_wake.clear()
+                now = time.time()
+                self._store.expire_tg_outbox(now)
+                item, next_wake_at = self._store.next_tg_outbox_item(now)
+                if item is None:
+                    if self._stop_event.is_set():
+                        break
+                    wait_sec = (
+                        60.0 if next_wake_at is None
+                        else min(60.0, max(0.001, next_wake_at - now))
+                    )
+                    self._send_wake.wait(wait_sec)
+                    continue
+            msg_id, cid, text, attempt, expires_at = item
+            if cid not in self._chat_ids:
+                self._store.delete_tg_outbox(msg_id)
+                continue
+            if expires_at <= time.time():
+                self._store.expire_tg_outbox(time.time())
+                continue
+            if self._stop_event.is_set():
+                break
+            success, retryable, retry_after, reason = self._send_once(cid, text)
+            now = time.time()
+            if success:
+                self._store.mark_tg_outbox_sent(msg_id, now=now)
+                if attempt:
+                    LOGGER.info("TG 消息补发成功 chat=%s attempts=%s", cid, attempt + 1)
+                continue
+            if not retryable:
+                self._store.mark_tg_outbox_dead(msg_id, reason, now=now)
+                self._warn_throttled(
+                    f"send-permanent:{cid}",
+                    "TG 发送失败且不重试 chat=%s reason=%s", cid, reason,
+                )
+                continue
+            wait = self._retry_delay(attempt, retry_after)
+            self._warn_throttled(
+                f"send-retry:{cid}",
+                "TG 发送失败，已排队重试 chat=%s reason=%s retry_in=%.1fs",
+                cid, reason, wait,
+            )
+            self._store.reschedule_tg_outbox(msg_id, due_at=now + wait, reason=reason, now=now)
 
     def register_commands(self, billing_enabled: bool = False) -> None:
         # 注册机器人命令菜单（description 中文）
@@ -1336,9 +1618,17 @@ class TGClient:
         rest = parts[1:]
         return " ".join([cmd_token] + rest)
 
-    def stop(self) -> None:
-        # 置退出事件，轮询与发送线程在当前请求结束后自然退出。
+    def stop(self, timeout: float = 15.0) -> None:
+        # 置退出事件，轮询线程自然退出，并等待发送线程停止后再允许关闭数据库。
         self._stop_event.set()
+        self._send_wake.set()
+        with self._send_lock:
+            send_thread = self._send_thread
+        if send_thread is not None and send_thread is not threading.current_thread():
+            send_thread.join(timeout=timeout)
+            if send_thread.is_alive():
+                LOGGER.warning("等待正在进行的通知请求结束后关闭数据库")
+                send_thread.join()
 # ===== Section 5: Rotator 状态机核心 =====
 # 单写者单飞：tick 非阻塞获取锁，拿不到直接返回。
 # 一切跨 tick 等待都落在 transition 游标的时间戳上（started_at / deadline /
@@ -1349,8 +1639,12 @@ class Rotator:
     MAX_INTENT_QUEUE_SIZE = 100
     BILL_REUSE_SEC = 300  # 手动查询五分钟内复用本轮成功或失败结果
 
-    def __init__(self, cfg: Config, store: StateStore, sj: StateJson, tg: TGClient) -> None:
+    def __init__(self, cfg: Config, store: StateStore, sj: StateJson, tg: TGClient,
+                 snapshot_store: Optional[StatusSnapshotStore] = None) -> None:
         self.cfg = cfg
+        self._snapshot_store = snapshot_store
+        self._observed_at: dict[str, str] = {}
+        self._traffic_errors: dict[str, str] = {}
         self.store = store
         self.sj = sj
         self.tg = tg
@@ -1408,6 +1702,7 @@ class Rotator:
         except Exception:
             LOGGER.exception("tick 异常")  # 单账号/单 tick 异常不致命
         finally:
+            self._save_status_snapshot()
             self._tick_lock.release()
 
     def transition_tick(self) -> None:
@@ -1445,7 +1740,17 @@ class Rotator:
         except Exception:
             LOGGER.exception("transition_tick 异常")
         finally:
+            self._save_status_snapshot()
             self._tick_lock.release()
+
+    def _save_status_snapshot(self) -> None:
+        # Called only under the control lock: readers see one complete published view.
+        if self._snapshot_store is None:
+            return
+        try:
+            self._snapshot_store.save(build_snapshot(self, dict(self._observed_at)))
+        except Exception:
+            LOGGER.exception("状态快照保存失败")
 
     def _refresh_traffic(self) -> tuple[dict[str, float], dict[str, str]]:
         """串行刷新全部账号 CDT 快照，返回本轮成功值与错误。"""
@@ -1462,6 +1767,7 @@ class Rotator:
                 except Exception as e:
                     errors[name] = str(e)
                     LOGGER.warning("流量查询 %s 失败: %s", name, e)
+            self._traffic_errors = dict(errors)
             st = self.sj.load()
             duty = st.get("duty_account")
             traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
@@ -1505,7 +1811,8 @@ class Rotator:
 
     def billing_job(self) -> None:
         """调度器后台刷新预算；云端启停仍由控制循环执行。"""
-        if not self._bill_guard_enabled():
+        if not (self._bill_guard_enabled() or
+                (self.cfg.status_page.enabled and self.cfg.billing.enabled)):
             return
         try:
             self._billing_report_text(force=True)
@@ -1774,6 +2081,7 @@ class Rotator:
             self._observation_fails[name] = 0
         if observed.instance_name and not self.cfg.accounts[name].instance_name:
             self._instance_names[name] = observed.instance_name
+        self._observed_at[name] = datetime.now(APP_TZ).isoformat(timespec="seconds")
         return observed
 
     def _observe_all(self) -> dict:
@@ -3184,12 +3492,32 @@ class Rotator:
             )
             return False
 
+    _CRITICAL_NOTIFY_KINDS = frozenset({
+        "全局熔断", "切换异常", "超限停机", "抢占恢复", "抢占预警",
+    })
+
+    def _tg_send_supports_ttl(self) -> bool:
+        if not isinstance(self.tg, TGClient):
+            return False
+        try:
+            return "ttl_sec" in inspect.signature(self.tg.send).parameters
+        except (TypeError, ValueError):
+            return False
+
     def _notify(self, kind: str, text: str) -> None:
         # 六类通知：tg.send + store.log_event（要求：通知六类）
         emoji, title = _NOTIFY_UI.get(kind, ("ℹ️", "系统通知"))
         public_text = f"{emoji} {title}\n━━━━━━━━━━━━\n{text}"
+        ttl_sec = (
+            TGClient.CRITICAL_TTL_SEC
+            if kind in self._CRITICAL_NOTIFY_KINDS
+            else None
+        )
         try:
-            self.tg.send(public_text)
+            if ttl_sec is not None and self._tg_send_supports_ttl():
+                self.tg.send(public_text, ttl_sec=ttl_sec)
+            else:
+                self.tg.send(public_text)
         except Exception as e:
             LOGGER.warning("TG 发送失败: %s", e)
         try:
@@ -3496,8 +3824,19 @@ def main() -> None:
 def _run(cfg: Config) -> None:
     store = StateStore(cfg.th.db_path)
     sj = StateJson(cfg.th.state_path)
-    tg = TGClient(cfg.tg)
-    rotator = Rotator(cfg, store, sj, tg)
+    tg = TGClient(cfg.tg, store=store)
+    snapshot_store = None
+    status_srv = None
+    if cfg.status_page.enabled:
+        try:
+            snapshot_store = StatusSnapshotStore(cfg.th.db_path)
+            status_srv = start_status_server(cfg.status_page.listen, snapshot_store.load)
+        except Exception:
+            LOGGER.exception("只读状态页启动失败，主控制器继续运行")
+            if snapshot_store is not None:
+                snapshot_store.close()
+            snapshot_store = None
+    rotator = Rotator(cfg, store, sj, tg, snapshot_store=snapshot_store)
 
     # 启动即刷新 CDT，避免首次定时任务前把“未知流量”误当成 0。
     LOGGER.info("启动时刷新 CDT 流量")
@@ -3525,7 +3864,7 @@ def _run(cfg: Config) -> None:
                       coalesce=True, max_instances=1, id="month")
     scheduler.add_job(rotator.maintenance_job, CronTrigger(hour=0, minute=30, timezone=APP_TZ),
                       coalesce=True, max_instances=1, id="maintenance")
-    if rotator._bill_guard_enabled():
+    if rotator._bill_guard_enabled() or (cfg.status_page.enabled and cfg.billing.enabled):
         scheduler.add_job(
             rotator.billing_job, "interval", minutes=cfg.billing.refresh_interval_min,
             next_run_time=datetime.now(APP_TZ), coalesce=True, max_instances=1, id="billing",
@@ -3584,6 +3923,11 @@ def _run(cfg: Config) -> None:
                 srv.server_close()
             except Exception:
                 pass
+        if status_srv is not None:
+            status_srv.shutdown()
+            status_srv.server_close()
+        if snapshot_store is not None:
+            snapshot_store.close()
         try:
             store.close()
         except Exception:

@@ -100,6 +100,8 @@ nano config.yaml
 | `telegram.bot_token` | 使用 Telegram 时 | Bot Token。 |
 | `telegram.chat_ids` | 使用 Telegram 时 | 授权聊天的数字 ID 列表。 |
 | `billing.enabled` | 否 | 布尔值，默认 `false`；开启账单命令和每日费用汇总。 |
+| `status_page.enabled` | 否 | 布尔值，默认 `false`；开启本地只读状态页。 |
+| `status_page.listen` | 否 | 默认 `"127.0.0.1:8788"`；仅支持 `127.0.0.1` 或 `[::1]` 回环地址。 |
 | `thresholds` | 否 | 调度、探测、历史保留及状态路径参数。 |
 
 账号键用于命令参数和本地历史记录，例如 `/switch A`、`/bill A`；运行期间应保持稳定。`chat_ids` 授权整个聊天，群组内的命令权限边界见 [Telegram 配置](permissions.md#6-telegram-bot-与聊天授权)。
@@ -125,6 +127,11 @@ thresholds:
 ### 3.2 可选功能
 
 - **账单查询**：按[账单指南](billing.md)增加只读权限并设置 `billing.enabled: true`。
+- **只读状态页**：默认关闭（`status_page.enabled: false`，默认监听 `127.0.0.1:8788`）。仅接受严格回环地址绑定（`127.0.0.1` 或 `[::1]`，拒绝 `0.0.0.0`、`::` 等全网卡及非回环地址），仅提供只读 `GET /` 页面与 `GET /api/status` 本地快照接口，不提供任何控制操作、不触发强制云端刷新、不返回 CORS 头且不暴露凭据，并校验 `Host` 头以防 DNS 重绑定。从本机远程查看时，请使用 SSH 本地端口转发，切勿直接对公网暴露：
+  ```bash
+  ssh -N -L 8788:127.0.0.1:8788 <user>@<控制机地址>
+  ```
+  建立隧道后在本地浏览器打开 `http://127.0.0.1:8788/`（或 `http://localhost:8788/`）。
 - **OOS 恢复**：按 [OOS 指南](oos-setup.md)在云端独立配置，不需要在控制器中启用开关。
 - **EventBridge Webhook**：实验性事件入口，默认关闭。启用时由部署者提供来源认证和受限的网络入口；Telegram 长轮询不需要此入口。请求体须为 JSON 对象；`detail`（如提供）须为对象，`instance_id`（顶层或 `detail` 中，如提供）须为非空字符串。无效输入返回 400，超过 64 KiB 返回 413；有效但不匹配受管实例的事件返回 200 并忽略，意图队列无法接收时返回 503。
 
@@ -228,7 +235,7 @@ journalctl -u cdt-switcher -n 80 --no-pager
 
 停止控制器会结束管理进程，实例保持其云端状态。`/breaker confirm` 则请求停止受管实例，控制器继续运行。
 
-日志由 systemd journal 管理。数据库中的流量和事件默认保留 180 天，运行时长按月份清理；账单仅缓存于内存。保留参数见配置示例。磁盘占用可使用 `journalctl --disk-usage` 和 `du -sh /opt/cdt-switcher` 检查；全机日志保留策略由系统管理员统一设置。
+日志由 systemd journal 管理。数据库中的流量和事件默认保留 180 天，运行时长按月份清理；待发送的 Telegram 通知也持久化在本地 SQLite 发件箱中，服务重启后将继续重试（极端情况下可能重复投递）；账单查询缓存保存在内存（启用阈值时预算记录写入 SQLite；开启状态页时展示快照也写入 SQLite）。保留参数见配置示例。磁盘占用可使用 `journalctl --disk-usage` 和 `du -sh /opt/cdt-switcher` 检查；全机日志保留策略由系统管理员统一设置。
 
 ### 主机重启验证
 

@@ -1,0 +1,522 @@
+"""Read-only status snapshot builder and SQLite singleton persistence for CDT-switcher."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import os
+import re
+import sqlite3
+import threading
+import time
+from collections.abc import Iterable, Mapping
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+from urllib.parse import quote
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+LOGGER = logging.getLogger("cdt_switcher.status_snapshot")
+
+try:
+    APP_TZ = ZoneInfo("Asia/Shanghai")
+except ZoneInfoNotFoundError:
+    APP_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
+
+OBS_RUNNING = "RUNNING"
+OBS_STARTING = "STARTING"
+OBS_STOPPING = "STOPPING"
+OBS_STOPPED_SC = "STOPPED_SC"
+OBS_STOPPED_KM = "STOPPED_KM"
+OBS_NOT_FOUND = "NOT_FOUND"
+OBS_UNKNOWN = "UNKNOWN"
+
+GS_STEADY = "STEADY"
+GS_TRANSITION = "TRANSITION"
+GS_BREAKER = "BREAKER"
+GS_MULTI = "DEGRADED_MULTI"
+GS_ZERO = "DEGRADED_ZERO"
+GS_UNKNOWN = "UNKNOWN"
+
+STEP_T5 = "T5"
+DEFAULT_STALE_AFTER_SEC = 180
+MAX_EVENTS = 10
+
+_BOT_TOKEN_RE = re.compile(r"bot[0-9]{4,}:[A-Za-z0-9_-]{8,}")
+_AK_PREFIX_RE = re.compile(r"\bLTAI[A-Za-z0-9]{10,}\b")
+_CRED_KV_RE = re.compile(
+    r"(?i)\b(access_key_id|access_key_secret|bot_token|AccessKeyId|SecurityToken|Signature)\s*([:=])\s*['\"]?([^\s,&;\"'<>]+)"
+)
+_RAW_CLOUD_ERROR_RE = re.compile(
+    r"(?i)(Traceback\s*\(|TeaException|RequestId|HostId|SignatureDoesNotMatch|InvalidAccessKeyId|https?://|<Error>|\"Code\"\s*:)"
+)
+_UTC8_STAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC\+8$")
+_SECRET_KEYS = frozenset({"access_key_id", "access_key_secret", "bot_token", "security_token", "signature"})
+
+
+def empty_snapshot(stale_after_sec: int = DEFAULT_STALE_AFTER_SEC) -> dict[str, Any]:
+    """Return initial unknown snapshot so UI marks it stale until first publish."""
+    safe_stale = stale_after_sec if isinstance(stale_after_sec, int) and stale_after_sec > 0 else DEFAULT_STALE_AFTER_SEC
+    return {
+        "generated_at": None,
+        "stale_after_sec": safe_stale,
+        "duty": None,
+        "state": GS_UNKNOWN,
+        "transition": None,
+        "accounts": [],
+        "events": [],
+    }
+
+
+def _now_iso() -> str:
+    return datetime.now(APP_TZ).isoformat(timespec="seconds")
+
+
+def _parse_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    m = _UTC8_STAMP_RE.fullmatch(raw)
+    if m:
+        raw = f"{m.group(1)}T{m.group(2)}+08:00"
+    elif raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=APP_TZ)
+    return dt.astimezone(APP_TZ)
+
+
+def _format_iso(value: Any) -> str | None:
+    dt = _parse_dt(value)
+    if dt is None:
+        return None
+    return dt.isoformat(timespec="seconds")
+
+
+def _is_fresh_ts(ts_value: Any, ref_dt: datetime, max_age_sec: int) -> bool:
+    dt = _parse_dt(ts_value)
+    if dt is None:
+        return False
+    if dt.strftime("%Y-%m") != ref_dt.strftime("%Y-%m"):
+        return False
+    age = (ref_dt - dt).total_seconds()
+    return -300 <= age <= max_age_sec
+
+
+def _collect_secrets(rotator: Any, extra: Iterable[str] = ()) -> list[str]:
+    found: set[str] = set()
+    cfg = getattr(rotator, "cfg", None)
+    if cfg is not None:
+        tg = getattr(cfg, "tg", None)
+        bot_token = getattr(tg, "bot_token", "") if tg is not None else ""
+        if isinstance(bot_token, str) and bot_token.strip():
+            found.add(bot_token.strip())
+        accounts = getattr(cfg, "accounts", {}) or {}
+        if isinstance(accounts, Mapping):
+            for ac in accounts.values():
+                for attr in ("access_key_id", "access_key_secret"):
+                    val = getattr(ac, attr, "")
+                    if isinstance(val, str) and val.strip():
+                        found.add(val.strip())
+    for item in extra:
+        if isinstance(item, str) and item.strip():
+            found.add(item.strip())
+    expanded: set[str] = set(found)
+    for sec in found:
+        if len(sec) >= 6:
+            enc = quote(sec, safe="")
+            if enc and enc != sec:
+                expanded.add(enc)
+    return sorted(expanded, key=len, reverse=True)
+
+
+def _scrub_text(text: str, secrets: Iterable[str] = ()) -> str:
+    cleaned = "".join(ch if (ch == "\n" or ch == "\t" or ord(ch) >= 0x20 and ord(ch) != 0x7F) else " " for ch in text)
+    cleaned = _BOT_TOKEN_RE.sub("bot<redacted>", cleaned)
+    cleaned = _AK_PREFIX_RE.sub("<redacted>", cleaned)
+    cleaned = _CRED_KV_RE.sub(r"\1\2<redacted>", cleaned)
+    for sec in secrets:
+        if not sec:
+            continue
+        if len(sec) >= 6:
+            cleaned = cleaned.replace(sec, "<redacted>")
+        elif len(sec) >= 4:
+            cleaned = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(sec)}(?![A-Za-z0-9_])", "<redacted>", cleaned)
+    return cleaned
+
+
+def _sanitize_error(err: Any, secrets: Iterable[str] = ()) -> str | None:
+    if not isinstance(err, str) or not err.strip():
+        return None
+    scrubbed = _scrub_text(err.strip(), secrets)
+    if _RAW_CLOUD_ERROR_RE.search(scrubbed):
+        return "账单查询异常，请查看本地日志"
+    return scrubbed[:300]
+
+
+def _sanitize_value(value: Any, secrets: Iterable[str] = ()) -> Any:
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, Decimal):
+        return float(value) if value.is_finite() else None
+    if isinstance(value, str):
+        return _scrub_text(value, secrets)
+    if isinstance(value, list):
+        return [_sanitize_value(item, secrets) for item in value]
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str.lower() in _SECRET_KEYS:
+                continue
+            out[key_str] = _sanitize_value(v, secrets)
+        return out
+    return _scrub_text(str(value), secrets)
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _display_name(rotator: Any, key: str, ac: Any, instance_names: Mapping[str, str]) -> str:
+    raw = (getattr(ac, "instance_name", "") or "") or instance_names.get(key, "") or key
+    cleaned = "".join(ch if ch.isprintable() else " " for ch in str(raw)).strip()
+    return (cleaned or key)[:160]
+
+
+def _derive_state(
+    accounts: list[str],
+    obs: Mapping[str, Any],
+    state_data: Mapping[str, Any],
+) -> tuple[str, str | None, dict[str, Any] | None]:
+    raw_tr = state_data.get("transition")
+    tr = raw_tr if isinstance(raw_tr, dict) and raw_tr else None
+    transition_out = (
+        {"step": tr.get("step"), "from": tr.get("from"), "to": tr.get("to")}
+        if tr is not None
+        else None
+    )
+    breaker_active = bool(state_data.get("breaker_latched")) or state_data.get("global_state") == GS_BREAKER
+    duty_raw = state_data.get("duty_account")
+    persisted_duty = duty_raw if isinstance(duty_raw, str) and duty_raw in accounts else None
+
+    any_unknown = any(
+        a not in obs or getattr(obs[a], "obs", OBS_UNKNOWN) == OBS_UNKNOWN
+        for a in accounts
+    )
+    if any_unknown:
+        if breaker_active or (tr is not None and tr.get("breaker")):
+            duty = None
+        else:
+            duty = persisted_duty
+        return GS_UNKNOWN, duty, transition_out
+
+    if tr is not None:
+        is_breaker_t5 = bool(tr.get("breaker")) and tr.get("step") == STEP_T5
+        derived = GS_BREAKER if is_breaker_t5 else GS_TRANSITION
+        duty = None if tr.get("breaker") else persisted_duty
+        return derived, duty, transition_out
+
+    if breaker_active:
+        return GS_BREAKER, None, None
+
+    running = [a for a in accounts if getattr(obs[a], "obs", None) == OBS_RUNNING]
+    if not running:
+        return GS_ZERO, None, None
+    if len(running) > 1:
+        duty = persisted_duty if persisted_duty in running else None
+        return GS_MULTI, duty, None
+    return GS_STEADY, running[0], None
+
+
+def _build_billing_info(
+    rotator: Any,
+    key: str,
+    ref_dt: datetime,
+    secrets: list[str],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Return (billing_dict_or_none, bill_exceeded_bool) without cloud calls."""
+    cfg_billing = getattr(rotator.cfg, "billing", None)
+    if cfg_billing is None or not getattr(cfg_billing, "enabled", False):
+        return None, False
+
+    threshold = getattr(cfg_billing, "threshold_usd", None)
+    guard_enabled = threshold is not None
+    ref_month = ref_dt.strftime("%Y-%m")
+
+    bill_cache = getattr(rotator, "_bill_cache", None)
+    bill_cache_month = getattr(rotator, "_bill_cache_month", "")
+    cached = bill_cache.get(key) if (isinstance(bill_cache, Mapping) and bill_cache_month == ref_month) else None
+
+    if guard_enabled:
+        bsnap = rotator.store.get_bill_budget(key)
+        if bsnap is None:
+            if cached is None:
+                return None, False
+            return {
+                "amount": None,
+                "currency": None,
+                "queried_at": _format_iso(getattr(cached, "queried_at", None)),
+                "error": _sanitize_error(getattr(cached, "error", ""), secrets),
+                "summary": _scrub_text(cached.summary, secrets) if getattr(cached, "summary", None) is not None else None,
+            }, False
+
+        highwater = getattr(bsnap, "highwater", None)
+        exceeded = highwater is not None and highwater >= threshold
+        raw_amount = getattr(bsnap, "amount", None)
+        amount = float(raw_amount) if (raw_amount is not None and raw_amount.is_finite()) else None
+        queried_at = _format_iso(getattr(bsnap, "queried_at", None))
+        raw_err = getattr(bsnap, "error", "")
+        if raw_err:
+            err = _sanitize_error(raw_err, secrets)
+        elif amount is None or queried_at is None:
+            err = "账单金额未知"
+        elif not _is_fresh_ts(queried_at, ref_dt, int(cfg_billing.stale_sec)):
+            err = "账单快照已过期"
+        else:
+            err = None
+
+        info: dict[str, Any] = {
+            "amount": amount,
+            "currency": "USD",
+            "queried_at": queried_at,
+            "error": err,
+        }
+        if cached is not None and getattr(cached, "summary", None) is not None:
+            info["summary"] = _scrub_text(cached.summary, secrets)
+        return info, exceeded
+
+    if cached is None:
+        return None, False
+    error = _sanitize_error(getattr(cached, "error", ""), secrets)
+    if not error and not _is_fresh_ts(cached.queried_at, ref_dt, int(cfg_billing.stale_sec)):
+        error = "账单快照已过期"
+    return {
+        "amount": None,
+        "currency": None,
+        "queried_at": _format_iso(getattr(cached, "queried_at", None)),
+        "error": error,
+        "summary": _scrub_text(cached.summary, secrets) if getattr(cached, "summary", None) is not None else None,
+    }, False
+
+
+def build_snapshot(
+    rotator: Any,
+    observed_at: Mapping[str, str] | None = None,
+    generated_at: str | None = None,
+) -> dict[str, Any]:
+    """Build a sanitized, read-only status snapshot from Rotator state."""
+    secrets = _collect_secrets(rotator)
+    observed_map = observed_at if isinstance(observed_at, Mapping) else {}
+
+    if generated_at is None:
+        gen_iso: str | None = _now_iso()
+    elif isinstance(generated_at, str) and generated_at.strip():
+        gen_iso = _format_iso(generated_at)
+    else:
+        gen_iso = None
+    ref_dt = _parse_dt(gen_iso) or datetime.now(APP_TZ)
+
+    cfg = rotator.cfg
+    th = cfg.th
+    stale_after_sec = max(1, int(th.patrol_interval_sec)) * 3
+
+    state_data = rotator.sj.load() if hasattr(rotator, "sj") else {}
+    if not isinstance(state_data, dict):
+        state_data = {}
+
+    obs_map = dict(getattr(rotator, "_last_obs", {}) or {})
+    instance_names = dict(getattr(rotator, "_instance_names", {}) or {})
+    arrears = set(getattr(rotator, "_arrears", ()) or ())
+    target_backoff = dict(getattr(rotator, "_target_backoff", {}) or {})
+    now_epoch = time.time()
+
+    runtimes = rotator.store.get_runtimes()
+    traffic_details = rotator.store.latest_traffic_details()
+    traffic_threshold_gb = float(th.traffic_threshold_gb)
+    traffic_stale_sec = int(th.traffic_stale_sec)
+    tmax_hours = float(th.tmax_hours)
+    tmax_sec = tmax_hours * 3600.0
+
+    account_keys = list(cfg.accounts.keys())
+    derived_state, duty, transition = _derive_state(account_keys, obs_map, state_data)
+
+    accounts_out: list[dict[str, Any]] = []
+    for key in account_keys:
+        ac = cfg.accounts[key]
+        ob = obs_map.get(key)
+        status = getattr(ob, "obs", OBS_UNKNOWN) if ob is not None else OBS_UNKNOWN
+        lock_recycling = bool(getattr(ob, "lock_recycling", False)) if ob is not None else False
+        obs_ts = _format_iso(observed_map.get(key))
+
+        raw_gb, raw_ts = traffic_details.get(key, (None, None))
+        traffic_gb = _finite_float(raw_gb) if raw_gb is not None else None
+        traffic_updated_at = _format_iso(raw_ts) if raw_ts is not None else None
+        if traffic_gb is None or traffic_updated_at is None:
+            traffic_stale = True
+        else:
+            traffic_stale = not _is_fresh_ts(raw_ts, ref_dt, traffic_stale_sec)
+
+        runtime_sec = float(runtimes.get(key, 0) or 0)
+        runtime_hours = round(runtime_sec / 3600.0, 4)
+
+        billing_info, bill_exceeded = _build_billing_info(rotator, key, ref_dt, secrets)
+
+        reasons: list[str] = []
+        if status == OBS_UNKNOWN:
+            reasons.append("实例观测状态未知")
+        elif status == OBS_NOT_FOUND:
+            reasons.append("实例不存在")
+        if lock_recycling:
+            reasons.append("实例收到回收预警")
+        if key in arrears:
+            reasons.append("账号欠费")
+        if traffic_gb is None:
+            reasons.append("暂无流量快照")
+        else:
+            if traffic_stale:
+                reasons.append("流量快照已过期")
+            if traffic_gb >= traffic_threshold_gb:
+                reasons.append("本月流量已达保护阈值")
+        if runtime_sec >= tmax_sec:
+            reasons.append("本月运行时长已达上限")
+        if bill_exceeded:
+            reasons.append("本月账单已达保护阈值")
+        backoff_entry = target_backoff.get(key)
+        if isinstance(backoff_entry, (tuple, list)) and len(backoff_entry) >= 2:
+            if now_epoch < float(backoff_entry[1]):
+                reasons.append("目标失败冷却中")
+
+        accounts_out.append({
+            "key": key,
+            "name": _scrub_text(_display_name(rotator, key, ac, instance_names), secrets),
+            "status": status,
+            "observed_at": obs_ts,
+            "traffic_gb": traffic_gb,
+            "traffic_updated_at": traffic_updated_at,
+            "traffic_stale": traffic_stale,
+            "traffic_error": "最近一次流量查询失败，保留上次快照" if getattr(rotator, "_traffic_errors", {}).get(key) else None,
+            "traffic_threshold_gb": traffic_threshold_gb,
+            "runtime_hours": runtime_hours,
+            "runtime_limit_hours": tmax_hours,
+            "billing": billing_info,
+            "eligibility_reasons": reasons,
+        })
+
+    public_fn = getattr(rotator, "_public_event_text", None)
+    events_out: list[dict[str, str]] = []
+    for ts, kind, msg in rotator.store.recent_events(MAX_EVENTS):
+        raw_msg = "" if msg is None else str(msg)
+        friendly = public_fn(raw_msg) if callable(public_fn) else raw_msg
+        events_out.append({
+            "ts": _format_iso(ts) or _scrub_text(str(ts or ""), secrets),
+            "kind": _scrub_text(str(kind or ""), secrets),
+            "message": _scrub_text(str(friendly or ""), secrets),
+        })
+
+    snapshot = {
+        "generated_at": gen_iso,
+        "stale_after_sec": stale_after_sec,
+        "duty": duty,
+        "state": derived_state,
+        "transition": transition,
+        "accounts": accounts_out,
+        "events": events_out,
+    }
+    return _sanitize_value(snapshot, secrets)
+
+
+class StatusSnapshotStore:
+    """Thread-safe SQLite store holding a singleton sanitized status snapshot."""
+
+    def __init__(
+        self,
+        db_path: str | os.PathLike[str],
+        *,
+        stale_after_sec: int = DEFAULT_STALE_AFTER_SEC,
+        secrets: Iterable[str] = (),
+    ) -> None:
+        self._stale_after_sec = (
+            stale_after_sec if isinstance(stale_after_sec, int) and stale_after_sec > 0 else DEFAULT_STALE_AFTER_SEC
+        )
+        self._secrets = sorted(
+            {s.strip() for s in secrets if isinstance(s, str) and s.strip()},
+            key=len,
+            reverse=True,
+        )
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA wal_autocheckpoint=1000")
+        self._conn.execute("PRAGMA journal_size_limit=16777216")
+        self._lock = threading.Lock()
+        self._closed = False
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS status_snapshot ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                "payload TEXT NOT NULL, "
+                "updated_at TEXT NOT NULL)"
+            )
+            self._conn.commit()
+
+    def load(self) -> dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT payload FROM status_snapshot WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return empty_snapshot(self._stale_after_sec)
+        try:
+            data = json.loads(row[0])
+        except (TypeError, ValueError) as exc:
+            LOGGER.warning("状态快照 JSON 解析失败 (%s)，回退未知快照", type(exc).__name__)
+            return empty_snapshot(self._stale_after_sec)
+        if not isinstance(data, dict):
+            LOGGER.warning("状态快照格式非对象，回退未知快照")
+            return empty_snapshot(self._stale_after_sec)
+        return data
+
+    def save(self, snapshot: dict[str, Any]) -> None:
+        if not isinstance(snapshot, dict):
+            raise ValueError("status_snapshot 只能保存字典对象")
+        sanitized = _sanitize_value(snapshot, self._secrets)
+        payload = json.dumps(sanitized, ensure_ascii=False, allow_nan=False)
+        stamp = _now_iso()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO status_snapshot (id, payload, updated_at) "
+                "VALUES (1, ?, ?)",
+                (payload, stamp),
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                pass
+            self._conn.close()
+            self._closed = True
