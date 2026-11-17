@@ -1,4 +1,5 @@
 import queue
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,7 +12,7 @@ class TelegramControlTTLTests(unittest.TestCase):
         self.client._chat_ids = {1}
         self.client.send = Mock()
         self.callback = Mock()
-        self.clock = patch.object(cdt.time, 'time', return_value=1000)
+        self.clock = patch.object(time, 'time', return_value=1000)
         self.clock.start()
         self.addCleanup(self.clock.stop)
 
@@ -43,7 +44,7 @@ class TelegramControlTTLTests(unittest.TestCase):
         rot.sj = Mock()
         rot._start_transition = Mock()
         rot.tg = Mock()
-        with patch.object(cdt.time, 'time', return_value=1111):
+        with patch.object(time, 'time', return_value=1111):
             rot._consume_intents({})
         rot._start_transition.assert_not_called()
         rot.tg.send.assert_called_once()

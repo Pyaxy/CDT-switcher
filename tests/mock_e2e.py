@@ -8,9 +8,12 @@ import sys
 import tempfile
 import time
 from unittest.mock import patch
+import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import billing_query as billing  # noqa: E402
 import cdt_switcher as m  # noqa: E402
+from cdt_switcher import aliyun, clock, config  # noqa: E402
 
 m.setup_logging("WARNING")  # 测试时静默日志
 
@@ -227,7 +230,7 @@ def s5_breaker_and_resume():
     st = sj.load()
     st["breaker_month"] = "2000-01"          # 模拟跨月仍处于保护状态
     sj.save(st)
-    with patch.object(m, "month_recovery_ready", return_value=True):
+    with patch.object(clock, "month_recovery_ready", return_value=True):
         r.month_reset()
         ticks(r)
     duty2 = steady_duty(sj)
@@ -318,31 +321,31 @@ def s9_breaker_running_fix():
 def s10_cdt_parse():
     G = 1024 ** 3
     # 香港 4GB + 内地 3GB 混合：只统计非内地池，内地不得污染
-    r = m._parse_traffic_gb({"TrafficDetails": [
+    r = aliyun._parse_traffic_gb({"TrafficDetails": [
         {"BusinessRegionId": "cn-hangzhou", "Traffic": 1 * G},
         {"BusinessRegionId": "cn-beijing", "Traffic": 2 * G},
         {"BusinessRegionId": "cn-hongkong", "Traffic": 4 * G},
     ]})
     assert r == 4.0, f"混合流量应只计非内地 4GB，实际 {r}"
     # 仅内地流量：权威结构返回 0，不得被兜底扫描把内地流量捡回来
-    r = m._parse_traffic_gb({"TrafficDetails": [
+    r = aliyun._parse_traffic_gb({"TrafficDetails": [
         {"BusinessRegionId": "cn-hangzhou", "Traffic": 5 * G}]})
     assert r == 0.0, f"仅内地流量应返回 0，实际 {r}"
     # Data 嵌套结构
-    r = m._parse_traffic_gb({"Data": {"TrafficDetails": [
+    r = aliyun._parse_traffic_gb({"Data": {"TrafficDetails": [
         {"BusinessRegionId": "ap-southeast-1", "Traffic": 2 * G}]}})
     assert r == 2.0, f"Data 嵌套应解析出 2GB，实际 {r}"
     # 空响应 / 非字典必须视为未知，不能伪装成 0GB
     for invalid in ({}, None):
         try:
-            m._parse_traffic_gb(invalid)
+            aliyun._parse_traffic_gb(invalid)
         except ValueError:
             pass
         else:
             raise AssertionError("空响应不得伪装成 0GB")
     # 结构漂移时没有地域信息，不得推测流量池。
     try:
-        m._parse_traffic_gb({"Items": [{"TrafficBytes": 3 * G}]})
+        aliyun._parse_traffic_gb({"Items": [{"TrafficBytes": 3 * G}]})
     except ValueError:
         pass
     else:
@@ -541,7 +544,7 @@ def s18_tg_retry_and_token_redaction():
     tg.RETRY_MAX_SEC = 0.02
     tg.WARN_INTERVAL_SEC = 0.01
     calls = []
-    original_post = m.requests.post
+    original_post = requests.post
 
     class OkResponse:
         ok = True
@@ -550,11 +553,11 @@ def s18_tg_retry_and_token_redaction():
     def flaky_post(url, **kwargs):
         calls.append((url, kwargs))
         if len(calls) == 1:
-            raise m.requests.ConnectionError(f"failed URL {url}")
+            raise requests.ConnectionError(f"failed URL {url}")
         return OkResponse()
 
     try:
-        m.requests.post = flaky_post
+        requests.post = flaky_post
         tg.send("切换完成")
         deadline = time.time() + 1.0
         while len(calls) < 2 and time.time() < deadline:
@@ -564,7 +567,7 @@ def s18_tg_retry_and_token_redaction():
         assert token not in leaked and "<redacted>" in leaked
     finally:
         tg.stop()
-        m.requests.post = original_post
+        requests.post = original_post
     print("S18 TG 自动补发与 token 脱敏 通过")
 
 
@@ -576,7 +579,7 @@ def s19_check_matches_daily_summary():
     store.add_traffic("A", 999.0)
     r._tg_check()
     manual = tg.messages[-1]
-    with patch.object(m.billing, "query_overview", return_value=[]):
+    with patch.object(billing, "query_overview", return_value=[]):
         r.daily_report()
     daily = tg.messages[-1]
     daily_status, bill = daily.split("\n\n💰 本月账单", 1)
@@ -824,7 +827,7 @@ def s28_config_validation():
 
     account.service_port = 0
     try:
-        m._validate_config(r.cfg.accounts, thresholds)
+        config._validate_config(r.cfg.accounts, thresholds)
     except ValueError as exc:
         assert "service_port" in str(exc)
     else:
@@ -832,14 +835,14 @@ def s28_config_validation():
     account.service_port = 443
 
     try:
-        m._validate_config({" A ": account}, thresholds)
+        config._validate_config({" A ": account}, thresholds)
     except ValueError as exc:
         assert "首尾空格" in str(exc)
     else:
         raise AssertionError("含首尾空格的账号键必须被拒绝")
 
     try:
-        m._validate_config({}, thresholds)
+        config._validate_config({}, thresholds)
     except ValueError as exc:
         assert "accounts 为空" in str(exc)
     else:
@@ -847,7 +850,7 @@ def s28_config_validation():
 
     thresholds.traffic_threshold_gb = float("nan")
     try:
-        m._validate_config(r.cfg.accounts, thresholds)
+        config._validate_config(r.cfg.accounts, thresholds)
     except ValueError as exc:
         assert "流量阈值" in str(exc)
     else:

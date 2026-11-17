@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 import cdt_switcher as m
+from cdt_switcher import clock
 from tests.mock_e2e import make_world, ticks
 
 
@@ -33,7 +34,7 @@ class MissingTargetsTests(unittest.TestCase):
         r, f, store, journal, _ = self.world()
         f['A'].exists = False
         r._start_transition(breaker=True, reason='no_eligible')
-        with patch.object(m, 'month_recovery_ready', return_value=True):
+        with patch.object(clock, 'month_recovery_ready', return_value=True):
             ticks(r)
             state = journal.load()
             state['breaker_month'] = '2000-01'

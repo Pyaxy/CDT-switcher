@@ -1,0 +1,227 @@
+"""Application lifecycle, process lock, EventBridge webhook, and CLI entrypoint."""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import signal
+import sys
+import threading
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Optional
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.triggers.cron import CronTrigger
+from status_page import start_status_server
+from status_snapshot import StatusSnapshotStore
+
+from . import clock
+from .config import load_config, setup_logging
+from .models import Config, LOGGER
+from .rotator import Rotator
+from .storage import StateJson, StateStore
+from .telegram import TGClient
+
+
+class ProcessLock:
+    """Linux/macOS 进程锁。锁文件保留，锁由内核在退出/崩溃时释放。"""
+
+    def __init__(self, paths):
+        self.paths = sorted({os.path.realpath(path) + ".lock" for path in paths})
+        self._fds: list[int] = []
+
+    def __enter__(self):
+        try:
+            for path in self.paths:
+                fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                self._fds.append(fd)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError(f"已有 CDT-switcher 使用此配置或状态文件：{path}") from exc
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, *_args):
+        for fd in reversed(self._fds):
+            os.close(fd)
+        self._fds.clear()
+
+
+def make_webhook_handler(id_to_account, submit_intent):
+    class WebhookHandler(BaseHTTPRequestHandler):
+        MAX_BODY_SIZE = 64 * 1024
+
+        def do_POST(self):
+            self.connection.settimeout(5)
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 0 or length > self.MAX_BODY_SIZE:
+                    self.send_response(413)
+                    self.end_headers()
+                    return
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ValueError("incomplete body")
+                data = json.loads(body.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("event must be an object")
+                detail = data.get("detail", {})
+                if not isinstance(detail, dict):
+                    raise ValueError("detail must be an object")
+                for obj in (data, detail):
+                    if "instance_id" in obj and (not isinstance(obj["instance_id"], str)
+                                                 or not obj["instance_id"].strip()):
+                        raise ValueError("instance_id must be a nonempty string")
+                iid = data.get("instance_id") or detail.get("instance_id")
+            except (ValueError, OSError, RecursionError):
+                self.send_response(400)
+                self.end_headers()
+                return
+            acc = id_to_account.get(iid)
+            accepted = True
+            if acc:
+                accepted = submit_intent("SPOT_WARN", account=acc)
+                if accepted:
+                    LOGGER.info("[EXPERIMENTAL] webhook %s -> 抢占预警 %s", iid, acc)
+            self.send_response(200 if accepted else 503)
+            self.send_header("Content-Type", "text/plain")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, *args):
+            pass
+
+    return WebhookHandler
+
+
+def main() -> None:
+    # 配置路径：允许 sys.argv[1] 覆盖
+    path = sys.argv[1] if len(sys.argv) > 1 else "config.yaml"
+    setup_logging()
+    cfg = load_config(path)
+    # 云 API 和数据库初始化之前先独占配置与持久化文件，绝不删除锁文件。
+    try:
+        with ProcessLock([path, cfg.th.db_path, cfg.th.state_path]):
+            _run(cfg)
+    except RuntimeError as exc:
+        LOGGER.error("启动失败：%s", exc)
+        raise SystemExit(1) from exc
+
+
+def _run(cfg: Config) -> None:
+    store = StateStore(cfg.th.db_path)
+    sj = StateJson(cfg.th.state_path)
+    tg = TGClient(cfg.tg, store=store)
+    snapshot_store = None
+    status_srv = None
+    if cfg.status_page.enabled:
+        try:
+            snapshot_store = StatusSnapshotStore(cfg.th.db_path)
+            status_srv = start_status_server(cfg.status_page.listen, snapshot_store.load)
+        except Exception:
+            LOGGER.exception("只读状态页启动失败，主控制器继续运行")
+            if snapshot_store is not None:
+                snapshot_store.close()
+            snapshot_store = None
+    rotator = Rotator(cfg, store, sj, tg, snapshot_store=snapshot_store)
+
+    # 启动即刷新 CDT，避免首次定时任务前把“未知流量”误当成 0。
+    LOGGER.info("启动时刷新 CDT 流量")
+    rotator.traffic_job()
+
+    # 首轮 UNKNOWN reconcile（只读不写云侧）
+    try:
+        rotator.tick()
+    except Exception:
+        LOGGER.exception("首轮 reconcile 异常")
+
+    # 稳态巡检保持 60s 级别；控制流水线按 probe_interval 快速推进，二者共用单飞锁。
+    th = cfg.th
+    scheduler = BackgroundScheduler(timezone=clock.APP_TZ)
+    scheduler.add_job(rotator.tick, "interval", seconds=th.patrol_interval_sec,
+                      coalesce=True, max_instances=1, id="tick")
+    scheduler.add_job(rotator.transition_tick, "interval",
+                      seconds=max(1, th.probe_interval_sec),
+                      coalesce=True, max_instances=1, id="transition")
+    scheduler.add_job(rotator.traffic_job, "interval", minutes=th.traffic_interval_min,
+                      coalesce=True, max_instances=1, id="traffic")
+    scheduler.add_job(rotator.daily_report, CronTrigger(hour=23, minute=58, timezone=clock.APP_TZ),
+                      coalesce=True, max_instances=1, id="daily")
+    scheduler.add_job(rotator.month_reset, CronTrigger(day=1, hour=0, minute=5, timezone=clock.APP_TZ),
+                      coalesce=True, max_instances=1, id="month")
+    scheduler.add_job(rotator.maintenance_job, CronTrigger(hour=0, minute=30, timezone=clock.APP_TZ),
+                      coalesce=True, max_instances=1, id="maintenance")
+    if rotator._bill_guard_enabled() or (cfg.status_page.enabled and cfg.billing.enabled):
+        scheduler.add_job(
+            rotator.billing_job, "interval", minutes=cfg.billing.refresh_interval_min,
+            next_run_time=datetime.now(clock.APP_TZ), coalesce=True, max_instances=1, id="billing",
+        )
+
+    # TG 命令菜单 + 长轮询（回调只入队/只读）
+    tg.register_commands(billing_enabled=cfg.billing.enabled)
+    tg.start_polling(rotator.handle_tg_command)
+
+    # 可选 webhook（默认关，EXPERIMENTAL）：POST 匹配 instance_id -> 入队 EV_SPOT_WARN
+    srv: Optional[ThreadingHTTPServer] = None
+    if th.enable_eventbridge_webhook:
+        wb_host, wb_sep, wb_port_s = th.webhook_listen.partition(":")
+        if not wb_sep:                       # 只给了端口："8787" -> 127.0.0.1:8787
+            wb_host, wb_port_s = "127.0.0.1", wb_host
+        wb_host = wb_host or "127.0.0.1"
+        try:
+            wb_port = int(wb_port_s) if wb_port_s else 8787
+        except ValueError:
+            LOGGER.warning("webhook_listen 非法: %s，回退 8787", th.webhook_listen)
+            wb_port = 8787
+        id_to_account = {a.instance_id: name for name, a in cfg.accounts.items()}
+
+        try:
+            srv = ThreadingHTTPServer((wb_host, wb_port), make_webhook_handler(id_to_account, rotator.submit_intent))
+        except OSError:
+            LOGGER.exception("webhook 启动失败，主状态机继续运行")
+        else:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            LOGGER.info("[EXPERIMENTAL] webhook 监听 %s:%s", wb_host, wb_port)
+
+    # 主线程阻塞 + 信号优雅退出
+    stop = threading.Event()
+
+    def _sig(signum, _frame):
+        LOGGER.info("收到信号 %s，准备退出", signum)
+        stop.set()
+
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+    try:
+        scheduler.start()
+        while not stop.wait(1.0):
+            pass
+    finally:
+        # 等正在执行的任务退出，才可关闭数据库并由 main 释放进程锁。
+        if scheduler.running:
+            scheduler.shutdown(wait=True)
+        try:
+            tg.stop()
+        except Exception:
+            pass
+        if srv is not None:
+            try:
+                srv.shutdown()
+                srv.server_close()
+            except Exception:
+                pass
+        if status_srv is not None:
+            status_srv.shutdown()
+            status_srv.server_close()
+        if snapshot_store is not None:
+            snapshot_store.close()
+        try:
+            store.close()
+        except Exception:
+            pass
+        LOGGER.info("已优雅退出")

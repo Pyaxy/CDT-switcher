@@ -7,12 +7,16 @@ from pathlib import Path
 import sys
 import threading
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
+import requests
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import billing_query as b
 import cdt_switcher as m
+from cdt_switcher import rotator as rotator_mod
 from tests.mock_e2e import make_world, ticks
 
 
@@ -129,7 +133,7 @@ class BillingTests(unittest.TestCase):
 
     def test_config_requires_explicit_boolean_opt_in(self):
         example = Path(__file__).resolve().parents[1] / "config.example.yaml"
-        data = m.yaml.safe_load(example.read_text())
+        data = yaml.safe_load(example.read_text())
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yaml"
             for section, expected in ((None, False), ({}, False),
@@ -138,11 +142,11 @@ class BillingTests(unittest.TestCase):
                     data.pop("billing", None)
                 else:
                     data["billing"] = section
-                path.write_text(m.yaml.safe_dump(data))
+                path.write_text(yaml.safe_dump(data))
                 self.assertEqual(m.load_config(str(path)).billing.enabled, expected)
             for invalid in ("false", "true", 1, None):
                 data["billing"] = {"enabled": invalid}
-                path.write_text(m.yaml.safe_dump(data))
+                path.write_text(yaml.safe_dump(data))
                 with self.assertRaisesRegex(ValueError, "billing.enabled"):
                     m.load_config(str(path))
 
@@ -158,7 +162,7 @@ class BillingTests(unittest.TestCase):
             self.assertIsNone(r._bill_thread)
             query.assert_not_called()
         client = m.TGClient(m.TGCfg(bot_token="fake", chat_ids=[1]))
-        with patch.object(m.requests, "post") as post:
+        with patch.object(requests, "post") as post:
             for enabled in (True, False):
                 client.register_commands(billing_enabled=enabled)
                 commands = post.call_args.kwargs["json"]["commands"]
@@ -195,11 +199,11 @@ class BillingTests(unittest.TestCase):
 
     def test_month_change_drops_previous_month_and_failed_old_values(self):
         r, f, s, j, tg = self.world()
-        with patch.object(m, "datetime") as clock, patch.object(b, "query_overview", return_value=self.rows()):
+        with patch.object(rotator_mod, "datetime") as clock, patch.object(b, "query_overview", return_value=self.rows()):
             clock.now.return_value = datetime(2026, 9, 30, 23, 58, tzinfo=b.BILL_TZ)
             self.command(r, "bill")
         self.assertEqual(set(r._bill_cache), {"A", "B"})
-        with patch.object(m, "datetime") as clock, patch.object(b, "query_overview", side_effect=b.BillingError("超时")) as query:
+        with patch.object(rotator_mod, "datetime") as clock, patch.object(b, "query_overview", side_effect=b.BillingError("超时")) as query:
             clock.now.return_value = datetime(2026, 10, 1, 0, 1, tzinfo=b.BILL_TZ)
             self.command(r, "bill A")
             self.assertEqual(query.call_args.args[1], "2026-10")
@@ -219,7 +223,7 @@ class BillingTests(unittest.TestCase):
     def test_daily_overlapping_manual_query_reuses_inflight_result(self):
         r, f, s, j, tg = self.world()
         entered, release, daily_requested = threading.Event(), threading.Event(), threading.Event()
-        monotonic = m.time.monotonic
+        monotonic = time.monotonic
         reports = []
 
         def clock():
@@ -239,7 +243,7 @@ class BillingTests(unittest.TestCase):
             target=lambda: reports.append(r._billing_report_text(force=True)), name="test-daily",
         )
         with patch.object(b, "query_overview", side_effect=query) as fetch, \
-                patch.object(m.time, "monotonic", side_effect=clock):
+                patch.object(time, "monotonic", side_effect=clock):
             try:
                 r.handle_tg_command("bill A", 1)
                 self.assertTrue(entered.wait(timeout=1))
@@ -256,7 +260,7 @@ class BillingTests(unittest.TestCase):
 
     def test_query_finishing_after_month_boundary_is_not_cached(self):
         r, f, s, j, tg = self.world()
-        with patch.object(m, "datetime") as clock:
+        with patch.object(rotator_mod, "datetime") as clock:
             clock.now.return_value = datetime(2026, 9, 30, 23, 59, tzinfo=b.BILL_TZ)
 
             def finish_next_month(account, month):

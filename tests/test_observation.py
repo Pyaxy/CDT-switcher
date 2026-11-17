@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cdt_switcher as m
+from cdt_switcher import clock, config
 from tests.mock_e2e import make_world, ticks, assert_one_running
 
 
@@ -111,7 +112,7 @@ class ObservationTests(unittest.TestCase):
         for value in (0, -1):
             cfg.th.observation_failure_threshold = value
             with self.assertRaisesRegex(ValueError, "observation_failure_threshold"):
-                m._validate_config(cfg.accounts, cfg.th)
+                config._validate_config(cfg.accounts, cfg.th)
 
     def test_new_account_gets_mean_runtime_and_actual_traffic(self):
         r, f, s, j, tg = make_world(seed_traffic=False, account_names=("A", "B", "C"))
@@ -151,7 +152,7 @@ class ObservationTests(unittest.TestCase):
                 state = j.load()
                 state["breaker_month"] = "2000-01"
                 j.save(state)
-                with patch.object(m, "month_recovery_ready", return_value=True):
+                with patch.object(clock, "month_recovery_ready", return_value=True):
                     r._perform_month_reset()
                 self.assertEqual(s.get_runtimes(), {a: 10000 for a in f})
                 self.assertEqual(s.latest_traffic(), {a: returned_usage for a in f})

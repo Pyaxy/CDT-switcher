@@ -1,0 +1,471 @@
+"""SQLite StateStore and atomic StateJson persistence layer."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+import sqlite3
+import threading
+import time
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from typing import Optional
+
+from . import clock
+from .models import BillBudgetSnapshot, LOGGER
+
+
+class StateStore:
+    """SQLite 持久化层：时长计数 / 事件流水 / 流量快照。线程安全。"""
+
+    def __init__(self, db_path: str) -> None:
+        # check_same_thread=False：TG 轮询线程与 scheduler 线程并发访问同一连接。
+        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        # WAL：读写不互斥，崩溃恢复更安全。
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA wal_autocheckpoint=1000")
+        self._conn.execute("PRAGMA journal_size_limit=16777216")
+        self._lock = threading.Lock()
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS runtime_counters ("
+                "account TEXT NOT NULL, month TEXT NOT NULL, "
+                "runtime_seconds INTEGER NOT NULL DEFAULT 0, "
+                "PRIMARY KEY (account, month))"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS events ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "ts TEXT NOT NULL, kind TEXT NOT NULL, message TEXT)"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS traffic_snapshots ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "ts TEXT NOT NULL, account TEXT NOT NULL, gb REAL NOT NULL)"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS bill_budget ("
+                "account TEXT NOT NULL, month TEXT NOT NULL, amount TEXT, highwater TEXT, "
+                "queried_at TEXT, attempted_at TEXT NOT NULL, error TEXT NOT NULL, "
+                "PRIMARY KEY (account, month))"
+            )
+            # 旧数据库原地迁移；按账号取最大 id，避免历史增长后相关子查询平方退化。
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS bill_budget_alerts ("
+                "account TEXT NOT NULL, month TEXT NOT NULL, ts TEXT NOT NULL, "
+                "PRIMARY KEY (account, month))"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_traffic_account_id "
+                "ON traffic_snapshots(account, id DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)"
+            )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS tg_outbox ("
+                "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "recipient INTEGER NOT NULL, "
+                "text TEXT NOT NULL, "
+                "status TEXT NOT NULL DEFAULT 'pending', "
+                "attempts INTEGER NOT NULL DEFAULT 0, "
+                "due_at REAL NOT NULL, "
+                "created_at REAL NOT NULL, "
+                "expires_at REAL NOT NULL, "
+                "updated_at REAL NOT NULL, "
+                "last_error TEXT NOT NULL DEFAULT '')"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_tg_outbox_status_due "
+                "ON tg_outbox(status, due_at, id)"
+            )
+            self._conn.commit()
+
+    def add_runtime(self, account: str, seconds: int) -> None:
+        """当月行 UPSERT 累加。tick 累计核心入口，缺行则插入初值。"""
+        month = clock.current_month()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO runtime_counters (account, month, runtime_seconds) "
+                "VALUES (?, ?, ?) "
+                "ON CONFLICT (account, month) DO UPDATE SET "
+                "runtime_seconds = runtime_counters.runtime_seconds + ?",
+                (account, month, seconds, seconds),
+            )
+            self._conn.commit()
+
+    def get_runtimes(self) -> dict[str, int]:
+        """返回当月全部账号的累计时长；调用方对缺失账号按 0 处理。"""
+        month = clock.current_month()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT account, runtime_seconds FROM runtime_counters WHERE month = ?",
+                (month,),
+            ).fetchall()
+        return {acc: sec for acc, sec in rows}
+
+    def set_runtime(self, account: str, seconds: int) -> None:
+        """新账号虚拟起点：用现有均值初始化，防止独吞（state-machine.md §3.2）。"""
+        month = clock.current_month()
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO runtime_counters "
+                "(account, month, runtime_seconds) VALUES (?, ?, ?)",
+                (account, month, seconds),
+            )
+            self._conn.commit()
+
+    def add_traffic(self, account: str, gb: float) -> None:
+        """写入一条 CDT 用量快照（趋势 / 阈值守卫 / 每日汇总数据源）。"""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO traffic_snapshots (ts, account, gb) VALUES (?, ?, ?)",
+                (clock.now_iso(), account, gb),
+            )
+            self._conn.commit()
+
+    def latest_traffic_details(self) -> dict[str, tuple[float, str]]:
+        """每账号按自增 id 取唯一最新快照，返回 gb 与采集时间。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT t.account, t.gb, t.ts FROM traffic_snapshots t "
+                "JOIN (SELECT account, MAX(id) AS id FROM traffic_snapshots "
+                "GROUP BY account) latest ON latest.id = t.id"
+            ).fetchall()
+        return {acc: (gb, ts) for acc, gb, ts in rows}
+
+    def latest_traffic(self, max_age_sec: Optional[int] = None) -> dict[str, float]:
+        """返回最新流量；指定 max_age_sec 时自动排除过期快照。"""
+        details = self.latest_traffic_details()
+        if max_age_sec is None:
+            return {acc: gb for acc, (gb, _ts) in details.items()}
+        now = datetime.now(clock.APP_TZ).replace(tzinfo=None)
+        fresh: dict[str, float] = {}
+        for acc, (gb, ts) in details.items():
+            try:
+                age = (now - datetime.fromisoformat(ts).replace(tzinfo=None)).total_seconds()
+            except (TypeError, ValueError):
+                continue
+            # 少量 NTP 漂移可容忍；明显来自未来的数据不得绕过新鲜度守卫。
+            if ts[:7] == clock.current_month() and -300 <= age <= max_age_sec:
+                fresh[acc] = gb
+        return fresh
+
+    def record_bill_budget(self, account: str, month: str,
+                           amount: Optional[Decimal], error: str = "") -> None:
+        """保存本次状态及同月最高已知费用；失败不清除历史超额证据。"""
+        stamp = clock.now_iso()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT amount, highwater, queried_at FROM bill_budget "
+                "WHERE account = ? AND month = ?", (account, month),
+            ).fetchone()
+            old_amount, highwater, queried_at = row or (None, None, None)
+            if amount is not None and not error:
+                if not amount.is_finite() or amount < 0:
+                    raise ValueError("无效账单保护金额")
+                highwater = str(max(amount, Decimal(highwater))) if highwater is not None else str(amount)
+                old_amount, queried_at = str(amount), stamp
+            else:
+                error = error or "保护金额未知"
+            self._conn.execute(
+                "INSERT OR REPLACE INTO bill_budget "
+                "(account, month, amount, highwater, queried_at, attempted_at, error) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (account, month, old_amount, highwater, queried_at, stamp, error),
+            )
+            self._conn.commit()
+
+    def get_bill_budget(self, account: str) -> Optional[BillBudgetSnapshot]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT amount, highwater, queried_at, attempted_at, error "
+                "FROM bill_budget WHERE account = ? AND month = ?",
+                (account, clock.current_month()),
+            ).fetchone()
+        if row is None:
+            return None
+        return BillBudgetSnapshot(
+            Decimal(row[0]) if row[0] is not None else None,
+            Decimal(row[1]) if row[1] is not None else None, *row[2:])
+
+    def claim_bill_budget_alert(self, account: str, month: str) -> bool:
+        """每账号每月只认领一次超额通知；独立于可刷新的预算快照。"""
+        with self._lock:
+            if month != clock.current_month():
+                return False
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO bill_budget_alerts (account, month, ts) VALUES (?, ?, ?)",
+                (account, month, clock.now_iso()),
+            )
+            self._conn.commit()
+            return cursor.rowcount == 1
+
+    def log_event(self, kind: str, message: str) -> None:
+        """记录调度 / 熔断 / 抢占 / 恢复 / 告警流水，供 /last 与每日汇总。"""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO events (ts, kind, message) VALUES (?, ?, ?)",
+                (clock.now_iso(), kind, message),
+            )
+            self._conn.commit()
+
+    def recent_events(self, n: int = 10) -> list[tuple[str, str, str]]:
+        """返回最近 n 条事件 (ts, kind, message)，新→旧。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, kind, message FROM events ORDER BY id DESC LIMIT ?",
+                (n,),
+            ).fetchall()
+        return [(ts, kind, msg) for ts, kind, msg in rows]
+
+    DEFAULT_OUTBOX_RETENTION_SEC = 7 * 24 * 3600
+
+    def enqueue_tg_outbox(self, recipient: int, text: str, due_at: float,
+                          created_at: float, expires_at: float,
+                          max_pending: Optional[int] = None) -> bool:
+        """持久化待发 TG 消息；先清理已过期 pending 再检查上限。"""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tg_outbox SET status = 'dead', updated_at = ?, "
+                "last_error = CASE WHEN last_error = '' THEN 'expired' "
+                "ELSE 'expired (' || last_error || ')' END "
+                "WHERE status = 'pending' AND expires_at <= ?",
+                (float(created_at), float(created_at)),
+            )
+            if max_pending is not None:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM tg_outbox WHERE status = 'pending'"
+                ).fetchone()
+                if row and row[0] >= max_pending:
+                    self._conn.commit()
+                    return False
+            self._conn.execute(
+                "INSERT INTO tg_outbox "
+                "(recipient, text, status, attempts, due_at, created_at, expires_at, updated_at, last_error) "
+                "VALUES (?, ?, 'pending', 0, ?, ?, ?, ?, '')",
+                (int(recipient), text, float(due_at), float(created_at),
+                 float(expires_at), float(created_at)),
+            )
+            self._conn.commit()
+            return True
+
+    def drop_tg_outbox_for_unlisted(self, allowed_chat_ids) -> int:
+        """删除已从配置移除的接收者待发消息。"""
+        allowed = sorted({int(cid) for cid in allowed_chat_ids})
+        with self._lock:
+            if not allowed:
+                cur = self._conn.execute("DELETE FROM tg_outbox WHERE status = 'pending'")
+            else:
+                placeholders = ",".join("?" for _ in allowed)
+                cur = self._conn.execute(
+                    f"DELETE FROM tg_outbox WHERE status = 'pending' "
+                    f"AND recipient NOT IN ({placeholders})",
+                    allowed,
+                )
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
+    def expire_tg_outbox(self, now: Optional[float] = None) -> int:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE tg_outbox SET status = 'dead', updated_at = ?, "
+                "last_error = CASE WHEN last_error = '' THEN 'expired' "
+                "ELSE 'expired (' || last_error || ')' END "
+                "WHERE status = 'pending' AND expires_at <= ?",
+                (ts, ts),
+            )
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
+    def has_pending_tg_outbox(self) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM tg_outbox WHERE status = 'pending' LIMIT 1"
+            ).fetchone()
+        return row is not None
+
+    def next_tg_outbox_item(self, now: Optional[float] = None) -> tuple[
+        Optional[tuple[int, int, str, int, float]], Optional[float]
+    ]:
+        """返回 (到期单条消息, 下次唤醒时间)；不持有任何锁返回给调用方。"""
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, recipient, text, attempts, expires_at "
+                "FROM tg_outbox "
+                "WHERE status = 'pending' AND due_at <= ? "
+                "ORDER BY due_at ASC, id ASC LIMIT 1",
+                (ts,),
+            ).fetchone()
+            if row is not None:
+                return (int(row[0]), int(row[1]), str(row[2]), int(row[3]), float(row[4])), None
+            wake = self._conn.execute(
+                "SELECT MIN(CASE WHEN due_at < expires_at THEN due_at ELSE expires_at END) "
+                "FROM tg_outbox WHERE status = 'pending'"
+            ).fetchone()
+        next_wake_at = float(wake[0]) if wake and wake[0] is not None else None
+        return None, next_wake_at
+
+    def mark_tg_outbox_sent(self, msg_id: int, now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tg_outbox SET status = 'sent', attempts = attempts + 1, "
+                "updated_at = ?, last_error = '' WHERE id = ?",
+                (ts, int(msg_id)),
+            )
+            self._conn.commit()
+
+    def reschedule_tg_outbox(self, msg_id: int, due_at: float, reason: str,
+                             now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tg_outbox SET attempts = attempts + 1, due_at = ?, "
+                "updated_at = ?, last_error = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (float(due_at), ts, str(reason), int(msg_id)),
+            )
+            self._conn.commit()
+
+    def mark_tg_outbox_dead(self, msg_id: int, reason: str,
+                            now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE tg_outbox SET status = 'dead', attempts = attempts + 1, "
+                "updated_at = ?, last_error = ? WHERE id = ?",
+                (ts, str(reason), int(msg_id)),
+            )
+            self._conn.commit()
+
+    def delete_tg_outbox(self, msg_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM tg_outbox WHERE id = ?", (int(msg_id),))
+            self._conn.commit()
+
+    def cleanup_tg_outbox(self, retention_sec: float = DEFAULT_OUTBOX_RETENTION_SEC,
+                          now: Optional[float] = None) -> int:
+        ts = time.time() if now is None else float(now)
+        cutoff = ts - max(0.0, float(retention_sec))
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM tg_outbox WHERE status IN ('sent', 'dead') AND updated_at <= ?",
+                (cutoff,),
+            )
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
+    def cleanup_history(self, traffic_days: int, event_days: int,
+                        runtime_months: int, outbox_days: int = 7) -> dict[str, int]:
+        """删除过期历史；SQLite 会复用空闲页，避免数据库无限增长。"""
+        now = datetime.now(clock.APP_TZ).replace(tzinfo=None)
+        traffic_cutoff = (now - timedelta(days=traffic_days)).isoformat(timespec="seconds")
+        event_cutoff = (now - timedelta(days=event_days)).isoformat(timespec="seconds")
+        month_index = now.year * 12 + now.month - 1 - runtime_months
+        runtime_cutoff = f"{month_index // 12:04d}-{month_index % 12 + 1:02d}"
+        outbox_cutoff = time.time() - max(0, outbox_days) * 86400
+        with self._lock:
+            t_cur = self._conn.execute(
+                "DELETE FROM traffic_snapshots WHERE ts < ?", (traffic_cutoff,)
+            )
+            e_cur = self._conn.execute(
+                "DELETE FROM events WHERE ts < ?", (event_cutoff,)
+            )
+            r_cur = self._conn.execute(
+                "DELETE FROM runtime_counters WHERE month < ?", (runtime_cutoff,)
+            )
+            b_cur = self._conn.execute(
+                "DELETE FROM bill_budget WHERE month < ?", (runtime_cutoff,)
+            )
+            self._conn.execute(
+                "DELETE FROM bill_budget_alerts WHERE month < ?", (runtime_cutoff,)
+            )
+            o_cur = self._conn.execute(
+                "DELETE FROM tg_outbox WHERE status IN ('sent', 'dead') AND updated_at <= ?",
+                (outbox_cutoff,),
+            )
+            self._conn.commit()
+            self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        return {
+            "traffic": max(0, t_cur.rowcount),
+            "events": max(0, e_cur.rowcount),
+            "runtime": max(0, r_cur.rowcount),
+            "billing": max(0, b_cur.rowcount),
+            "outbox": max(0, o_cur.rowcount),
+        }
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._conn.close()
+
+
+class StateJson:
+    """流水线游标 + 全局态落盘（崩溃恢复依据，state-machine.md §4 / §13）。"""
+
+    def __init__(self, path: str) -> None:
+        self._path = path
+        self._lock = threading.RLock()
+        self._last_good: Optional[dict] = None
+        self._last_read_warning_at = 0.0
+
+    def load(self) -> dict:
+        """读取有效字典；运行中损坏时返回最后一次有效状态，避免误判为空。"""
+        with self._lock:
+            try:
+                with open(self._path, "r", encoding="utf-8") as fh:
+                    payload = json.load(fh)
+                if not isinstance(payload, dict):
+                    raise ValueError("根节点不是对象")
+                self._last_good = copy.deepcopy(payload)
+                return payload
+            except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError) as exc:
+                now = time.time()
+                if now - self._last_read_warning_at >= 60:
+                    fallback = "最后有效状态" if self._last_good is not None else "空状态"
+                    LOGGER.warning(
+                        "state.json 读取失败（%s），使用%s: %s",
+                        type(exc).__name__, fallback, exc,
+                    )
+                    self._last_read_warning_at = now
+                return copy.deepcopy(self._last_good) if self._last_good is not None else {}
+
+    def save(self, data: dict) -> None:
+        """原子写：先写临时文件再 os.replace 改名，避免半截文件；自动补 updated_at。"""
+        if not isinstance(data, dict):
+            raise ValueError("state.json 只能保存字典状态")
+        with self._lock:
+            payload = copy.deepcopy(data)
+            payload.pop("dns", None)  # v1 遗留字段；v2 不再维护 DNS
+            payload["updated_at"] = clock.now_iso()
+            tmp = f"{self._path}.tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, ensure_ascii=False, indent=2)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self._path)
+                parent = str(Path(self._path).resolve().parent)
+                dir_fd = os.open(parent, os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+                self._last_good = copy.deepcopy(payload)
+            except (OSError, TypeError, ValueError) as exc:
+                LOGGER.error("state.json 写入失败，已停止本轮状态推进: %s", exc)
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise

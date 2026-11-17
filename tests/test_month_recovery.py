@@ -3,12 +3,13 @@ import unittest
 from unittest.mock import patch
 
 import cdt_switcher as m
+from cdt_switcher import clock
 from tests.mock_e2e import make_world, ticks
 
 
 class MonthRecoveryTests(unittest.TestCase):
     def setUp(self):
-        ready = patch.object(m, 'month_recovery_ready', return_value=True)
+        ready = patch.object(clock, 'month_recovery_ready', return_value=True)
         ready.start()
         self.addCleanup(ready.stop)
 
@@ -86,7 +87,7 @@ class MonthRecoveryTests(unittest.TestCase):
     def test_before_0005_and_month_intent_do_not_release_current_breaker(self):
         r, f, store, journal, _ = self.world()
         self.old_breaker(r, journal)
-        with patch.object(m, 'month_recovery_ready', return_value=False):
+        with patch.object(clock, 'month_recovery_ready', return_value=False):
             r.month_reset()
             r.transition_tick()
             self.assertTrue(journal.load()['breaker_latched'])

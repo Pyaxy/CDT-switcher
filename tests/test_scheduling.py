@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cdt_switcher as m
@@ -128,13 +129,13 @@ class SchedulingTests(unittest.TestCase):
 class SchedulingConfigTests(unittest.TestCase):
     def setUp(self):
         config = Path(__file__).resolve().parents[1] / "config.example.yaml"
-        self.data = m.yaml.safe_load(config.read_text())
+        self.data = yaml.safe_load(config.read_text())
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
 
     def load(self, data):
         path = Path(self.temp.name) / "config.yaml"
-        path.write_text(m.yaml.safe_dump(data, sort_keys=False))
+        path.write_text(yaml.safe_dump(data, sort_keys=False))
         with patch.dict(os.environ, {}, clear=True):
             return m.load_config(str(path))
 

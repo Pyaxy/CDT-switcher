@@ -1,4 +1,5 @@
 """Regression tests for target-specific failure backoff and cleanup."""
+import time
 import unittest
 from unittest.mock import patch
 
@@ -22,7 +23,7 @@ class TargetBackoffTests(unittest.TestCase):
 
     def test_backoff_progression_and_all_cooling_does_not_break(self):
         r, f, store, journal, _ = self.world()
-        with patch.object(m.time, 'time', return_value=10000):
+        with patch.object(time, 'time', return_value=10000):
             for duration in (900, 1800, 3600, 3600):
                 r._backoff_target('A')
                 self.assertEqual(r._target_backoff['A'][1], 10000 + duration)

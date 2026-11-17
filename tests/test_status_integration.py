@@ -1,10 +1,12 @@
 """Offline integration of background publication and read-only HTTP snapshots."""
 import json
+import signal
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 import cdt_switcher as m
+from cdt_switcher import app
 from status_snapshot import StatusSnapshotStore
 from tests.mock_e2e import make_world
 
@@ -68,7 +70,7 @@ class StatusIntegrationTests(unittest.TestCase):
             )
             handlers = {}
             scheduler = Mock(running=True)
-            scheduler.start.side_effect = lambda: handlers[m.signal.SIGTERM](m.signal.SIGTERM, None)
+            scheduler.start.side_effect = lambda: handlers[signal.SIGTERM](signal.SIGTERM, None)
             server = Mock()
             saved_callback = []
             def start_page(listen, callback):
@@ -77,12 +79,12 @@ class StatusIntegrationTests(unittest.TestCase):
                 saved_callback.append(callback)
                 return server
             with ExitStack() as stack:
-                stack.enter_context(patch.object(m, "BackgroundScheduler", return_value=scheduler))
-                stack.enter_context(patch.object(m.signal, "signal", side_effect=lambda s,h: handlers.update({s:h})))
+                stack.enter_context(patch.object(app, "BackgroundScheduler", return_value=scheduler))
+                stack.enter_context(patch.object(signal, "signal", side_effect=lambda s,h: handlers.update({s:h})))
                 stack.enter_context(patch.object(m.Rotator, "tick"))
                 stack.enter_context(patch.object(m.Rotator, "traffic_job"))
-                stack.enter_context(patch.object(m, "start_status_server", side_effect=start_page))
-                m._run(cfg)
+                stack.enter_context(patch.object(app, "start_status_server", side_effect=start_page))
+                app._run(cfg)
             server.shutdown.assert_called_once()
             server.server_close.assert_called_once()
             self.assertTrue(saved_callback[0].__self__._closed)

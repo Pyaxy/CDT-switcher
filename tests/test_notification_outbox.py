@@ -1,13 +1,16 @@
 """持久化 Telegram outbox 队列：重启续发、退避重试、永久失败、过期清理与锁安全测试。"""
 import os
+import signal
 import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import Mock, patch
+import requests
 
 import cdt_switcher as m
+from cdt_switcher import app
 
 
 def _wait_until(predicate, timeout=3.0, interval=0.01):
@@ -133,7 +136,7 @@ class NotificationOutboxTests(unittest.TestCase):
 
         store2 = m.StateStore(self.db_path)
         self.addCleanup(store2.close)
-        with patch.object(m.requests, "post", side_effect=fake_post):
+        with patch.object(requests, "post", side_effect=fake_post):
             tg2 = m.TGClient(cfg, store=store2)
             self.addCleanup(tg2.stop)
             self.assertTrue(_wait_until(lambda: len(sent) == 1))
@@ -162,7 +165,7 @@ class NotificationOutboxTests(unittest.TestCase):
         def flaky_post(url, **kwargs):
             attempts.append(kwargs["json"]["text"])
             if len(attempts) == 1:
-                raise m.requests.ConnectionError("transient network drop")
+                raise requests.ConnectionError("transient network drop")
             if len(attempts) == 2:
                 return Resp(503, ok=False)
             return Resp(200, ok=True)
@@ -172,7 +175,7 @@ class NotificationOutboxTests(unittest.TestCase):
         m.TGClient.RETRY_BASE_SEC = 0.01
         m.TGClient.RETRY_MAX_SEC = 0.02
         try:
-            with patch.object(m.requests, "post", side_effect=flaky_post):
+            with patch.object(requests, "post", side_effect=flaky_post):
                 tg = m.TGClient(cfg, store=store)
                 self.addCleanup(tg.stop)
                 with patch.object(tg, "_send_once", wraps=tg._send_once) as send_once_spy, \
@@ -209,7 +212,7 @@ class NotificationOutboxTests(unittest.TestCase):
             calls.append(kwargs["json"]["chat_id"])
             return BadResp()
 
-        with patch.object(m.requests, "post", side_effect=bad_post):
+        with patch.object(requests, "post", side_effect=bad_post):
             tg = m.TGClient(cfg, store=store)
             self.addCleanup(tg.stop)
             tg.send("bad request")
@@ -244,7 +247,7 @@ class NotificationOutboxTests(unittest.TestCase):
 
         store2 = m.StateStore(self.db_path)
         self.addCleanup(store2.close)
-        with patch.object(m.requests, "post", side_effect=fake_post):
+        with patch.object(requests, "post", side_effect=fake_post):
             tg2 = m.TGClient(self._make_cfg(chat_ids=(101,)), store=store2)
             self.addCleanup(tg2.stop)
             self.assertTrue(
@@ -278,7 +281,7 @@ class NotificationOutboxTests(unittest.TestCase):
 
         store2 = m.StateStore(self.db_path)
         self.addCleanup(store2.close)
-        with patch.object(m.requests, "post", side_effect=fake_post):
+        with patch.object(requests, "post", side_effect=fake_post):
             tg2 = m.TGClient(self._make_cfg(), store=store2)
             self.addCleanup(tg2.stop)
             time.sleep(0.05)
@@ -317,7 +320,7 @@ class NotificationOutboxTests(unittest.TestCase):
                 conn2.close()
             return OkResp()
 
-        with patch.object(m.requests, "post", side_effect=checking_post):
+        with patch.object(requests, "post", side_effect=checking_post):
             tg = m.TGClient(cfg, store=store)
             self.addCleanup(tg.stop)
             tg.send("lock free send")
@@ -381,7 +384,7 @@ class NotificationOutboxTests(unittest.TestCase):
             self.assertTrue(allow_finish.wait(timeout=2.0))
             return OkResp()
 
-        with patch.object(m.requests, "post", side_effect=slow_post):
+        with patch.object(requests, "post", side_effect=slow_post):
             tg = m.TGClient(cfg, store=store)
             tg.send("inflight shutdown")
             self.assertTrue(send_started.wait(timeout=1.0))
@@ -463,17 +466,17 @@ class NotificationOutboxTests(unittest.TestCase):
         class TriggerExitScheduler(FakeScheduler):
             def start(self):
                 order.append("scheduler.start")
-                sig_handlers[m.signal.SIGTERM](m.signal.SIGTERM, None)
+                sig_handlers[signal.SIGTERM](signal.SIGTERM, None)
 
-        with patch.object(m, "BackgroundScheduler", TriggerExitScheduler), \
-                patch.object(m, "TGClient", side_effect=make_tg), \
+        with patch.object(app, "BackgroundScheduler", TriggerExitScheduler), \
+                patch.object(app, "TGClient", side_effect=make_tg), \
                 patch.object(real_tg_cls, "register_commands"), \
                 patch.object(real_tg_cls, "start_polling"), \
                 patch.object(m.Rotator, "traffic_job"), \
                 patch.object(m.Rotator, "tick"), \
-                patch.object(m.signal, "signal", side_effect=capture_signal), \
+                patch.object(signal, "signal", side_effect=capture_signal), \
                 patch.object(m.StateStore, "close", wrapped_close):
-            m._run(cfg)
+            app._run(cfg)
 
         self.assertIsNotNone(created_tg["tg"]._store)
         self.assertLess(order.index("tg.stop"), order.index("store.close"))

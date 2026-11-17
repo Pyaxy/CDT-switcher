@@ -91,3 +91,19 @@ ssh -N -L 8788:127.0.0.1:8788 user@控制机地址
 - TCP 探测验证端口连通性，业务认证及端到端可用性由业务客户端验证。
 
 状态、切换步骤、持久化和故障处理见[运行机制](docs/state-machine.md)。
+
+## 代码结构
+
+`cdt_switcher.py` 保留为启动入口，也支持 `python -m cdt_switcher config.yaml`。
+
+- `cdt_switcher/config.py`、`models.py`、`clock.py`：配置校验、共享数据类型与时间规则。
+- `cdt_switcher/aliyun.py`：阿里云 ECS/CDT API 适配。
+- `cdt_switcher/storage.py`：SQLite 数据与 JSON 切换进度持久化。
+- `cdt_switcher/telegram.py`：Telegram 收发、重试与持久发件箱。
+- `cdt_switcher/rotator.py`：节点选择、切换状态机、保护逻辑和报告。
+- `cdt_switcher/app.py`：进程锁、调度器、HTTP 服务与启动退出。
+- `billing_query.py`：账单查询及独立命令行入口。
+- `status_snapshot.py`、`status_page.py`：状态快照和只读 HTTP 服务。
+- `status_web/`：页面 HTML、CSS、JavaScript；启动状态页时组合为单个页面响应。
+
+部署时保留完整仓库，原 systemd 启动命令无需调整。

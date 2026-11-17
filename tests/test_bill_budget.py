@@ -8,10 +8,12 @@ import tempfile
 import threading
 import unittest
 from unittest.mock import patch
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import billing_query as b
 import cdt_switcher as m
+from cdt_switcher import clock, rotator as rotator_mod
 from tests.mock_e2e import assert_one_running, make_world, ticks
 
 
@@ -126,7 +128,7 @@ class BillBudgetTests(unittest.TestCase):
     def test_new_month_does_not_reuse_old_highwater_or_claim_zero(self):
         r, f, s, j, tg = self.world()
         s.record_bill_budget("A", m.current_month(), Decimal("10"))
-        with patch.object(m, "current_month", return_value="2099-01"):
+        with patch.object(clock, "current_month", return_value="2099-01"):
             self.assertFalse(r._bill_exceeded("A"))
             self.assertEqual(r._bill_budget_status("A")[0], "unknown")
             s.record_bill_budget("A", "2099-01", Decimal("0.3"))
@@ -134,11 +136,12 @@ class BillBudgetTests(unittest.TestCase):
 
     def test_result_crossing_month_boundary_cannot_authorize_new_month(self):
         r, f, s, j, tg = self.world()
-        with patch.object(m, "datetime", wraps=datetime) as clock:
-            clock.now.return_value = datetime(2099, 1, 31, 23, 59, tzinfo=b.BILL_TZ)
+        with patch.object(rotator_mod, "datetime", wraps=datetime) as mock_dt, \
+                patch.object(clock, "datetime", mock_dt):
+            mock_dt.now.return_value = datetime(2099, 1, 31, 23, 59, tzinfo=b.BILL_TZ)
             def finish_next_month(account, month):
                 self.assertEqual(month, "2099-01")
-                clock.now.return_value = datetime(2099, 2, 1, 0, 0, tzinfo=b.BILL_TZ)
+                mock_dt.now.return_value = datetime(2099, 2, 1, 0, 0, tzinfo=b.BILL_TZ)
                 return rows("0")
             with patch.object(b, "query_overview", side_effect=finish_next_month):
                 r._billing_report_text("A", force=True)
@@ -218,12 +221,12 @@ class BillBudgetTests(unittest.TestCase):
         assert_one_running(f, "B")
 
     def test_budget_config_validation_and_defaults(self):
-        data = m.yaml.safe_load((Path(__file__).resolve().parents[1] / "config.example.yaml").read_text())
+        data = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.example.yaml").read_text())
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
             path = Path(directory) / "config.yaml"
             def load(section):
                 data["billing"] = section
-                path.write_text(m.yaml.safe_dump(data))
+                path.write_text(yaml.safe_dump(data))
                 return m.load_config(str(path)).billing
             self.assertIsNone(load({"enabled": True}).threshold_usd)
             self.assertEqual(load({"enabled": True, "threshold_usd": 10}).threshold_usd, Decimal("10"))
@@ -267,7 +270,7 @@ class BillBudgetTests(unittest.TestCase):
         self.assertEqual(len(tg.messages), 2)
         r._bill_budget_alerts()
         self.assertEqual(len(tg.messages), 2)
-        with patch.object(m, "current_month", return_value="2099-01"):
+        with patch.object(clock, "current_month", return_value="2099-01"):
             for a in f:
                 s.record_bill_budget(a, "2099-01", Decimal("10") if a == "A" else Decimal("1"))
             r._bill_budget_alerts()

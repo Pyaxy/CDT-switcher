@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tests.mock_e2e import make_world, ticks
 import cdt_switcher as m
+from cdt_switcher import aliyun, app
 
 
 class SafetyTests(unittest.TestCase):
@@ -86,14 +87,14 @@ class SafetyTests(unittest.TestCase):
         for payload in invalid:
             with self.subTest(payload=payload):
                 with self.assertRaises(ValueError):
-                    m._parse_traffic_gb(payload)
-                f["A"].get_traffic_gb = lambda payload=payload: m._parse_traffic_gb(payload)
+                    aliyun._parse_traffic_gb(payload)
+                f["A"].get_traffic_gb = lambda payload=payload: aliyun._parse_traffic_gb(payload)
                 values, errors = r._refresh_traffic()
                 self.assertIn("A", errors)
                 self.assertNotIn("A", values)
                 self.assertEqual(s.latest_traffic()["A"], 180)
-        self.assertEqual(m._parse_traffic_gb({"TrafficDetails": []}), 0)
-        self.assertEqual(m._parse_traffic_gb({"TrafficDetails": [
+        self.assertEqual(aliyun._parse_traffic_gb({"TrafficDetails": []}), 0)
+        self.assertEqual(aliyun._parse_traffic_gb({"TrafficDetails": [
             {"BusinessRegionId": "cn-hongkong", "Traffic": "1073741824"},
             {"BusinessRegionId": "cn-beijing", "Traffic": 999}]}), 1)
 
@@ -369,8 +370,8 @@ class ProcessLockTests(unittest.TestCase):
         cfg = Mock()
         cfg.th.db_path = self.path
         cfg.th.state_path = str(Path(self.temp.name) / "other.json")
-        with m.ProcessLock([self.path]), patch.object(m, "load_config", return_value=cfg), \
-             patch.object(m, "_run") as run, patch.object(sys, "argv", ["cdt_switcher.py", self.path]):
+        with m.ProcessLock([self.path]), patch.object(app, "load_config", return_value=cfg), \
+             patch.object(app, "_run") as run, patch.object(sys, "argv", ["cdt_switcher.py", self.path]):
             with self.assertRaises(SystemExit):
                 m.main()
             run.assert_not_called()

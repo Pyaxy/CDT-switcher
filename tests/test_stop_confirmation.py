@@ -1,3 +1,4 @@
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -20,7 +21,7 @@ class StopConfirmationTests(unittest.TestCase):
         self.state = {}
 
     def gate(self, now):
-        with patch.object(m.time, 'time', return_value=now):
+        with patch.object(time, 'time', return_value=now):
             self.r._gate_t4(self.tr, self.obs, self.state)
 
     def test_first_alarm_retry_and_repeated_alarm(self):
@@ -43,7 +44,7 @@ class StopConfirmationTests(unittest.TestCase):
         self.gate(159)
         self.r._notify.assert_not_called()
         self.gate(160)
-        with patch.object(m.time, 'time', return_value=200):
+        with patch.object(time, 'time', return_value=200):
             self.assertTrue(self.r._return_to_stop_confirmation(self.tr, self.obs))
         self.assertEqual(self.tr['meta']['t4_started_at'], 200)
         self.gate(259)
@@ -62,7 +63,7 @@ class StopConfirmationTests(unittest.TestCase):
             observed.obs = m.OBS_STOPPED_SC
             observed.duty_on = True
         self.tr['step'] = m.STEP_T5
-        with patch.object(m.time, 'time', return_value=100):
+        with patch.object(time, 'time', return_value=100):
             self.r._gate_t5(self.tr, self.obs, self.state)
         self.r.clients['B'].set_duty.assert_called_once_with(False)
         self.assertEqual(self.tr['meta']['tag_retry_at']['A'], 110)
