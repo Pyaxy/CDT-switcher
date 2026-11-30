@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Optional
 
 from . import clock
-from .models import BillBudgetSnapshot, LOGGER
+from .models import BillBudgetSnapshot, LOGGER, RealtimeTrafficState
 
 
 class StateStore:
@@ -96,6 +96,24 @@ class StateStore:
                 "CREATE INDEX IF NOT EXISTS idx_tg_outbox_status_due "
                 "ON tg_outbox(status, due_at, id)"
             )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS realtime_traffic ("
+                "account TEXT NOT NULL, month TEXT NOT NULL, "
+                "month_bytes INTEGER NOT NULL DEFAULT 0, "
+                "last_raw_bytes INTEGER, "
+                "last_uptime INTEGER, "
+                "last_sample_time TEXT, "
+                "updated_at TEXT, "
+                "attempted_at TEXT NOT NULL, "
+                "error TEXT NOT NULL DEFAULT '', "
+                "counter_timezone TEXT, "
+                "source_uuid TEXT, "
+                "PRIMARY KEY (account, month))"
+            )
+            rt_columns = {col[1] for col in self._conn.execute("PRAGMA table_info(realtime_traffic)")}
+            for name in ("counter_timezone", "source_uuid"):
+                if name not in rt_columns:
+                    self._conn.execute(f"ALTER TABLE realtime_traffic ADD COLUMN {name} TEXT")
             self._conn.commit()
 
     def add_runtime(self, account: str, seconds: int) -> None:
@@ -222,6 +240,80 @@ class StateStore:
             )
             self._conn.commit()
             return cursor.rowcount == 1
+
+    @staticmethod
+    def _row_to_realtime_traffic(row: tuple) -> RealtimeTrafficState:
+        return RealtimeTrafficState(
+            month_bytes=int(row[0]),
+            last_raw_bytes=int(row[1]) if row[1] is not None else None,
+            last_uptime=int(row[2]) if row[2] is not None else None,
+            last_sample_time=str(row[3]) if row[3] is not None else None,
+            updated_at=str(row[4]) if row[4] is not None else None,
+            attempted_at=str(row[5]),
+            error=str(row[6] or ""),
+            counter_timezone=row[7],
+            source_uuid=row[8],
+        )
+
+    def get_realtime_traffic(self, account: str,
+                             month: Optional[str] = None) -> Optional[RealtimeTrafficState]:
+        target_month = clock.current_month() if month is None else month
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT month_bytes, last_raw_bytes, last_uptime, last_sample_time, "
+                "updated_at, attempted_at, error, counter_timezone, source_uuid "
+                "FROM realtime_traffic WHERE account = ? AND month = ?",
+                (account, target_month),
+            ).fetchone()
+        return self._row_to_realtime_traffic(row) if row is not None else None
+
+    def get_all_realtime_traffic(self, month: Optional[str] = None) -> dict[str, RealtimeTrafficState]:
+        target_month = clock.current_month() if month is None else month
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT account, month_bytes, last_raw_bytes, last_uptime, last_sample_time, "
+                "updated_at, attempted_at, error, counter_timezone, source_uuid "
+                "FROM realtime_traffic WHERE month = ?",
+                (target_month,),
+            ).fetchall()
+        return {str(row[0]): self._row_to_realtime_traffic(row[1:]) for row in rows}
+
+    def save_realtime_traffic(self, account: str, month: str,
+                              state: RealtimeTrafficState) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO realtime_traffic "
+                "(account, month, month_bytes, last_raw_bytes, last_uptime, "
+                "last_sample_time, updated_at, attempted_at, error, counter_timezone, source_uuid) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    account,
+                    month,
+                    int(state.month_bytes),
+                    state.last_raw_bytes,
+                    state.last_uptime,
+                    state.last_sample_time,
+                    state.updated_at,
+                    state.attempted_at,
+                    state.error,
+                    state.counter_timezone,
+                    state.source_uuid,
+                ),
+            )
+            self._conn.commit()
+
+    def record_realtime_traffic_error(self, account: str, month: str, error: str) -> None:
+        """保留已累计的实时月流量，仅更新最近尝试时间和错误说明。"""
+        stamp = clock.now_iso()
+        err = (error or "实时流量查询失败")[:300]
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO realtime_traffic (account, month, attempted_at, error) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT (account, month) DO UPDATE SET "
+                "attempted_at = excluded.attempted_at, error = excluded.error",
+                (account, month, stamp, err),
+            )
+            self._conn.commit()
 
     def log_event(self, kind: str, message: str) -> None:
         """记录调度 / 熔断 / 抢占 / 恢复 / 告警流水，供 /last 与每日汇总。"""
@@ -412,6 +504,9 @@ class StateStore:
             self._conn.execute(
                 "DELETE FROM bill_budget_alerts WHERE month < ?", (runtime_cutoff,)
             )
+            rt_cur = self._conn.execute(
+                "DELETE FROM realtime_traffic WHERE month < ?", (runtime_cutoff,)
+            )
             o_cur = self._conn.execute(
                 "DELETE FROM tg_outbox WHERE status IN ('sent', 'dead') AND updated_at <= ?",
                 (outbox_cutoff,),
@@ -423,6 +518,7 @@ class StateStore:
             "events": max(0, e_cur.rowcount),
             "runtime": max(0, r_cur.rowcount),
             "billing": max(0, b_cur.rowcount),
+            "realtime_traffic": max(0, rt_cur.rowcount),
             "outbox": max(0, o_cur.rowcount),
         }
 

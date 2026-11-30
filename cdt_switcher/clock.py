@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 TG_CONTROL_TTL_SEC = 120
@@ -28,6 +28,14 @@ def now_iso() -> str:
 def current_month() -> str:
     """返回当前月份 "YYYY-MM"，用作 runtime_counters 的分区键。"""
     return datetime.now(APP_TZ).strftime("%Y-%m")
+
+
+def monthly_counter_timezone(name: str) -> tzinfo:
+    if name in ("UTC", "Etc/UTC"):
+        return timezone.utc
+    if name == "Asia/Shanghai":
+        return APP_TZ
+    return ZoneInfo(name)
 
 
 def month_recovery_ready() -> bool:

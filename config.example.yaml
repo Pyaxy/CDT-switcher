@@ -16,6 +16,7 @@ accounts:
     # 未设置 instance_name 时使用观测到的 ECS InstanceName，未取得名称时使用账号键。
     # ecs_endpoint: ""             # 可选接入点，默认 ecs.<region>.aliyuncs.com
     # cdt_endpoint: "cdt.aliyuncs.com"
+    # komari_uuid: ""              # 启用 realtime_traffic 时必填，填 Komari 节点 UUID
   B:
     priority: 100
     region: cn-hongkong
@@ -61,6 +62,19 @@ billing:
 status_page:
   enabled: false                  # YAML 布尔值；默认关闭
   listen: "127.0.0.1:8788"        # 仅支持 127.0.0.1:<port> 或 [::1]:<port>；拒绝全网卡或非回环地址
+
+# 可选实时流量融合（默认关闭，修改后重启主程序）。
+# 周期读取 Komari Agent 每月 1 日重置的出站计数，按 UTC+8 归账，与官方 CDT 取较高值参与保护。
+# 启用时需为每个账号配置 komari_uuid，并使 Agent 的 --month-rotate 为 1、重置时区一致。
+realtime_traffic:
+  enabled: false                  # YAML 布尔值；默认关闭
+  provider: komari                # 目前支持 komari
+  base_url: "http://127.0.0.1:25774"  # Komari 服务端地址（同机建议回环地址）
+  api_key: ""                     # 仅 Komari 开启私有站点/鉴权时配置
+  interval_sec: 60                # 拉取间隔（秒）
+  stale_sec: 300                  # 样本最大年龄（秒），不能小于 interval_sec
+  counter_timezone: "Asia/Shanghai"  # 启用时必填；与所有受管 Agent 的实际运行时区一致
+  max_rate_mbps: 1200             # 单步合理速率上限（Mbps），用于过滤异常跳变样本
 
 # 以下字段均可省略。注明 ENV 的字段支持对应环境变量覆盖，环境变量优先。
 thresholds:

@@ -139,7 +139,7 @@ class NotificationOutboxTests(unittest.TestCase):
         with patch.object(requests.Session, "post", side_effect=fake_post):
             tg2 = m.TGClient(cfg, store=store2)
             self.addCleanup(tg2.stop)
-            self.assertTrue(_wait_until(lambda: len(sent) == 1))
+            self.assertTrue(_wait_until(lambda: _fetch_outbox(self.db_path)[0]["status"] == "sent"))
 
         self.assertEqual(sent, [(101, "persist across restart")])
         rows = _fetch_outbox(self.db_path)

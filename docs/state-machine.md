@@ -132,6 +132,7 @@
 | `state.json` | 全局状态、当班账号、切换游标、保护意图、超额宽限期截止时间和观测摘要。 | 临时文件写入、同步后替换目标文件。 |
 | SQLite `runtime_counters` | 账号按月累计的运行时长。 | SQLite 事务。 |
 | SQLite `traffic_snapshots` | 流量值及查询时间。 | SQLite 事务。 |
+| SQLite `realtime_traffic`（可选） | 账号按 UTC+8 自然月累计的实时出站流量与采样基线。 | SQLite 事务。 |
 | SQLite `events` | 调度与异常事件。 | SQLite 事务。 |
 | 账单缓存 | 当前月的格式化汇总、查询时间和失败状态。 | 仅内存，重启清空。 |
 | SQLite `bill_budget`（启用阈值后写入） | 账号按月的最新保护金额、最高已知金额、查询时间和失败状态。 | SQLite 事务；金额使用十进制文本保存，未知值不写成零。 |
@@ -150,6 +151,7 @@
 | 常规巡检及运行时长累计 | 60 秒 | `patrol_interval_sec` |
 | 快速控制循环 | 5 秒，最少 1 秒 | `probe_interval_sec` |
 | CDT 查询 | 20 分钟 | `traffic_interval_min` |
+| 实时流量采集（可选） | 60 秒 | `realtime_traffic.interval_sec`；仅启用后注册。 |
 | 账单保护查询（可选） | 启动后后台刷新，之后默认 60 分钟 | `billing.refresh_interval_min`；仅启用阈值后注册。 |
 | 每日运行报告 | 23:58，UTC+8 | 固定调度。 |
 | 月初检查与恢复 | 每月 1 日 00:05 后，UTC+8 | 定时触发，并在启动和巡检时补查。 |
@@ -158,6 +160,12 @@
 切换超时、库存退避、停机重试、告警节流和数据保留参数见 [config.example.yaml](../config.example.yaml)。超额切换宽限期通过 `quota_handover_grace_sec` 配置，默认 1800 秒；其中库存退避通过 `nostock_backoff_sec` 列表配置，默认 `[60, 120, 240, 480]` 秒；仅模板注明的字段支持环境变量覆盖。
 
 ## 9. 通知与可选功能
+
+可选实时流量融合（`realtime_traffic`）默认关闭。启用时为每个账号配置 `komari_uuid`，并在每台受管 Agent 上配置 `--month-rotate 1`。所有受管 Agent 应使用相同的运行时区，启用时必须在 `counter_timezone` 填写这个时区。采用 `Asia/Shanghai` 时，Agent 和 CDT 都按北京时间每月 1 日 00:00 切月。Komari 1.6.2 的 `common:getNodesLatestStatus` 会透传 Agent 的 `net_total_up`，控制器按 Agent 的计数周期读取增量，并以 UTC+8 自然月归账。
+
+若 Agent 按 UTC 重置，计数会在北京时间 1 日 08:00 归零。新 CDT 月的第一份旧 Agent 周期样本只建立基线，后续差值计入新月，Agent 重置后再接续当前周期的用量。月界到首份有效样本之间、以及采集跨过 Agent 重置时无法确认的流量，由官方 CDT 补足。旧账期、乱序、过期、速率异常或同一 Agent 周期内计数回退的样本会保留上次确认值，并报告采集异常。
+
+调度与交接保护使用 `max(CDT, 实时)`。候选选入仍要求官方 CDT 快照新鲜。Komari 采集失败期间，官方 CDT 和本月已经确认的 Komari 用量仍参与保护。
 
 通知包含调度开始、完成、保护停机、回收预警、额度事件和异常信息。显示名称优先采用 `instance_name`，账号键保留用于命令；`/last` 展示最近 10 条事件。网络发送由本地 SQLite 持久化发件箱（outbox）驱动，待发送通知先落盘再投递；遇到网络故障或服务重启时保留未完成记录并继续重试。由于外部 API 超时或服务在远端接收后、本地确认落盘前意外中断时无法实现跨系统严格一次性语义，极端情况下可能发生重复投递。
 

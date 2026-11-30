@@ -147,6 +147,9 @@ def _run(cfg: Config) -> None:
     # 启动即刷新 CDT，避免首次定时任务前把“未知流量”误当成 0。
     LOGGER.info("启动时刷新 CDT 流量")
     rotator.traffic_job()
+    if cfg.realtime_traffic.enabled:
+        LOGGER.info("启动时采集 %s 实时流量", cfg.realtime_traffic.provider)
+        rotator.realtime_traffic_job()
 
     # 首轮 UNKNOWN reconcile（只读不写云侧）
     try:
@@ -164,6 +167,10 @@ def _run(cfg: Config) -> None:
                       coalesce=True, max_instances=1, id="transition")
     scheduler.add_job(rotator.traffic_job, "interval", minutes=th.traffic_interval_min,
                       coalesce=True, max_instances=1, id="traffic")
+    if cfg.realtime_traffic.enabled:
+        scheduler.add_job(rotator.realtime_traffic_job, "interval",
+                          seconds=cfg.realtime_traffic.interval_sec,
+                          coalesce=True, max_instances=1, id="realtime_traffic")
     scheduler.add_job(rotator.daily_report, CronTrigger(hour=23, minute=58, timezone=clock.APP_TZ),
                       coalesce=True, max_instances=1, id="daily")
     scheduler.add_job(rotator.month_reset, CronTrigger(day=1, hour=0, minute=5, timezone=clock.APP_TZ),
@@ -218,6 +225,7 @@ def _run(cfg: Config) -> None:
             cleanup("webhook 监听", srv.server_close)
         if scheduler.running:
             cleanup("调度器", lambda: scheduler.shutdown(wait=True))
+        cleanup("实时流量客户端", rotator.close_realtime_client)
         cleanup("手动账单查询", rotator.wait_for_billing)
         cleanup("Telegram 发件箱", tg.stop)
         if status_srv is not None:

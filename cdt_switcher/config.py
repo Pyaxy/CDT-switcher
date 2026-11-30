@@ -9,14 +9,18 @@ import os
 import re
 from dataclasses import fields
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfoNotFoundError
 
 import yaml
 
+from . import clock
 from .models import (
     AccountCfg,
     BillingCfg,
     Config,
     LOGGER,
+    RealtimeTrafficCfg,
     SchedulingCfg,
     StatusPageCfg,
     TGCfg,
@@ -54,7 +58,10 @@ _BOOL_TRUE = ("1", "true", "yes", "on")
 _BOOL_FALSE = ("0", "false", "no", "off")
 _REMOVED_THRESHOLD_KEYS = {"dns_retry", "dns_retry_interval_sec"}
 _THRESHOLD_KEYS = {f.name for f in fields(Thresholds)}
-_TOP_LEVEL_KEYS = {"accounts", "telegram", "thresholds", "billing", "scheduling", "status_page"}
+_TOP_LEVEL_KEYS = {
+    "accounts", "telegram", "thresholds", "billing", "scheduling", "status_page", "realtime_traffic",
+}
+_REALTIME_TRAFFIC_KEYS = {f.name for f in fields(RealtimeTrafficCfg)}
 
 
 def parse_webhook_listen(listen: str) -> tuple[str, int]:
@@ -112,6 +119,7 @@ def _validate_config(accounts: dict[str, AccountCfg], th: Thresholds) -> None:
     if not accounts:
         raise ValueError("配置中未定义任何账号（accounts 为空）")
     instance_ids: set[str] = set()
+    komari_uuids: set[str] = set()
     for name, ac in accounts.items():
         if not isinstance(name, str) or not name.strip():
             raise ValueError("accounts 的账号键必须是非空字符串")
@@ -130,6 +138,15 @@ def _validate_config(accounts: dict[str, AccountCfg], th: Thresholds) -> None:
         if ac.instance_id in instance_ids:
             raise ValueError(f"instance_id 重复: {ac.instance_id}")
         instance_ids.add(ac.instance_id)
+        if not isinstance(ac.komari_uuid, str):
+            raise ValueError(f"账号 {name} 的 komari_uuid 必须是字符串")
+        ac.komari_uuid = ac.komari_uuid.strip()
+        if ac.komari_uuid:
+            if ac.komari_uuid.startswith("YOUR_"):
+                raise ValueError(f"账号 {name} 的 komari_uuid 仍使用示例占位符")
+            if ac.komari_uuid in komari_uuids:
+                raise ValueError(f"komari_uuid 重复: {ac.komari_uuid}")
+            komari_uuids.add(ac.komari_uuid)
 
     positive_ints = (
         "patrol_interval_sec", "traffic_interval_min", "start_timeout_sec", "quota_handover_grace_sec",
@@ -194,6 +211,7 @@ def load_config(path: str = "config.yaml") -> Config:
                 ecs_endpoint=ac.get("ecs_endpoint", ""),
                 cdt_endpoint=ac.get("cdt_endpoint", "cdt.aliyuncs.com"),
                 priority=ac.get("priority", 100),
+                komari_uuid=ac.get("komari_uuid", ""),
             )
         except KeyError as e:
             raise ValueError(f"账号 {name} 缺少必填字段: {e}") from e
@@ -273,5 +291,83 @@ def load_config(path: str = "config.yaml") -> Config:
         raise ValueError("status_page 必须是对象，enabled 必须为布尔值")
     page_cfg = StatusPageCfg(**{k: page_raw[k] for k in ("enabled", "listen") if k in page_raw})
     parse_listen_address(page_cfg.listen)
+
+    rt_raw = data.get("realtime_traffic", {})
+    if rt_raw is None:
+        rt_raw = {}
+    if not isinstance(rt_raw, dict):
+        raise ValueError("realtime_traffic 必须是对象")
+    for k in rt_raw:
+        if k not in _REALTIME_TRAFFIC_KEYS:
+            LOGGER.warning("未知 realtime_traffic 字段: %s，已忽略", k)
+    rt_enabled = rt_raw.get("enabled", False)
+    if type(rt_enabled) is not bool:
+        raise ValueError("realtime_traffic.enabled 必须是布尔值 true 或 false")
+    rt_provider = rt_raw.get("provider", "komari")
+    if not isinstance(rt_provider, str) or rt_provider != "komari":
+        raise ValueError("realtime_traffic.provider 目前仅支持 komari")
+    rt_base_url = rt_raw.get("base_url", "http://127.0.0.1:25774")
+    if not isinstance(rt_base_url, str) or not rt_base_url.strip():
+        raise ValueError("realtime_traffic.base_url 必须是非空 URL 字符串")
+    rt_base_url = rt_base_url.strip().rstrip("/")
+    try:
+        parsed_url = urlsplit(rt_base_url)
+        port = parsed_url.port
+    except ValueError:
+        raise ValueError("realtime_traffic.base_url 必须是有效的 http/https URL") from None
+    if (parsed_url.scheme not in ("http", "https") or not parsed_url.hostname
+            or parsed_url.username is not None or port == 0 or "?" in rt_base_url or "#" in rt_base_url
+            or any(ch.isspace() for ch in rt_base_url)):
+        raise ValueError("realtime_traffic.base_url 必须是有效的 http/https 基址")
+    rt_api_key = rt_raw.get("api_key", "")
+    if not isinstance(rt_api_key, str):
+        raise ValueError("realtime_traffic.api_key 必须是字符串")
+    rt_api_key = rt_api_key.strip()
+    if rt_api_key.startswith("YOUR_"):
+        raise ValueError("realtime_traffic.api_key 仍使用示例占位符")
+    rt_interval = rt_raw.get("interval_sec", 60)
+    if type(rt_interval) is not int or rt_interval <= 0:
+        raise ValueError("realtime_traffic.interval_sec 必须是正整数")
+    rt_stale = rt_raw.get("stale_sec", 300)
+    if type(rt_stale) is not int or rt_stale <= 0:
+        raise ValueError("realtime_traffic.stale_sec 必须是正整数")
+    if rt_stale < rt_interval:
+        raise ValueError("realtime_traffic.stale_sec 不能小于 interval_sec")
+    raw_rate = rt_raw.get("max_rate_mbps", 1200.0)
+    if type(raw_rate) not in (int, float):
+        raise ValueError("realtime_traffic.max_rate_mbps 必须是正数")
+    try:
+        rt_rate = float(raw_rate)
+    except OverflowError as exc:
+        raise ValueError("realtime_traffic.max_rate_mbps 超出数值范围") from exc
+    if not math.isfinite(rt_rate) or rt_rate <= 0:
+        raise ValueError("realtime_traffic.max_rate_mbps 必须是有限正数")
+    if rt_enabled:
+        missing_uuids = [name for name, ac in accounts.items() if not ac.komari_uuid]
+        if missing_uuids:
+            raise ValueError(
+                f"启用 realtime_traffic 时，以下账号缺少 komari_uuid: {', '.join(missing_uuids)}"
+            )
+        if "counter_timezone" not in rt_raw:
+            raise ValueError("启用 realtime_traffic 时，必须配置 realtime_traffic.counter_timezone")
+    rt_timezone = rt_raw.get("counter_timezone", RealtimeTrafficCfg.counter_timezone)
+    if not isinstance(rt_timezone, str) or not rt_timezone.strip():
+        raise ValueError("realtime_traffic.counter_timezone 必须是有效的 IANA 时区")
+    rt_timezone = rt_timezone.strip()
+    try:
+        clock.monthly_counter_timezone(rt_timezone)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ValueError("realtime_traffic.counter_timezone 必须是有效的 IANA 时区") from None
+    rt_cfg = RealtimeTrafficCfg(
+        enabled=rt_enabled,
+        provider=rt_provider,
+        base_url=rt_base_url,
+        api_key=rt_api_key,
+        interval_sec=rt_interval,
+        stale_sec=rt_stale,
+        max_rate_mbps=rt_rate,
+        counter_timezone=rt_timezone,
+    )
     return Config(accounts=accounts, tg=tg, th=th, billing=bill_cfg,
-                  scheduling=SchedulingCfg(strategy=strategy), status_page=page_cfg)
+                  scheduling=SchedulingCfg(strategy=strategy), status_page=page_cfg,
+                  realtime_traffic=rt_cfg)
