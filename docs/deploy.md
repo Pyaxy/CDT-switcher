@@ -179,7 +179,7 @@ PY
 启用账单功能时，另执行：
 
 ```bash
-runuser -u cdt-switcher -- .venv/bin/python billing_query.py --config config.yaml
+runuser -u cdt-switcher -- .venv/bin/python -m cdt_switcher.billing --config config.yaml
 ```
 
 这些只读检查不验证启停和标签写权限。写权限及完整切换流程需在服务启动后的维护窗口验证。
@@ -275,7 +275,7 @@ journalctl -u cdt-switcher -n 50 --no-pager
 
 更新前可按下一节备份。若源码存在本地修改，先检查差异；`--ff-only` 不会强行覆盖本地分支。依赖文件未变化时可跳过依赖安装。`config.yaml` 和运行状态不由 Git 跟踪，需按更新说明手动合并新增配置字段。
 
-若更新了 service 文件且需采用其变更，重新安装 unit 并执行 `daemon-reload`，保留已有 drop-in。仅修改 `config.yaml` 时，编辑后直接重启服务即可。
+若更新了 `cdt-switcher.service`（例如从旧版 `cdt_switcher.py` 入口切换为 `python -m cdt_switcher`）且需采用其变更，请重新安装 unit（`install -m 644 /opt/cdt-switcher/cdt-switcher.service /etc/systemd/system/cdt-switcher.service`）并执行 `systemctl daemon-reload`，保留已有 drop-in。仅修改 `config.yaml` 时，编辑后直接重启服务即可。
 
 ## 8. 备份与迁移
 

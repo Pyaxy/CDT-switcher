@@ -124,7 +124,7 @@ def is_allowed_host(host_header: str) -> bool:
     return host_part.lower() in ("127.0.0.1", "localhost")
 
 
-_ASSET_DIR = Path(__file__).resolve().parent / "status_web"
+_ASSET_DIR = Path(__file__).resolve().parent / "web"
 
 
 def _load_status_html() -> str:

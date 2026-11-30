@@ -11,7 +11,6 @@ from dataclasses import fields
 from decimal import Decimal, InvalidOperation
 
 import yaml
-from status_page import parse_listen_address
 
 from .models import (
     AccountCfg,
@@ -23,6 +22,7 @@ from .models import (
     TGCfg,
     Thresholds,
 )
+from .status.page import parse_listen_address
 
 # 环境变量 → Thresholds 字段
 _ENV_TYPE_MAP = {

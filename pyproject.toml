@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cdt-switcher"
+version = "0.1.0"
+description = "Aliyun international multi-account ECS rotator with CDT quota protection"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "requests>=2.34.2",
+  "PyYAML>=6.0.3",
+  "APScheduler>=3.11.3",
+  "alibabacloud-tea-openapi>=0.4.6",
+  "alibabacloud-tea-util>=0.3.15",
+]
+
+[project.scripts]
+cdt-switcher = "cdt_switcher.app:main"
+cdt-switcher-billing = "cdt_switcher.billing:main"
+
+[tool.setuptools.packages.find]
+include = ["cdt_switcher*"]
+
+[tool.setuptools.package-data]
+"cdt_switcher.status" = ["web/*"]

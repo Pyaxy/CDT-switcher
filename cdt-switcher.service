@@ -10,7 +10,7 @@ User=cdt-switcher
 Group=cdt-switcher
 UMask=0077
 WorkingDirectory=/opt/cdt-switcher
-ExecStart=/opt/cdt-switcher/.venv/bin/python /opt/cdt-switcher/cdt_switcher.py /opt/cdt-switcher/config.yaml
+ExecStart=/opt/cdt-switcher/.venv/bin/python -m cdt_switcher /opt/cdt-switcher/config.yaml
 Environment=TZ=Asia/Shanghai
 Restart=always
 RestartSec=5

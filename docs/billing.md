@@ -1,6 +1,6 @@
 # 账单查询配置指南
 
-账单功能用于查询阿里云国际站账户的月度税前费用。主程序通过 Telegram 提供本月账单查询，并在每日运行报告中附加各账户费用；`billing_query.py` 提供独立终端入口，用于授权验证、金额核对和历史月份查询。
+账单功能用于查询阿里云国际站账户的月度税前费用。主程序通过 Telegram 提供本月账单查询，并在每日运行报告中附加各账户费用；`python -m cdt_switcher.billing`（对应模块 `cdt_switcher/billing.py`）提供独立终端入口，用于授权验证、金额核对和历史月份查询。
 
 查询接口为 `QueryBillOverview`，统计范围为 AccessKey 所属账户。默认用于费用展示；显式设置美元阈值后，也可作为实例调度的额外保护条件。账户创建及基础权限见[控制台准备与最小权限](permissions.md)。
 
@@ -57,7 +57,7 @@ billing 配置包含 `enabled` 开关。缓存复用窗口固定为 300 秒，�
 完成 RAM 授权后，在项目目录使用虚拟环境执行。按[部署指南](deploy.md)使用服务用户安装时，在以下命令前添加 `runuser -u cdt-switcher --`：
 
 ```bash
-.venv/bin/python billing_query.py --config config.yaml --account A
+.venv/bin/python -m cdt_switcher.billing --config config.yaml --account A
 ```
 
 将 `A` 替换为实际账号键，在费用控制台选择相同账户和月份，核对产品分类及税前金额。
@@ -132,19 +132,19 @@ Telegram 入口仅支持本月查询，不接受月份或强制刷新参数。�
 
 ```bash
 # 全部配置账户，UTC+8 当前月份
-.venv/bin/python billing_query.py --config config.yaml
+.venv/bin/python -m cdt_switcher.billing --config config.yaml
 
 # 指定账户，当前月份
-.venv/bin/python billing_query.py --config config.yaml --account A
+.venv/bin/python -m cdt_switcher.billing --config config.yaml --account A
 
 # 指定账户及历史月份
-.venv/bin/python billing_query.py --config config.yaml --account A --month 2026-08
+.venv/bin/python -m cdt_switcher.billing --config config.yaml --account A --month 2026-08
 
 # 指定配置文件的绝对路径
-.venv/bin/python billing_query.py --config /path/to/config.yaml --account A
+.venv/bin/python -m cdt_switcher.billing --config /path/to/config.yaml --account A
 
 # 仅显示参数，不发起请求
-.venv/bin/python billing_query.py --help
+.venv/bin/python -m cdt_switcher.billing --help
 ```
 
 终端入口仅从 YAML 读取账户配置，不读取 `.env` 或额外覆盖凭据。每次执行均重新查询，不复用主程序缓存。
@@ -178,7 +178,7 @@ Telegram 入口仅支持本月查询，不接受月份或强制刷新参数。�
 | 报告显示旧数据 | 本轮刷新失败；按上次成功查询时间判断数据时效，排查失败原因后重新查询。 |
 | 金额与单台 ECS 的估算费用不一致 | 本功能查询账户级账单，应按相同账户、月份、币种和账单类型核对费用控制台。 |
 
-更新时请保留完整仓库，包括 `cdt_switcher/` 包、根目录 Python 模块和 `status_web/` 页面资源；不要只复制启动文件。通用更新与服务管理步骤见[部署教程](deploy.md)。
+更新时请保留完整仓库（包括 `cdt_switcher/` 包及其子包与页面资源）；不要只复制单个文件。通用更新与服务管理步骤见[部署教程](deploy.md)。
 
 ## 8. 可选美元阈值保护
 

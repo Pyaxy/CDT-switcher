@@ -11,35 +11,31 @@ import sqlite3
 import threading
 import time
 from collections.abc import Iterable, Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 from urllib.parse import quote
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from ..clock import APP_TZ
+from ..models import (
+    GS_BREAKER,
+    GS_MULTI,
+    GS_STEADY,
+    GS_TRANSITION,
+    GS_UNKNOWN,
+    GS_ZERO,
+    OBS_NOT_FOUND,
+    OBS_RUNNING,
+    OBS_STARTING,
+    OBS_STOPPED_KM,
+    OBS_STOPPED_SC,
+    OBS_STOPPING,
+    OBS_UNKNOWN,
+    STEP_T5,
+)
 
 LOGGER = logging.getLogger("cdt_switcher.status_snapshot")
 
-try:
-    APP_TZ = ZoneInfo("Asia/Shanghai")
-except ZoneInfoNotFoundError:
-    APP_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
-
-OBS_RUNNING = "RUNNING"
-OBS_STARTING = "STARTING"
-OBS_STOPPING = "STOPPING"
-OBS_STOPPED_SC = "STOPPED_SC"
-OBS_STOPPED_KM = "STOPPED_KM"
-OBS_NOT_FOUND = "NOT_FOUND"
-OBS_UNKNOWN = "UNKNOWN"
-
-GS_STEADY = "STEADY"
-GS_TRANSITION = "TRANSITION"
-GS_BREAKER = "BREAKER"
-GS_MULTI = "DEGRADED_MULTI"
-GS_ZERO = "DEGRADED_ZERO"
-GS_UNKNOWN = "UNKNOWN"
-
-STEP_T5 = "T5"
 DEFAULT_STALE_AFTER_SEC = 180
 MAX_EVENTS = 10
 

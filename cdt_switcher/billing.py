@@ -1,6 +1,6 @@
 """One-shot, read-only Alibaba Cloud international account bill query.
 
-Does not import the controller, poll Telegram, or persist runtime state.
+Does not start the controller, poll Telegram, or persist runtime state.
 """
 from __future__ import annotations
 
