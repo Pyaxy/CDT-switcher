@@ -63,6 +63,10 @@ class StateStore:
                 "PRIMARY KEY (account, month))"
             )
             self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS traffic_warning_alerts ("
+                "account TEXT NOT NULL, month TEXT NOT NULL, PRIMARY KEY (account, month))"
+            )
+            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_traffic_account_id "
                 "ON traffic_snapshots(account, id DESC)"
             )
@@ -339,29 +343,52 @@ class StateStore:
                           created_at: float, expires_at: float,
                           max_pending: Optional[int] = None) -> bool:
         """持久化待发 TG 消息；先清理已过期 pending 再检查上限。"""
-        with self._lock:
-            self._conn.execute(
-                "UPDATE tg_outbox SET status = 'dead', updated_at = ?, "
-                "last_error = CASE WHEN last_error = '' THEN 'expired' "
-                "ELSE 'expired (' || last_error || ')' END "
-                "WHERE status = 'pending' AND expires_at <= ?",
-                (float(created_at), float(created_at)),
+        with self._lock, self._conn:
+            return self._enqueue_tg_outbox([(recipient, text)], due_at, created_at, expires_at, max_pending)
+
+    def _enqueue_tg_outbox(self, messages: list[tuple[int, str]], due_at: float,
+                           created_at: float, expires_at: float, max_pending: Optional[int]) -> bool:
+        """在调用方已持锁的事务中入队。"""
+        self._conn.execute(
+            "UPDATE tg_outbox SET status = 'dead', updated_at = ?, "
+            "last_error = CASE WHEN last_error = '' THEN 'expired' "
+            "ELSE 'expired (' || last_error || ')' END "
+            "WHERE status = 'pending' AND expires_at <= ?",
+            (float(created_at), float(created_at)),
+        )
+        if max_pending is not None:
+            pending, = self._conn.execute(
+                "SELECT COUNT(*) FROM tg_outbox WHERE status = 'pending'"
+            ).fetchone()
+            if pending + len(messages) > max_pending:
+                return False
+        self._conn.executemany(
+            "INSERT INTO tg_outbox "
+            "(recipient, text, status, attempts, due_at, created_at, expires_at, updated_at, last_error) "
+            "VALUES (?, ?, 'pending', 0, ?, ?, ?, ?, '')",
+            [(int(recipient), text, float(due_at), float(created_at), float(expires_at), float(created_at))
+             for recipient, text in messages],
+        )
+        return True
+
+    def enqueue_traffic_warning(self, account: str, month: str, messages: list[tuple[int, str]],
+                                now: float, expires_at: float, max_pending: int) -> bool:
+        """把本月预警去重标记和所有授权聊天的通知一起提交。"""
+        with self._lock, self._conn:
+            if month != clock.current_month() or not messages:
+                return False
+            if self._conn.execute(
+                "SELECT 1 FROM traffic_warning_alerts WHERE account = ? AND month = ?", (account, month)
+            ).fetchone():
+                return False
+            claim = self._conn.execute(
+                "INSERT OR IGNORE INTO traffic_warning_alerts (account, month) VALUES (?, ?)", (account, month)
             )
-            if max_pending is not None:
-                row = self._conn.execute(
-                    "SELECT COUNT(*) FROM tg_outbox WHERE status = 'pending'"
-                ).fetchone()
-                if row and row[0] >= max_pending:
-                    self._conn.commit()
-                    return False
-            self._conn.execute(
-                "INSERT INTO tg_outbox "
-                "(recipient, text, status, attempts, due_at, created_at, expires_at, updated_at, last_error) "
-                "VALUES (?, ?, 'pending', 0, ?, ?, ?, ?, '')",
-                (int(recipient), text, float(due_at), float(created_at),
-                 float(expires_at), float(created_at)),
-            )
-            self._conn.commit()
+            if claim.rowcount == 0:
+                return False
+            if not self._enqueue_tg_outbox(messages, now, now, expires_at, max_pending):
+                self._conn.rollback()
+                return False
             return True
 
     def drop_tg_outbox_for_unlisted(self, allowed_chat_ids) -> int:
@@ -503,6 +530,9 @@ class StateStore:
             )
             self._conn.execute(
                 "DELETE FROM bill_budget_alerts WHERE month < ?", (runtime_cutoff,)
+            )
+            self._conn.execute(
+                "DELETE FROM traffic_warning_alerts WHERE month < ?", (runtime_cutoff,)
             )
             rt_cur = self._conn.execute(
                 "DELETE FROM realtime_traffic WHERE month < ?", (runtime_cutoff,)

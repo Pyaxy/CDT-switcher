@@ -6,7 +6,7 @@ import math
 import queue
 import threading
 import time
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 import requests
 
@@ -179,10 +179,8 @@ class TGClient:
                     reason += f" ({safe})"
         return False, status == 429 or status >= 500, self._retry_after(resp), reason
 
-    def send(self, text: str, ttl_sec: Optional[float] = None) -> None:
-        # 发送线程与状态机解耦；网络失败进入重试队列，绝不拖死或打断切换。
-        if not self._token or not self._chat_ids:
-            return
+    @staticmethod
+    def _message_chunks(text: str) -> Iterator[str]:
         # 全部通知均为纯文本：统一转义 & < >，防止内容含特殊字符导致 TG 400 静默丢失
         # 产品明细可能超出单条消息上限；先按原文分段，再转义，避免切断 HTML 实体。
         # 1800 个 Unicode 字符最多占 3600 个 UTF-16 单元，留出余量。
@@ -193,12 +191,32 @@ class TGClient:
                 if newline >= 0:
                     end = newline + 1
             chunk, text = text[:end], text[end:]
-            safe = chunk.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            yield chunk.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+    def send(self, text: str, ttl_sec: Optional[float] = None) -> None:
+        # 发送线程与状态机解耦；网络失败进入重试队列，绝不拖死或打断切换。
+        if not self._token or not self._chat_ids:
+            return
+        for chunk in self._message_chunks(text):
             for cid in self._chat_ids:
                 if ttl_sec is None:
-                    self._enqueue_send(cid, safe)
+                    self._enqueue_send(cid, chunk)
                 else:
-                    self._enqueue_send(cid, safe, ttl_sec=ttl_sec)
+                    self._enqueue_send(cid, chunk, ttl_sec=ttl_sec)
+
+    def send_traffic_warning(self, account: str, month: str, text: str) -> bool:
+        """本月预警成功持久化入队时才返回 True。"""
+        if self._store is None or not self._token or not self._chat_ids:
+            return False
+        messages = [(cid, chunk) for chunk in self._message_chunks(text) for cid in self._chat_ids]
+        now = time.time()
+        if not self._store.enqueue_traffic_warning(
+            account, month, messages, now, now + self.DEFAULT_TTL_SEC, self.MAX_QUEUE_SIZE,
+        ):
+            return False
+        self._send_wake.set()
+        self._ensure_send_worker()
+        return True
 
     def _send_loop(self) -> None:
         if self._store is not None:

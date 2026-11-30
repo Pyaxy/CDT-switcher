@@ -65,6 +65,7 @@ from .telegram import TGClient
 class Rotator:
     MAX_INTENT_QUEUE_SIZE = 100
     BILL_REUSE_SEC = 300  # 手动查询五分钟内复用本轮成功或失败结果
+    TRAFFIC_WARNING_FRACTION = 0.85
 
     def __init__(self, cfg: Config, store: StateStore, sj: StateJson, tg: TGClient,
                  snapshot_store: Optional[StatusSnapshotStore] = None) -> None:
@@ -210,9 +211,12 @@ class Rotator:
             self._traffic_errors = dict(errors)
             st = self.sj.load()
             duty = st.get("duty_account")
+            month = clock.current_month()
             traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
             if duty in traffic and traffic[duty] >= self.cfg.th.traffic_threshold_gb:
                 self.submit_intent("TRAFFIC", account=duty)
+            else:
+                self._warn_duty_traffic(st, month, traffic)
         if values:
             summary = ", ".join(f"{name}={gb:.1f}GB" for name, gb in values.items())
             LOGGER.info("CDT 流量刷新完成: %s", summary)
@@ -260,6 +264,27 @@ class Rotator:
             return True
         rt_gb = self._realtime_traffic_gb(account, rt_map)
         return rt_gb is not None and rt_gb >= thresh
+
+    def _traffic_warning_text(self, cdt_gb: Optional[float], rt_gb: Optional[float]) -> Optional[str]:
+        used = max(cdt_gb or 0.0, rt_gb or 0.0)
+        threshold = self.cfg.th.traffic_threshold_gb
+        if not threshold * self.TRAFFIC_WARNING_FRACTION <= used < threshold:
+            return None
+        percent = min(99, int(used / threshold * 100))
+        return (f"接近流量保护阈值，已用 {used:.1f} / {threshold:.1f} GiB（{percent}%），"
+                f"距流量保护阈值还剩 {threshold - used:.1f} GiB")
+
+    def _warn_duty_traffic(self, state: dict, month: str, cdt_traffic: dict[str, float],
+                           rt_map: Optional[dict[str, RealtimeTrafficState]] = None) -> None:
+        duty = state.get("duty_account")
+        if duty not in self.cfg.accounts or state.get("global_state") == GS_BREAKER or state.get("breaker_latched"):
+            return
+        warning = self._traffic_warning_text(cdt_traffic.get(duty), self._realtime_traffic_gb(duty, rt_map))
+        if warning:
+            self._notify(
+                "流量预警", f"{month} 当班节点 {self._account_label(duty)}\n{warning}",
+                traffic_warning=(duty, month),
+            )
 
     def close_realtime_client(self) -> None:
         client = getattr(self, "_realtime_client", None)
@@ -317,10 +342,13 @@ class Rotator:
                             f"节点 {self._account_label(name)} {warning}。",
                         )
 
-                duty = self.sj.load().get("duty_account")
+                state = self.sj.load()
+                duty = state.get("duty_account")
                 cdt_traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
                 if duty in self.cfg.accounts and self._traffic_exceeded(duty, cdt_traffic, rt_map):
                     self.submit_intent("TRAFFIC", account=duty)
+                else:
+                    self._warn_duty_traffic(state, month, cdt_traffic, rt_map)
         except Exception:
             LOGGER.exception("realtime_traffic_job 异常")
 
@@ -342,7 +370,7 @@ class Rotator:
                     bill_report = "\n\n" + self._billing_report_text(force=True)
                 except Exception:
                     bill_report = "\n\n⚠️ 账单查询未完成，金额未知。"
-            report = self._summary_text("🕘 每日运行报告") + bill_report
+            report = self._summary_text("🕘 每日运行报告", include_traffic_warning=True) + bill_report
             self.tg.send(report)
             self.store.log_event("daily", "每日汇总已进入发送队列")
         except Exception:
@@ -792,6 +820,7 @@ class Rotator:
             self._breaker_requested.clear()  # 落盘成功后才确认消费
             self._pending = [it for it in self._pending if it.get("type") == "TRAFFIC_REFRESH"]
         runtimes = self.store.get_runtimes()
+        month = clock.current_month()
         traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
         self._enforce_quota_deadlines(obs, runtimes, traffic)
         if self._freeze_unknown(obs):
@@ -800,6 +829,9 @@ class Rotator:
         if self._first_done:
             self._reconcile_month()
         state = self.sj.load()
+        duty_obs = obs.get(state.get("duty_account"))
+        if duty_obs is not None and duty_obs.obs == OBS_RUNNING:
+            self._warn_duty_traffic(state, month, traffic)
         tr = state.get("transition")
         if tr and not tr.get("breaker") and tr.get("meta", {}).get("reason") != "rollback":
             if self._missing_target(tr, obs, state) is not None:
@@ -2087,8 +2119,7 @@ class Rotator:
         except (TypeError, ValueError):
             return False
 
-    def _notify(self, kind: str, text: str) -> None:
-        # 六类通知：tg.send + store.log_event（要求：通知六类）
+    def _notify(self, kind: str, text: str, *, traffic_warning: Optional[tuple[str, str]] = None) -> None:
         emoji, title = _NOTIFY_UI.get(kind, ("ℹ️", "系统通知"))
         public_text = f"{emoji} {title}\n━━━━━━━━━━━━\n{text}"
         ttl_sec = (
@@ -2097,12 +2128,17 @@ class Rotator:
             else None
         )
         try:
-            if ttl_sec is not None and self._notify_supports_ttl:
+            if traffic_warning is not None:
+                if not self.tg.send_traffic_warning(*traffic_warning, public_text):
+                    return
+            elif ttl_sec is not None and self._notify_supports_ttl:
                 self.tg.send(public_text, ttl_sec=ttl_sec)
             else:
                 self.tg.send(public_text)
         except Exception as e:
             LOGGER.warning("TG 发送失败: %s", e)
+            if traffic_warning is not None:
+                return
         try:
             self.store.log_event(kind, text)
         except Exception as e:
@@ -2157,7 +2193,7 @@ class Rotator:
     def _tg_check(self) -> None:
         self.tg.send(self._summary_text("📋 运行状态报告"))
 
-    def _summary_text(self, title: str) -> str:
+    def _summary_text(self, title: str, *, include_traffic_warning: bool = False) -> str:
         """生成 /check 与每日任务共用的状态、用量和阈值汇总。"""
         st = self.sj.load()
         lines = [
@@ -2208,6 +2244,10 @@ class Rotator:
             warnings = []
             if (name in fresh_traffic and fresh_traffic[name] >= thresh) or (rt_gb is not None and rt_gb >= thresh):
                 warnings.append("本月流量已达到保护阈值")
+            elif include_traffic_warning and name == st.get("duty_account"):
+                warning = self._traffic_warning_text(fresh_traffic.get(name), rt_gb)
+                if warning:
+                    warnings.append(warning)
             if g is not None and name not in fresh_traffic:
                 warnings.append("流量数据已过期，不会用于自动选择")
             if rt_st is not None and rt_st.error:
