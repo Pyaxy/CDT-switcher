@@ -110,9 +110,8 @@ def _is_fresh_ts(ts_value: Any, ref_dt: datetime, max_age_sec: int) -> bool:
     return -300 <= age <= max_age_sec
 
 
-def _collect_secrets(rotator: Any, extra: Iterable[str] = ()) -> list[str]:
+def collect_secrets(cfg: Any) -> list[str]:
     found: set[str] = set()
-    cfg = getattr(rotator, "cfg", None)
     if cfg is not None:
         tg = getattr(cfg, "tg", None)
         bot_token = getattr(tg, "bot_token", "") if tg is not None else ""
@@ -125,9 +124,6 @@ def _collect_secrets(rotator: Any, extra: Iterable[str] = ()) -> list[str]:
                     val = getattr(ac, attr, "")
                     if isinstance(val, str) and val.strip():
                         found.add(val.strip())
-    for item in extra:
-        if isinstance(item, str) and item.strip():
-            found.add(item.strip())
     expanded: set[str] = set(found)
     for sec in found:
         if len(sec) >= 6:
@@ -249,6 +245,7 @@ def _build_billing_info(
     key: str,
     ref_dt: datetime,
     secrets: list[str],
+    bill_cache: Mapping,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Return (billing_dict_or_none, bill_exceeded_bool) without cloud calls."""
     cfg_billing = getattr(rotator.cfg, "billing", None)
@@ -257,11 +254,7 @@ def _build_billing_info(
 
     threshold = getattr(cfg_billing, "threshold_usd", None)
     guard_enabled = threshold is not None
-    ref_month = ref_dt.strftime("%Y-%m")
-
-    bill_cache = getattr(rotator, "_bill_cache", None)
-    bill_cache_month = getattr(rotator, "_bill_cache_month", "")
-    cached = bill_cache.get(key) if (isinstance(bill_cache, Mapping) and bill_cache_month == ref_month) else None
+    cached = bill_cache.get(key)
 
     if guard_enabled:
         bsnap = rotator.store.get_bill_budget(key)
@@ -321,7 +314,7 @@ def build_snapshot(
     generated_at: str | None = None,
 ) -> dict[str, Any]:
     """Build a sanitized, read-only status snapshot from Rotator state."""
-    secrets = _collect_secrets(rotator)
+    secrets = collect_secrets(rotator.cfg)
     observed_map = observed_at if isinstance(observed_at, Mapping) else {}
 
     if generated_at is None:
@@ -348,6 +341,8 @@ def build_snapshot(
 
     runtimes = rotator.store.get_runtimes()
     traffic_details = rotator.store.latest_traffic_details()
+    read_bill_cache = getattr(rotator, "billing_cache_snapshot", None)
+    bill_cache = read_bill_cache(ref_dt.strftime("%Y-%m")) if callable(read_bill_cache) else {}
     traffic_threshold_gb = float(th.traffic_threshold_gb)
     traffic_stale_sec = int(th.traffic_stale_sec)
     tmax_hours = float(th.tmax_hours)
@@ -375,7 +370,7 @@ def build_snapshot(
         runtime_sec = float(runtimes.get(key, 0) or 0)
         runtime_hours = round(runtime_sec / 3600.0, 4)
 
-        billing_info, bill_exceeded = _build_billing_info(rotator, key, ref_dt, secrets)
+        billing_info, bill_exceeded = _build_billing_info(rotator, key, ref_dt, secrets, bill_cache)
 
         reasons: list[str] = []
         if status == OBS_UNKNOWN:
@@ -391,7 +386,7 @@ def build_snapshot(
         else:
             if traffic_stale:
                 reasons.append("流量快照已过期")
-            if traffic_gb >= traffic_threshold_gb:
+            elif traffic_gb >= traffic_threshold_gb:
                 reasons.append("本月流量已达保护阈值")
         if runtime_sec >= tmax_sec:
             reasons.append("本月运行时长已达上限")
@@ -481,6 +476,8 @@ class StatusSnapshotStore:
 
     def load(self) -> dict[str, Any]:
         with self._lock:
+            if self._closed:
+                return empty_snapshot(self._stale_after_sec)
             row = self._conn.execute(
                 "SELECT payload FROM status_snapshot WHERE id = 1"
             ).fetchone()

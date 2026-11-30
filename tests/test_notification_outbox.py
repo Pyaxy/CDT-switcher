@@ -136,7 +136,7 @@ class NotificationOutboxTests(unittest.TestCase):
 
         store2 = m.StateStore(self.db_path)
         self.addCleanup(store2.close)
-        with patch.object(requests, "post", side_effect=fake_post):
+        with patch.object(requests.Session, "post", side_effect=fake_post):
             tg2 = m.TGClient(cfg, store=store2)
             self.addCleanup(tg2.stop)
             self.assertTrue(_wait_until(lambda: len(sent) == 1))
@@ -175,7 +175,7 @@ class NotificationOutboxTests(unittest.TestCase):
         m.TGClient.RETRY_BASE_SEC = 0.01
         m.TGClient.RETRY_MAX_SEC = 0.02
         try:
-            with patch.object(requests, "post", side_effect=flaky_post):
+            with patch.object(requests.Session, "post", side_effect=flaky_post):
                 tg = m.TGClient(cfg, store=store)
                 self.addCleanup(tg.stop)
                 with patch.object(tg, "_send_once", wraps=tg._send_once) as send_once_spy, \
@@ -206,13 +206,13 @@ class NotificationOutboxTests(unittest.TestCase):
             status_code = 400
 
             def json(self):
-                return {}
+                return {"description": f"invalid message at {cfg.bot_token}"}
 
         def bad_post(url, **kwargs):
             calls.append(kwargs["json"]["chat_id"])
             return BadResp()
 
-        with patch.object(requests, "post", side_effect=bad_post):
+        with patch.object(requests.Session, "post", side_effect=bad_post):
             tg = m.TGClient(cfg, store=store)
             self.addCleanup(tg.stop)
             tg.send("bad request")
@@ -226,6 +226,59 @@ class NotificationOutboxTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "dead")
         self.assertEqual(rows[0]["attempts"], 1)
         self.assertIn("HTTP 400", rows[0]["last_error"])
+        self.assertIn("invalid message at <redacted>", rows[0]["last_error"])
+        self.assertNotIn(cfg.bot_token, rows[0]["last_error"])
+
+    def test_rate_limited_message_blocks_only_its_chat_across_reopen(self):
+        store = m.StateStore(self.db_path)
+        for recipient, text in ((101, "first"), (101, "second"), (202, "independent")):
+            store.enqueue_tg_outbox(recipient, text, 10, 10, 100)
+        first, _ = store.next_tg_outbox_item(10)
+        store.reschedule_tg_outbox(first[0], due_at=30, reason="HTTP 429", now=10)
+        store.close()
+
+        store = m.StateStore(self.db_path)
+        self.addCleanup(store.close)
+        other, _ = store.next_tg_outbox_item(11)
+        self.assertEqual(other[2], "independent")
+        store.mark_tg_outbox_sent(other[0], now=11)
+        self.assertEqual(store.next_tg_outbox_item(11), (None, 30))
+        retry, _ = store.next_tg_outbox_item(30)
+        self.assertEqual(retry[:4], (first[0], 101, "first", 1))
+        store.reschedule_tg_outbox(retry[0], due_at=40, reason="HTTP 503", now=30)
+        self.assertEqual(store.next_tg_outbox_item(31), (None, 40))
+        retry, _ = store.next_tg_outbox_item(40)
+        self.assertEqual(retry[:4], (first[0], 101, "first", 2))
+        store.mark_tg_outbox_sent(retry[0], now=40)
+        following, _ = store.next_tg_outbox_item(40)
+        self.assertEqual(following[2], "second")
+
+    def test_chunked_delivery_keeps_order_after_rate_limit_then_transient_failure(self):
+        bodies = {"first": "A" * 1800, "second": "B" * 100}
+        for persisted in (False, True):
+            with self.subTest(persisted=persisted):
+                store = m.StateStore(":memory:") if persisted else None
+                tg = m.TGClient(self._make_cfg(), store=store)
+                calls = []
+
+                def send(_url, *, json, **_kwargs):
+                    calls.append(json["text"])
+                    status = {1: 429, 2: 503}.get(len(calls), 200)
+                    return Mock(ok=status == 200, status_code=status,
+                                json=lambda: {"parameters": {"retry_after": 1}})
+
+                try:
+                    with (
+                        patch.object(requests.Session, "post", side_effect=send),
+                        patch.object(tg, "_retry_delay", return_value=0.03),
+                    ):
+                        tg.send(bodies["first"] + bodies["second"])
+                        self.assertTrue(_wait_until(lambda: len(calls) == 4))
+                finally:
+                    tg.stop()
+                    if store is not None:
+                        store.close()
+                self.assertEqual(calls, [bodies["first"]] * 3 + [bodies["second"]])
 
     def test_removed_recipient_pending_dropped_on_restart(self):
         store1 = m.StateStore(self.db_path)
@@ -247,7 +300,7 @@ class NotificationOutboxTests(unittest.TestCase):
 
         store2 = m.StateStore(self.db_path)
         self.addCleanup(store2.close)
-        with patch.object(requests, "post", side_effect=fake_post):
+        with patch.object(requests.Session, "post", side_effect=fake_post):
             tg2 = m.TGClient(self._make_cfg(chat_ids=(101,)), store=store2)
             self.addCleanup(tg2.stop)
             self.assertTrue(
@@ -281,7 +334,7 @@ class NotificationOutboxTests(unittest.TestCase):
 
         store2 = m.StateStore(self.db_path)
         self.addCleanup(store2.close)
-        with patch.object(requests, "post", side_effect=fake_post):
+        with patch.object(requests.Session, "post", side_effect=fake_post):
             tg2 = m.TGClient(self._make_cfg(), store=store2)
             self.addCleanup(tg2.stop)
             time.sleep(0.05)
@@ -320,7 +373,7 @@ class NotificationOutboxTests(unittest.TestCase):
                 conn2.close()
             return OkResp()
 
-        with patch.object(requests, "post", side_effect=checking_post):
+        with patch.object(requests.Session, "post", side_effect=checking_post):
             tg = m.TGClient(cfg, store=store)
             self.addCleanup(tg.stop)
             tg.send("lock free send")
@@ -384,7 +437,7 @@ class NotificationOutboxTests(unittest.TestCase):
             self.assertTrue(allow_finish.wait(timeout=2.0))
             return OkResp()
 
-        with patch.object(requests, "post", side_effect=slow_post):
+        with patch.object(requests.Session, "post", side_effect=slow_post):
             tg = m.TGClient(cfg, store=store)
             tg.send("inflight shutdown")
             self.assertTrue(send_started.wait(timeout=1.0))
@@ -435,6 +488,9 @@ class NotificationOutboxTests(unittest.TestCase):
             def start(self):
                 order.append("scheduler.start")
 
+            def pause(self):
+                pass
+
             def shutdown(self, wait=True):
                 order.append("scheduler.shutdown")
 
@@ -480,6 +536,27 @@ class NotificationOutboxTests(unittest.TestCase):
 
         self.assertIsNotNone(created_tg["tg"]._store)
         self.assertLess(order.index("tg.stop"), order.index("store.close"))
+
+    def test_long_poll_discards_response_after_shutdown_begins(self):
+        tg = m.TGClient(self._make_cfg())
+        callback = Mock()
+        in_poll = threading.Event()
+
+        def finish_poll(*_args, **_kwargs):
+            in_poll.set()
+            self.assertTrue(tg._poll_stop.wait(2))
+            return Mock(ok=True, json=lambda: {"result": [{
+                "update_id": 100, "message": {"chat": {"id": 101}, "text": "/check"},
+            }]})
+
+        with patch.object(requests.Session, "get", side_effect=finish_poll) as poll:
+            tg.start_polling(callback)
+            self.assertTrue(in_poll.wait(2))
+            tg.stop()
+        poll.assert_called_once_with(tg._api_url("getUpdates"),
+                                     params={"timeout": 10, "offset": 0}, timeout=(5, 15))
+        callback.assert_not_called()
+        self.assertFalse(tg._poll_thread.is_alive())
 
 
 if __name__ == "__main__":

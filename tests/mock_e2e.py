@@ -9,6 +9,7 @@ import tempfile
 import time
 from unittest.mock import patch
 import requests
+import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import billing_query as billing  # noqa: E402
@@ -104,6 +105,17 @@ class FakeTG:
 
 
 # ---------- 测试设施 ----------
+
+def example_config():
+    path = os.path.join(os.path.dirname(__file__), "..", "config.example.yaml")
+    with open(path, encoding="utf-8") as stream:
+        data = yaml.safe_load(stream)
+    for name, account in data["accounts"].items():
+        account.update(access_key_id="fake-key", access_key_secret="fake-secret",
+                       instance_id=f"i-test-{name}")
+    data["telegram"]["bot_token"] = ""
+    return data
+
 
 def make_world(seed_traffic=True, account_names=("A", "B"), instance_names=None):
     d = tempfile.mkdtemp()
@@ -544,7 +556,6 @@ def s18_tg_retry_and_token_redaction():
     tg.RETRY_MAX_SEC = 0.02
     tg.WARN_INTERVAL_SEC = 0.01
     calls = []
-    original_post = requests.post
 
     class OkResponse:
         ok = True
@@ -556,8 +567,7 @@ def s18_tg_retry_and_token_redaction():
             raise requests.ConnectionError(f"failed URL {url}")
         return OkResponse()
 
-    try:
-        requests.post = flaky_post
+    with patch.object(requests.Session, "post", side_effect=flaky_post):
         tg.send("切换完成")
         deadline = time.time() + 1.0
         while len(calls) < 2 and time.time() < deadline:
@@ -565,9 +575,7 @@ def s18_tg_retry_and_token_redaction():
         assert len(calls) >= 2, "首次网络失败后应从队列自动补发"
         leaked = tg._safe_error(Exception(f"https://api.telegram.org/bot{token}/sendMessage"))
         assert token not in leaked and "<redacted>" in leaked
-    finally:
         tg.stop()
-        requests.post = original_post
     print("S18 TG 自动补发与 token 脱敏 通过")
 
 

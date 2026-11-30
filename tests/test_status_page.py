@@ -1,6 +1,7 @@
 import http.client
 import json
 import socket
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 
@@ -201,6 +202,7 @@ class StatusServerHTTPTests(unittest.TestCase):
         self.assertEqual(lowered.get("content-type"), "application/json; charset=utf-8")
 
         payload = json.loads(raw.decode("utf-8"))
+        self.assertLess(abs(payload.pop("server_time_epoch") - time.time()), 5)
         self.assertEqual(payload, self.snapshot)
 
     def test_snapshot_error_returns_500_without_leaking_details(self):

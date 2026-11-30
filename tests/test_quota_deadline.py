@@ -81,6 +81,65 @@ class QuotaDeadlineTests(unittest.TestCase):
         self.assertFalse(self.journal.load().get("quota_deadlines"))
         self.assertEqual(self.f["A"].stop_calls, 0)
 
+    def test_expired_deadline_respects_backoff_without_a_transition(self):
+        state = self.journal.load()
+        state["quota_deadlines"] = {
+            "A": {"month": clock.current_month(), "instance_id": "i-a",
+                  "deadline": 100, "retry_at": 400},
+            "B": {"month": clock.current_month(), "instance_id": "i-b"},
+        }
+        self.journal.save(state)
+        with patch.object(self.r, "_observe_all", wraps=self.r._observe_all) as observe:
+            with patch.object(time, "time", return_value=399):
+                self.r.transition_tick()
+            observe.assert_not_called()
+            with patch.object(time, "time", return_value=400):
+                self.r.transition_tick()
+            observe.assert_called_once()
+        self.assertEqual(self.f["A"].stop_calls, 1)
+        self.assertFalse(self.journal.load()["quota_deadlines"])
+
+    def test_expired_deadline_waits_for_observation_at_patrol_rate(self):
+        state = self.journal.load()
+        state["quota_deadlines"] = {
+            "A": {"month": clock.current_month(), "instance_id": "i-a", "deadline": 100},
+        }
+        self.journal.save(state)
+        self.f["A"].get_instance_obs = Mock(side_effect=m.CloudAPIError("offline"))
+        with patch.object(time, "time", return_value=100):
+            self.r.transition_tick()
+        with patch.object(time, "time", return_value=105):
+            self.r.transition_tick()
+        self.f["A"].get_instance_obs.assert_called_once()
+        self.assertEqual(self.f["A"].stop_calls, 0)
+
+    def test_confirmed_source_retries_stop_before_old_observation_due_time(self):
+        self.r.cfg.th.patrol_interval_sec = 120
+        state = self.journal.load()
+        state["quota_deadlines"] = {
+            "A": {"month": clock.current_month(), "instance_id": "i-a", "deadline": 100},
+        }
+        self.journal.save(state)
+        self.f["B"].get_instance_obs = Mock(side_effect=m.CloudAPIError("offline"))
+        with (patch.object(self.f["A"], "get_instance_obs", side_effect=m.CloudAPIError("offline")),
+              patch.object(time, "time", return_value=100)):
+            self.r.transition_tick()
+        self.assertEqual(self.journal.load()["quota_deadlines"]["A"]["check_at"], 220)
+
+        with patch.object(self.f["A"], "stop_instance_stopcharging",
+                          side_effect=m.CloudAPIError("retry")) as stop:
+            with patch.object(time, "time", return_value=110):
+                self.r.tick()
+            entry = self.journal.load()["quota_deadlines"]["A"]
+            self.assertEqual(entry["retry_at"], 170)
+            self.assertNotIn("check_at", entry)
+            with patch.object(time, "time", return_value=169):
+                self.r.transition_tick()
+            stop.assert_called_once()
+            with patch.object(time, "time", return_value=170):
+                self.r.transition_tick()
+            self.assertEqual(stop.call_count, 2)
+
     def test_all_candidates_over_quota_triggers_immediate_breaker(self):
         for account in ("B", "C"):
             self.store.add_traffic(account, 200)

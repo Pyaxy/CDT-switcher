@@ -8,12 +8,13 @@ import logging
 import re
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-LOGGER = logging.getLogger("cdt-switcher.status_page")
+LOGGER = logging.getLogger("cdt_switcher.status_page")
 
 _ALLOWED_HOST_IPV4 = ipaddress.IPv4Address("127.0.0.1")
 _ALLOWED_HOST_IPV6 = ipaddress.IPv6Address("::1")
@@ -208,7 +209,8 @@ def _make_status_handler(load_snapshot: Callable[[], dict[str, Any]], html_bytes
                     snapshot = load_snapshot()
                     if not isinstance(snapshot, dict):
                         raise TypeError("snapshot must be a dict")
-                    body = json.dumps(snapshot, ensure_ascii=False, allow_nan=False).encode("utf-8")
+                    payload = {**snapshot, "server_time_epoch": time.time()}
+                    body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
                 except Exception as exc:
                     LOGGER.error("生成状态快照失败 (%s)", type(exc).__name__)
                     self._send_json(500, {"error": "snapshot_unavailable"}, head_only=head_only)

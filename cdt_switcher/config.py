@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import os
+import re
+from dataclasses import fields
 from decimal import Decimal, InvalidOperation
 
 import yaml
@@ -21,7 +24,7 @@ from .models import (
     Thresholds,
 )
 
-# 环境变量 → Thresholds 字段（存在即覆盖，类型转换失败则告警忽略）
+# 环境变量 → Thresholds 字段
 _ENV_TYPE_MAP = {
     "PATROL_INTERVAL": ("patrol_interval_sec", int),
     "TRAFFIC_INTERVAL": ("traffic_interval_min", int),
@@ -50,6 +53,26 @@ _ENV_TYPE_MAP = {
 _BOOL_TRUE = ("1", "true", "yes", "on")
 _BOOL_FALSE = ("0", "false", "no", "off")
 _REMOVED_THRESHOLD_KEYS = {"dns_retry", "dns_retry_interval_sec"}
+_THRESHOLD_KEYS = {f.name for f in fields(Thresholds)}
+_TOP_LEVEL_KEYS = {"accounts", "telegram", "thresholds", "billing", "scheduling", "status_page"}
+
+
+def parse_webhook_listen(listen: str) -> tuple[str, int]:
+    if not isinstance(listen, str):
+        raise ValueError("thresholds.webhook_listen 必须是字符串")
+    host, sep, port = listen.rpartition(":")
+    if not sep:
+        host, port = "127.0.0.1", listen
+    elif host.startswith("[") and host.endswith("]"):
+        try:
+            host = str(ipaddress.IPv6Address(host[1:-1]))
+        except ValueError as exc:
+            raise ValueError("thresholds.webhook_listen IPv6 地址无效") from exc
+    elif not re.fullmatch(r"[A-Za-z0-9_.-]*", host):
+        raise ValueError("thresholds.webhook_listen 格式无效，IPv6 地址须使用方括号")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 0 <= int(port) <= 65535:
+        raise ValueError("thresholds.webhook_listen 端口必须在 0..65535")
+    return host or "127.0.0.1", int(port)
 
 
 def setup_logging(level: str = "INFO") -> None:
@@ -66,7 +89,7 @@ def _apply_env_overrides(th: Thresholds) -> None:
     """用环境变量覆盖 thresholds 中对应字段。"""
     for env_key, (attr, typ) in _ENV_TYPE_MAP.items():
         raw = os.environ.get(env_key)
-        if not raw:
+        if raw is None:
             continue
         try:
             if typ is bool:
@@ -76,13 +99,11 @@ def _apply_env_overrides(th: Thresholds) -> None:
                 elif low in _BOOL_FALSE:
                     val = False
                 else:
-                    LOGGER.warning("环境变量 %s 布尔值无法识别: %r，已忽略", env_key, raw)
-                    continue
+                    raise ValueError("布尔值无法识别")
             else:
                 val = typ(raw)
         except (ValueError, TypeError):
-            LOGGER.warning("环境变量 %s 类型转换失败: %r，已忽略", env_key, raw)
-            continue
+            raise ValueError(f"环境变量 {env_key} 值无效") from None
         setattr(th, attr, val)
 
 
@@ -98,11 +119,14 @@ def _validate_config(accounts: dict[str, AccountCfg], th: Thresholds) -> None:
             raise ValueError(f"账号键 {name!r} 不能包含首尾空格")
         if type(ac.priority) is not int or ac.priority < 0:
             raise ValueError(f"账号 {name} 的 priority 必须是非负整数")
-        if not 1 <= ac.service_port <= 65535:
-            raise ValueError(f"账号 {name} 的 service_port 必须在 1..65535")
+        if type(ac.service_port) is not int or not 1 <= ac.service_port <= 65535:
+            raise ValueError(f"账号 {name} 的 service_port 必须是 1..65535 的整数")
         for field_name in ("region", "access_key_id", "access_key_secret", "instance_id", "eip"):
-            if not str(getattr(ac, field_name, "") or "").strip():
-                raise ValueError(f"账号 {name} 的 {field_name} 不能为空")
+            value = getattr(ac, field_name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"账号 {name} 的 {field_name} 必须是非空字符串")
+            if value.strip().startswith("YOUR_"):
+                raise ValueError(f"账号 {name} 的 {field_name} 仍使用示例占位符")
         if ac.instance_id in instance_ids:
             raise ValueError(f"instance_id 重复: {ac.instance_id}")
         instance_ids.add(ac.instance_id)
@@ -115,20 +139,21 @@ def _validate_config(accounts: dict[str, AccountCfg], th: Thresholds) -> None:
         "event_retention_days", "runtime_retention_months", "observation_failure_threshold",
     )
     for field_name in positive_ints:
-        if getattr(th, field_name) <= 0:
-            raise ValueError(f"thresholds.{field_name} 必须大于 0")
+        value = getattr(th, field_name)
+        if type(value) is not int or value <= 0:
+            raise ValueError(f"thresholds.{field_name} 必须是正整数")
     if (not math.isfinite(th.traffic_threshold_gb)
             or not math.isfinite(th.tmax_hours)
             or th.traffic_threshold_gb <= 0 or th.tmax_hours <= 0):
         raise ValueError("流量阈值和运行时长上限必须大于 0")
     if not isinstance(th.nostock_backoff_sec, list) or not th.nostock_backoff_sec:
         raise ValueError("thresholds.nostock_backoff_sec 必须是非空列表")
-    try:
-        th.nostock_backoff_sec = [int(v) for v in th.nostock_backoff_sec]
-    except (TypeError, ValueError) as exc:
-        raise ValueError("thresholds.nostock_backoff_sec 只能包含整数") from exc
-    if any(v < 0 for v in th.nostock_backoff_sec):
-        raise ValueError("thresholds.nostock_backoff_sec 不能包含负数")
+    if any(type(v) is not int or v < 0 for v in th.nostock_backoff_sec):
+        raise ValueError("thresholds.nostock_backoff_sec 只能包含非负整数")
+    for key in ("db_path", "state_path"):
+        if not getattr(th, key).strip():
+            raise ValueError(f"thresholds.{key} 必须是非空路径")
+    parse_webhook_listen(th.webhook_listen)
     if os.path.abspath(str(th.db_path)) == os.path.abspath(str(th.state_path)):
         raise ValueError("thresholds.db_path 与 state_path 不能指向同一文件")
 
@@ -144,6 +169,8 @@ def load_config(path: str = "config.yaml") -> Config:
     # 账号映射
     if not isinstance(data, dict):
         raise ValueError("配置文件根节点必须是对象")
+    for key in data.keys() - _TOP_LEVEL_KEYS:
+        LOGGER.warning("未知顶层配置字段: %s，已忽略", key)
     accounts_raw = data.get("accounts") or {}
     if not isinstance(accounts_raw, dict):
         raise ValueError("accounts 必须是对象映射")
@@ -162,7 +189,7 @@ def load_config(path: str = "config.yaml") -> Config:
                 access_key_secret=ac["access_key_secret"],
                 instance_id=ac["instance_id"],
                 eip=ac["eip"],
-                service_port=int(ac["service_port"]),
+                service_port=ac["service_port"],
                 instance_name=str(ac.get("instance_name", "") or "").strip(),
                 ecs_endpoint=ac.get("ecs_endpoint", ""),
                 cdt_endpoint=ac.get("cdt_endpoint", "cdt.aliyuncs.com"),
@@ -177,41 +204,36 @@ def load_config(path: str = "config.yaml") -> Config:
     tg_raw = data.get("telegram") or {}
     if not isinstance(tg_raw, dict):
         raise ValueError("telegram 必须是对象")
-    try:
-        chat_ids = [int(x) for x in tg_raw.get("chat_ids", [])]
-    except (ValueError, TypeError) as e:
-        raise ValueError(f"telegram.chat_ids 含非整数: {e}") from e
-    tg = TGCfg(bot_token=tg_raw.get("bot_token", ""), chat_ids=chat_ids)
+    chat_ids = tg_raw.get("chat_ids", [])
+    if not isinstance(chat_ids, list) or any(type(chat_id) is not int for chat_id in chat_ids):
+        raise ValueError("telegram.chat_ids 必须是整数列表")
+    bot_token = tg_raw.get("bot_token", "")
+    if not isinstance(bot_token, str) or bot_token.strip().startswith("YOUR_"):
+        raise ValueError("telegram.bot_token 必须为有效配置或空字符串")
+    tg = TGCfg(bot_token=bot_token, chat_ids=chat_ids)
 
     # Thresholds（yaml 覆盖默认，再叠加环境变量）
-    th_raw = data.get("thresholds") or {}
+    th_raw = data.get("thresholds", {})
+    if th_raw is None:
+        th_raw = {}
     if not isinstance(th_raw, dict):
         raise ValueError("thresholds 必须是对象")
     th = Thresholds()
     for k, v in th_raw.items():
         if k in _REMOVED_THRESHOLD_KEYS:
             continue  # 兼容旧 config.yaml；DNS 模块已移除
-        if not hasattr(th, k):
+        if k not in _THRESHOLD_KEYS:
             LOGGER.warning("未知 thresholds 字段: %s，已忽略", k)
             continue
         cur = getattr(th, k)
-        try:
-            if isinstance(cur, bool):
-                low = str(v).strip().lower()
-                if low in _BOOL_TRUE:
-                    setattr(th, k, True)
-                elif low in _BOOL_FALSE:
-                    setattr(th, k, False)
-                else:
-                    LOGGER.warning("thresholds.%s 布尔值无法识别: %r，已忽略", k, v)
-            elif isinstance(cur, float):
-                setattr(th, k, float(v))
-            elif isinstance(cur, int):
-                setattr(th, k, int(v))
-            else:
-                setattr(th, k, v)
-        except (ValueError, TypeError):
-            LOGGER.warning("thresholds.%s 类型转换失败: %r，已忽略", k, v)
+        if type(cur) is float and type(v) in (int, float):
+            try:
+                v = float(v)
+            except OverflowError:
+                raise ValueError(f"thresholds.{k} 超出数值范围") from None
+        if type(v) is not type(cur):
+            raise ValueError(f"thresholds.{k} 类型无效，应为 {type(cur).__name__}")
+        setattr(th, k, v)
     _apply_env_overrides(th)
 
     _validate_config(accounts, th)

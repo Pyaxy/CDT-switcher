@@ -6,6 +6,7 @@ import fcntl
 import json
 import os
 import signal
+import socket
 import sys
 import threading
 from datetime import datetime
@@ -15,10 +16,10 @@ from typing import Optional
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 from status_page import start_status_server
-from status_snapshot import StatusSnapshotStore
+from status_snapshot import StatusSnapshotStore, collect_secrets
 
 from . import clock
-from .config import load_config, setup_logging
+from .config import load_config, parse_webhook_listen, setup_logging
 from .models import Config, LOGGER
 from .rotator import Rotator
 from .storage import StateJson, StateStore
@@ -103,7 +104,11 @@ def main() -> None:
     # 配置路径：允许 sys.argv[1] 覆盖
     path = sys.argv[1] if len(sys.argv) > 1 else "config.yaml"
     setup_logging()
-    cfg = load_config(path)
+    try:
+        cfg = load_config(path)
+    except ValueError as exc:
+        LOGGER.error("配置无效：%s", exc)
+        raise SystemExit(1) from exc
     # 云 API 和数据库初始化之前先独占配置与持久化文件，绝不删除锁文件。
     try:
         with ProcessLock([path, cfg.th.db_path, cfg.th.state_path]):
@@ -114,6 +119,12 @@ def main() -> None:
 
 
 def _run(cfg: Config) -> None:
+    def cleanup(name, action):
+        try:
+            action()
+        except Exception:
+            LOGGER.exception("关闭%s失败", name)
+
     store = StateStore(cfg.th.db_path)
     sj = StateJson(cfg.th.state_path)
     tg = TGClient(cfg.tg, store=store)
@@ -121,12 +132,15 @@ def _run(cfg: Config) -> None:
     status_srv = None
     if cfg.status_page.enabled:
         try:
-            snapshot_store = StatusSnapshotStore(cfg.th.db_path)
+            snapshot_store = StatusSnapshotStore(
+                cfg.th.db_path, stale_after_sec=cfg.th.patrol_interval_sec * 3,
+                secrets=collect_secrets(cfg),
+            )
             status_srv = start_status_server(cfg.status_page.listen, snapshot_store.load)
         except Exception:
             LOGGER.exception("只读状态页启动失败，主控制器继续运行")
             if snapshot_store is not None:
-                snapshot_store.close()
+                cleanup("状态快照数据库", snapshot_store.close)
             snapshot_store = None
     rotator = Rotator(cfg, store, sj, tg, snapshot_store=snapshot_store)
 
@@ -169,19 +183,12 @@ def _run(cfg: Config) -> None:
     # 可选 webhook（默认关，EXPERIMENTAL）：POST 匹配 instance_id -> 入队 EV_SPOT_WARN
     srv: Optional[ThreadingHTTPServer] = None
     if th.enable_eventbridge_webhook:
-        wb_host, wb_sep, wb_port_s = th.webhook_listen.partition(":")
-        if not wb_sep:                       # 只给了端口："8787" -> 127.0.0.1:8787
-            wb_host, wb_port_s = "127.0.0.1", wb_host
-        wb_host = wb_host or "127.0.0.1"
-        try:
-            wb_port = int(wb_port_s) if wb_port_s else 8787
-        except ValueError:
-            LOGGER.warning("webhook_listen 非法: %s，回退 8787", th.webhook_listen)
-            wb_port = 8787
+        wb_host, wb_port = parse_webhook_listen(th.webhook_listen)
         id_to_account = {a.instance_id: name for name, a in cfg.accounts.items()}
+        server_class = _WebhookHTTPServerV6 if ":" in wb_host else ThreadingHTTPServer
 
         try:
-            srv = ThreadingHTTPServer((wb_host, wb_port), make_webhook_handler(id_to_account, rotator.submit_intent))
+            srv = server_class((wb_host, wb_port), make_webhook_handler(id_to_account, rotator.submit_intent))
         except OSError:
             LOGGER.exception("webhook 启动失败，主状态机继续运行")
         else:
@@ -202,26 +209,25 @@ def _run(cfg: Config) -> None:
         while not stop.wait(1.0):
             pass
     finally:
-        # 等正在执行的任务退出，才可关闭数据库并由 main 释放进程锁。
+        # 停止接收新命令，等所有会访问数据库的任务结束后再关闭连接。
         if scheduler.running:
-            scheduler.shutdown(wait=True)
-        try:
-            tg.stop()
-        except Exception:
-            pass
+            cleanup("调度入口", scheduler.pause)
+        cleanup("Telegram 轮询", tg.stop_polling)
         if srv is not None:
-            try:
-                srv.shutdown()
-                srv.server_close()
-            except Exception:
-                pass
+            cleanup("webhook 服务", srv.shutdown)
+            cleanup("webhook 监听", srv.server_close)
+        if scheduler.running:
+            cleanup("调度器", lambda: scheduler.shutdown(wait=True))
+        cleanup("手动账单查询", rotator.wait_for_billing)
+        cleanup("Telegram 发件箱", tg.stop)
         if status_srv is not None:
-            status_srv.shutdown()
-            status_srv.server_close()
+            cleanup("状态页服务", status_srv.shutdown)
+            cleanup("状态页监听", status_srv.server_close)
         if snapshot_store is not None:
-            snapshot_store.close()
-        try:
-            store.close()
-        except Exception:
-            pass
-        LOGGER.info("已优雅退出")
+            cleanup("状态快照数据库", snapshot_store.close)
+        cleanup("状态数据库", store.close)
+        LOGGER.info("退出清理完成")
+
+
+class _WebhookHTTPServerV6(ThreadingHTTPServer):
+    address_family = socket.AF_INET6

@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import billing_query as b
 import cdt_switcher as m
 from cdt_switcher import rotator as rotator_mod
-from tests.mock_e2e import make_world, ticks
+from tests.mock_e2e import example_config, make_world, ticks
 
 
 class BillingTests(unittest.TestCase):
@@ -132,8 +132,7 @@ class BillingTests(unittest.TestCase):
             self.command(r, "bill B")
 
     def test_config_requires_explicit_boolean_opt_in(self):
-        example = Path(__file__).resolve().parents[1] / "config.example.yaml"
-        data = yaml.safe_load(example.read_text())
+        data = example_config()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.yaml"
             for section, expected in ((None, False), ({}, False),

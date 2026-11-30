@@ -8,7 +8,7 @@ from unittest.mock import patch
 import cdt_switcher as m
 from cdt_switcher import app
 from status_snapshot import StatusSnapshotStore
-from tests.mock_e2e import make_world
+from tests.mock_e2e import example_config, make_world
 
 class StatusIntegrationTests(unittest.TestCase):
     def test_control_cycle_publishes_and_reads_never_query_cloud(self):
@@ -33,7 +33,7 @@ class StatusIntegrationTests(unittest.TestCase):
 
     def test_config_defaults_and_loopback_validation(self):
         import yaml
-        raw = yaml.safe_load(Path("config.example.yaml").read_text())
+        raw = example_config()
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "config.yaml"
             raw.pop("status_page", None)
@@ -65,17 +65,20 @@ class StatusIntegrationTests(unittest.TestCase):
             cfg = m.Config(
                 accounts={"A": m.AccountCfg("A", "cn-hongkong", "key", "secret", "i-a", "127.0.0.1", 443)},
                 tg=m.TGCfg(""),
-                th=m.Thresholds(db_path=str(Path(d)/"db"), state_path=str(Path(d)/"state")),
+                th=m.Thresholds(db_path=str(Path(d)/"db"), state_path=str(Path(d)/"state"),
+                                patrol_interval_sec=23),
                 status_page=m.StatusPageCfg(enabled=True),
             )
             handlers = {}
             scheduler = Mock(running=True)
             scheduler.start.side_effect = lambda: handlers[signal.SIGTERM](signal.SIGTERM, None)
             server = Mock()
+            server.shutdown.side_effect = OSError("simulated shutdown failure")
             saved_callback = []
             def start_page(listen, callback):
                 self.assertEqual(listen, "127.0.0.1:8788")
                 self.assertIsNone(callback()["generated_at"])
+                self.assertEqual(callback()["stale_after_sec"], 69)
                 saved_callback.append(callback)
                 return server
             with ExitStack() as stack:
@@ -84,7 +87,9 @@ class StatusIntegrationTests(unittest.TestCase):
                 stack.enter_context(patch.object(m.Rotator, "tick"))
                 stack.enter_context(patch.object(m.Rotator, "traffic_job"))
                 stack.enter_context(patch.object(app, "start_status_server", side_effect=start_page))
-                app._run(cfg)
+                with self.assertLogs("cdt_switcher", level="ERROR") as logs:
+                    app._run(cfg)
+                self.assertIn("状态页服务", logs.output[0])
             server.shutdown.assert_called_once()
             server.server_close.assert_called_once()
             self.assertTrue(saved_callback[0].__self__._closed)

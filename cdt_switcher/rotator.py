@@ -75,6 +75,7 @@ class Rotator:
         self.store = store
         self.sj = sj
         self.tg = tg
+        self._notify_supports_ttl = self._tg_send_supports_ttl()
         # 每账号一个阿里云客户端
         self.clients = {name: AliyunAccountClient(ac) for name, ac in cfg.accounts.items()}
         # 友好名优先读取配置；未配置时由首次 DescribeInstances 的 InstanceName 补齐。
@@ -94,6 +95,7 @@ class Rotator:
         self._tick_lock = threading.Lock()
         self._traffic_lock = threading.Lock()
         self._billing_lock = threading.Lock()  # 账单查询串行，与控制锁独立
+        self._bill_cache_lock = threading.Lock()  # 只保护缓存读写，不覆盖网络请求
         self._bill_command_lock = threading.Lock()  # 仅保护后台任务调度，不持锁请求网络
         self._bill_thread: Optional[threading.Thread] = None
         self._bill_running = False
@@ -134,15 +136,20 @@ class Rotator:
 
     def transition_tick(self) -> None:
         """快速消费控制意图并推进流水线；不做运行时记账或稳态巡检。"""
-        state = self.sj.load()
-        deadline_due = any(time.time() >= entry["deadline"]
-                           for entry in state.get("quota_deadlines", {}).values())
-        if (not state.get("transition") and not deadline_due
-                and self.intents.empty() and not self._pending and not self._breaker_requested.is_set()):
-            return
         if not self._tick_lock.acquire(blocking=False):
             return
+        publish = False
         try:
+            state = self.sj.load()
+            now = time.time()
+            tr = state.get("transition")
+            if (not tr and self.intents.empty() and not self._pending
+                    and not self._breaker_requested.is_set()
+                    and not any(now >= max(entry["deadline"], entry.get("retry_at", 0),
+                                           entry.get("check_at", 0))
+                                for entry in self._quota_deadline_entries(state).values())):
+                return
+            publish = True
             self._drain_intents()
             self._consume_traffic_refresh_requests()
             obs = self._observe_all()
@@ -167,7 +174,8 @@ class Rotator:
         except Exception:
             LOGGER.exception("transition_tick 异常")
         finally:
-            self._save_status_snapshot()
+            if publish:
+                self._save_status_snapshot()
             self._tick_lock.release()
 
     def _save_status_snapshot(self) -> None:
@@ -246,6 +254,10 @@ class Rotator:
         except Exception:
             LOGGER.error("账单保护刷新失败，请检查本地数据库和账单配置")
 
+    def billing_cache_snapshot(self, month: str) -> dict[str, BillSnapshot]:
+        with self._bill_cache_lock:
+            return dict(self._bill_cache) if month == self._bill_cache_month else {}
+
     def _billing_report_text(self, selected: Optional[str] = None, *, force: bool = False) -> str:
         """汇总与预算共用一次查询；失败保留旧值并明确标记。"""
         if not self.cfg.billing.enabled:
@@ -253,9 +265,10 @@ class Rotator:
         requested_at = time.monotonic()
         with self._billing_lock:
             month = datetime.now(billing.BILL_TZ).strftime("%Y-%m")
-            if month != self._bill_cache_month:
-                self._bill_cache.clear()
-                self._bill_cache_month = month
+            with self._bill_cache_lock:
+                if month != self._bill_cache_month:
+                    self._bill_cache.clear()
+                    self._bill_cache_month = month
             lines = [f"💰 本月账单 · {month}", "━━━━━━━━━━━━"]
             names = [selected] if selected is not None else self.cfg.accounts
             for name in names:
@@ -300,9 +313,11 @@ class Rotator:
                         if self._bill_guard_enabled():
                             self.store.record_bill_budget(
                                 name, month, budget_amount, error or budget_error)
-                        self._bill_cache[name] = cached
+                        with self._bill_cache_lock:
+                            self._bill_cache[name] = cached
                     else:
-                        self._bill_cache.clear()
+                        with self._bill_cache_lock:
+                            self._bill_cache.clear()
                 if cached.error:
                     lines.append(f"  查询失败，当前金额未知：{cached.error}")
                     lines.append(f"  最近尝试：{cached.attempted_at}")
@@ -361,6 +376,10 @@ class Rotator:
                 self._bill_running = False
                 self._bill_requests.clear()
                 raise
+
+    def wait_for_billing(self) -> None:
+        if self._bill_thread is not None:
+            self._bill_thread.join()
 
     def maintenance_job(self) -> None:
         """每日清理历史记录，限制长期数据库增长。"""
@@ -519,8 +538,8 @@ class Rotator:
     def _account(self, obs: dict) -> None:
         # 记账：每 tick 对 RUNNING 账号累加 patrol_interval_sec（要求 2）
         runtimes = self.store.get_runtimes()
-        existing = [a for a in self.cfg.accounts if runtimes.get(a, 0) > 0]
-        mean = int(sum(runtimes.values()) / len(runtimes)) if runtimes else 0
+        existing = [runtimes[a] for a in self.cfg.accounts if a in runtimes]
+        mean = sum(existing) // len(existing) if existing else 0
         for name in self.cfg.accounts:
             # 新账号（计数器与 state.json 均无）-> 虚拟起点（要求 10）
             if name not in runtimes:
@@ -589,10 +608,22 @@ class Rotator:
                 )
         return True
 
+    @staticmethod
+    def _quota_deadline_entries(state: dict) -> dict:
+        entries = state.get("quota_deadlines")
+        if not isinstance(entries, dict):
+            return {}
+        return {
+            account: entry for account, entry in entries.items()
+            if isinstance(entry, dict) and "deadline" in entry
+            and all(type(value) is int or (type(value) is float and math.isfinite(value))
+                    for value in (entry["deadline"], entry.get("retry_at", 0), entry.get("check_at", 0)))
+        }
+
     def _enforce_quota_deadlines(self, obs: dict, runtimes: dict, traffic: dict) -> None:
         """额度交接期限属于在线实例，独立于可能多次更换的切换游标。"""
         state = self.sj.load()
-        previous = state.get("quota_deadlines", {})
+        previous = self._quota_deadline_entries(state)
         deadlines = {}
         now = time.time()
         month = clock.current_month()
@@ -600,7 +631,7 @@ class Rotator:
         for account, ob in obs.items():
             instance_id = self.cfg.accounts[account].instance_id
             entry = previous.get(account)
-            if entry and (entry["month"] != month or entry["instance_id"] != instance_id):
+            if entry and (entry.get("month") != month or entry.get("instance_id") != instance_id):
                 entry = None
             exceeded = self._quota_exceeded(account, runtimes, traffic)
             if not entry:
@@ -620,6 +651,7 @@ class Rotator:
                         self.clients[account].stop_instance_stopcharging()
                     except SwitcherError as exc:
                         LOGGER.warning("超限期限到期，停止 %s 失败: %s", account, exc)
+                    entry.pop("check_at", None)
                     entry["retry_at"] = now + self.cfg.th.stop_retry_interval_sec
                     if tr and account in tr.get("stop_list", []):
                         tr["meta"].setdefault("stop_retry_at", {})[account] = entry["retry_at"]
@@ -629,6 +661,12 @@ class Rotator:
                         "正在强制执行节省停机并回读确认。",
                     )
                     obs[account] = ob = self._observe_one(account)
+                else:
+                    entry["check_at"] = stop_retries[account]
+            elif (now >= max(entry["deadline"], entry.get("check_at", 0))
+                    and ob.obs in (OBS_STARTING, OBS_STOPPING, OBS_UNKNOWN)):
+                # 无法执行停机时，交给常规巡检复核，避免这个期限独自触发快速观测。
+                entry["check_at"] = now + self.cfg.th.patrol_interval_sec
             if ob.obs in (OBS_STOPPED_SC, OBS_NOT_FOUND):
                 if "retry_at" in entry:
                     if tr and tr.get("from") == account and tr.get("to") != account:
@@ -639,7 +677,7 @@ class Rotator:
                             state = self._classify(obs, state)
                 continue
             deadlines[account] = entry
-        if deadlines != previous:
+        if deadlines != state.get("quota_deadlines", {}):
             state["quota_deadlines"] = deadlines
             self.sj.save(state)
 
@@ -670,7 +708,8 @@ class Rotator:
         if tr.get("meta", {}).get("reason") == "rollback":
             return False
         # 原节点超限但已在安全切换中时保持原流程；目标超限则重新选目标。
-        if target and self._quota_exceeded(target, runtimes, traffic):
+        quota_reason = self._quota_reason(target, runtimes, traffic) if target else None
+        if quota_reason:
             meta = tr.get("meta", {})
             if (target != tr.get("from") and obs[target].obs != OBS_RUNNING and
                     (meta.get("t2_submitted") or meta.get("t2_started")
@@ -684,7 +723,7 @@ class Rotator:
                 to = self._pick_candidate(candidates, runtimes)
                 self._start_transition(
                     from_=target, to=to,
-                    reason="bill_budget" if self._bill_exceeded(target) else "traffic", replace=True,
+                    reason=quota_reason, replace=True,
                     stop_list=[a for a in self.cfg.accounts if a != to],
                 )
             elif not any(obs[a].obs != OBS_NOT_FOUND and self._eligible(a, runtimes, traffic)
@@ -696,9 +735,16 @@ class Rotator:
         return False
 
     def _quota_exceeded(self, account: str, runtimes: dict, traffic: dict) -> bool:
-        return (runtimes.get(account, 0) >= self.cfg.th.tmax_hours * 3600
-                or (account in traffic and traffic[account] >= self.cfg.th.traffic_threshold_gb)
-                or self._bill_exceeded(account))
+        return self._quota_reason(account, runtimes, traffic) is not None
+
+    def _quota_reason(self, account: str, runtimes: dict, traffic: dict) -> Optional[str]:
+        if self._bill_exceeded(account):
+            return "bill_budget"
+        if runtimes.get(account, 0) >= self.cfg.th.tmax_hours * 3600:
+            return "tmax"
+        if traffic.get(account, -1) >= self.cfg.th.traffic_threshold_gb:
+            return "traffic"
+        return None
 
     def _derive_and_act(self, obs: dict) -> None:
         if self._freeze_unknown(obs):
@@ -785,7 +831,7 @@ class Rotator:
             ns["breaker_latched"] = True
             ns["duty_account"] = None
         elif len(running) == 0:
-            ns["global_state"] = GS_BREAKER if state.get("global_state") == GS_BREAKER else GS_ZERO
+            ns["global_state"] = GS_ZERO
         elif len(running) > 1:
             ns["global_state"] = GS_MULTI
         else:
@@ -973,16 +1019,12 @@ class Rotator:
             self.sj.save(state)
             return
 
-        # 触发：可选账单保护 / Tmax；沿用原有切换失败退避。
         runtimes = self.store.get_runtimes()
-        if self._bill_exceeded(duty):
-            self._start_transition(from_=duty, reason="bill_budget")
-            return
-        if runtimes.get(duty, 0) >= self.cfg.th.tmax_hours * 3600:
-            self._start_transition(from_=duty, reason="tmax")
-            return
-        # 触发：流量快照超阈值（要求 5，双层守卫之二）
         traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
+        reason = self._quota_reason(duty, runtimes, traffic)
+        if reason:
+            self._start_transition(from_=duty, reason=reason)
+            return
         if duty not in traffic:
             self._notify_throttled(
                 f"traffic-stale:{duty}",
@@ -992,9 +1034,6 @@ class Rotator:
                 f"{self._duration_label(self.cfg.th.traffic_stale_sec)} 没有更新。\n"
                 "系统不会把过期数据用于选择新节点，请检查 CDT 查询和本地日志。",
             )
-        elif traffic[duty] >= self.cfg.th.traffic_threshold_gb:
-            self._start_transition(from_=duty, reason="traffic")
-            return
         # 触发：抢占回收预警 / 实例丢失（要求 5）
         if o.lock_recycling:
             self._start_spot_handover(duty, obs)
@@ -1012,13 +1051,15 @@ class Rotator:
         traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
         cands = [a for a in running if self._eligible(a, runtimes, traffic)]
         if not cands:
-            if all(self._quota_exceeded(a, runtimes, traffic) for a in running):
+            reasons = {self._quota_reason(a, runtimes, traffic) for a in running}
+            if reasons and None not in reasons:
                 to = self._select_target(runtimes)
                 if to is None:
                     if self._select_target(runtimes, include_cooling=True) is None:
                         self._start_transition(breaker=True, reason="no_eligible")
                 else:
-                    self._start_transition(to=to, reason="traffic", stop_list=running)
+                    reason = next(iter(reasons)) if len(reasons) == 1 else "quota_multi"
+                    self._start_transition(to=to, reason=reason, stop_list=running)
             else:
                 self._notify_throttled(
                     "multi-quota-unknown", self.cfg.th.alert_repeat_interval_sec, "切换异常",
@@ -1137,11 +1178,8 @@ class Rotator:
             if retained and retained != replacement and retained not in stop_list:
                 stop_list.append(retained)
             self._start_transition(from_=retained, to=replacement, stop_list=stop_list,
-                                   reason=meta.get("reason", "degraded_zero"), obs=obs)
-            resumed = self.sj.load()
-            if resumed.get("transition"):
-                resumed["transition"]["meta"]["explicit_manual"] = False
-                self.sj.save(resumed)
+                                   reason=meta.get("reason", "degraded_zero"), obs=obs,
+                                   automatic=True)
         return self.sj.load()
 
     def _gate_t1(self, tr, obs, state):
@@ -1245,10 +1283,21 @@ class Rotator:
                     if meta.get("reason") == "spot_warn":
                         self._start_spot_handover(tr.get("from"), obs, exclude={to})
                     else:
-                        next_to = self._select_target(self.store.get_runtimes())
-                        if next_to is not None and next_to != to:
-                            self._start_transition(from_=tr.get("from"), to=next_to,
-                                                   reason=meta.get("reason", "degraded_zero"), obs=obs)
+                        source = tr.get("from")
+                        candidates = [a for a, ob in obs.items() if a != to
+                                      and ob.obs != OBS_NOT_FOUND
+                                      and not (a == source and ob.obs == OBS_RUNNING)]
+                        next_to = self._select_target(self.store.get_runtimes(), accounts=candidates)
+                        if next_to is not None:
+                            pending_stops = tr.get("stop_list")
+                            stop_list = (
+                                [a for a in pending_stops if a != next_to]
+                                if pending_stops is not None else None
+                            )
+                            self._start_transition(
+                                from_=source, to=next_to, stop_list=stop_list,
+                                reason=meta.get("reason", "degraded_zero"), obs=obs, automatic=True,
+                            )
                     return self.sj.load()
             idx = meta.get("t2_backoff_idx", 0)
             backs = self.cfg.th.nostock_backoff_sec
@@ -1821,7 +1870,8 @@ class Rotator:
         return f"{seconds} 秒"
 
     def _start_transition(self, to=None, reason="manual", from_=None,
-                          stop_list=None, breaker=False, replace=False, obs=None) -> None:
+                          stop_list=None, breaker=False, replace=False, obs=None,
+                          *, automatic=False) -> None:
         # 启动一条流水线（单飞守卫 I5）。breaker=True 走熔断流水线（要求 4）
         if self.sj.load().get("transition") and not replace:
             LOGGER.warning("已有流水线在跑，忽略新请求(reason=%s)", reason)
@@ -1869,7 +1919,8 @@ class Rotator:
             "started_at": now, "attempts": {}, "breaker": breaker,
             "deadline": now + (self.cfg.th.stop_timeout_sec if breaker else self.cfg.th.start_timeout_sec),
             "stop_list": stop_list or [],   # 单一事实源在顶层；T4 直读（熔断流水线不过 T1，不可依赖 T1 补丁）
-            "meta": {"reason": reason, "explicit_manual": reason == "manual" and explicit_target,
+            "meta": {"reason": reason,
+                     "explicit_manual": reason == "manual" and explicit_target and not automatic,
                      "stop_done": {}, "t3_success": 0, "t2_backoff_idx": 0,
                      "next_retry_at": 0, "t3_last": 0,
                      **({"t4_started_at": now} if breaker else {})},
@@ -1887,7 +1938,7 @@ class Rotator:
         self.sj.save(ns)
         LOGGER.info("启动流水线 reason=%s from=%s to=%s breaker=%s", reason, from_, to, breaker)
         kind = {"spot_warn": "抢占恢复", "tmax": "超限停机", "traffic": "超限停机",
-                "bill_budget": "超限停机",
+                "bill_budget": "超限停机", "quota_multi": "超限停机",
                 "manual": "临时调度", "month_reset": "临时调度", "resume": "临时调度",
                 "no_eligible": "全局熔断", "cleanup_multi": "切换异常"}.get(reason, "临时调度")
         if breaker:
@@ -1941,7 +1992,7 @@ class Rotator:
             else None
         )
         try:
-            if ttl_sec is not None and self._tg_send_supports_ttl():
+            if ttl_sec is not None and self._notify_supports_ttl:
                 self.tg.send(public_text, ttl_sec=ttl_sec)
             else:
                 self.tg.send(public_text)
@@ -1984,7 +2035,7 @@ class Rotator:
             d["traffic_gb"] = g
             d["traffic_ts"] = ts
             d["traffic_stale"] = name in details and name not in fresh
-            d["quota_exceeded"] = (g >= thresh) if g is not None else None
+            d["quota_exceeded"] = fresh[name] >= thresh if name in fresh else None
 
     def _tg_check(self) -> None:
         self.tg.send(self._summary_text("📋 运行状态报告"))
@@ -2009,7 +2060,7 @@ class Rotator:
                 f"原因：{self._reason_label(tr.get('meta', {}).get('reason'))}",
             ])
         runtimes = self.store.get_runtimes()
-        traffic = self.store.latest_traffic()
+        traffic = self.store.latest_traffic(current_month_only=True)
         fresh_traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
         thresh = self.cfg.th.traffic_threshold_gb
         tmax = self.cfg.th.tmax_hours * 3600
@@ -2024,7 +2075,7 @@ class Rotator:
                 if g is not None else f"暂无数据（保护阈值 {thresh:.1f} GB）"
             )
             warnings = []
-            if g is not None and g >= thresh:
+            if name in fresh_traffic and fresh_traffic[name] >= thresh:
                 warnings.append("本月流量已达到保护阈值")
             if g is not None and name not in fresh_traffic:
                 warnings.append("流量数据已过期，不会用于自动选择")
@@ -2047,7 +2098,7 @@ class Rotator:
                     errors: Optional[dict[str, str]] = None,
                     title: str = "📊 本月流量报告") -> None:
         using_snapshot = traffic is None
-        traffic = self.store.latest_traffic() if using_snapshot else traffic
+        traffic = self.store.latest_traffic(current_month_only=True) if using_snapshot else traffic
         fresh = (
             self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
             if using_snapshot else traffic
@@ -2069,7 +2120,7 @@ class Rotator:
                     f"   保护阈值：{thresh:.1f} GB",
                     f"   剩余缓冲：{remaining:.1f} GB",
                 ])
-                if g >= thresh:
+                if not stale and g >= thresh:
                     lines.append("   ⚠️ 已达到保护阈值")
                 if stale:
                     lines.append("   ⚠️ 数据已过期，不会用于自动选择")

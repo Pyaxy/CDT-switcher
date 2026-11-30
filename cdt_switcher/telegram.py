@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import queue
 import threading
 import time
@@ -36,8 +37,11 @@ class TGClient:
         self._offset = 0
         # 退出事件：stop() 置位即让轮询线程退出
         self._stop_event = threading.Event()
+        self._poll_stop = threading.Event()
         self._send_wake = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
+        self._send_session = requests.Session()
+        self._poll_session = requests.Session()
         # 发送失败不丢消息：无 store 时回退为内存重试队列；有 store 时持久化到 SQLite。
         self._send_queue: "queue.PriorityQueue" = queue.PriorityQueue(
             maxsize=self.MAX_QUEUE_SIZE
@@ -84,8 +88,9 @@ class TGClient:
             return None
         try:
             value = (resp.json().get("parameters") or {}).get("retry_after")
-            return max(0.0, float(value)) if value is not None else None
-        except (TypeError, ValueError, AttributeError):
+            delay = float(value)
+            return max(0.0, delay) if math.isfinite(delay) else None
+        except (TypeError, ValueError, AttributeError, OverflowError):
             return None
 
     def _retry_delay(self, attempt: int, retry_after: Optional[float] = None) -> float:
@@ -151,7 +156,7 @@ class TGClient:
     def _send_once(self, cid: int, text: str) -> tuple[bool, bool, Optional[float], str]:
         """返回 success, retryable, retry_after, safe_reason。"""
         try:
-            resp = requests.post(
+            resp = self._send_session.post(
                 self._api_url("sendMessage"),
                 json={"text": text, "parse_mode": "HTML", "chat_id": cid},
                 timeout=10,
@@ -161,7 +166,18 @@ class TGClient:
         if resp.ok:
             return True, False, None, ""
         status = int(resp.status_code)
-        return False, status == 429 or status >= 500, self._retry_after(resp), f"HTTP {status}"
+        reason = f"HTTP {status}"
+        if 400 <= status < 500 and status != 429:
+            try:
+                description = resp.json().get("description")
+            except (ValueError, AttributeError):
+                description = None
+            if isinstance(description, str):
+                safe = self._safe_error(description).removeprefix("str: ")
+                safe = " ".join("".join(c for c in safe if c.isprintable()).split())[:200]
+                if safe:
+                    reason += f" ({safe})"
+        return False, status == 429 or status >= 500, self._retry_after(resp), reason
 
     def send(self, text: str, ttl_sec: Optional[float] = None) -> None:
         # 发送线程与状态机解耦；网络失败进入重试队列，绝不拖死或打断切换。
@@ -193,25 +209,25 @@ class TGClient:
                     self._warn_throttled("outbox-worker", "通知发件箱处理失败 (%s)，稍后重试", type(exc).__name__)
                     self._stop_event.wait(5)
             return
+        rate_limited: dict[int, tuple[int, float]] = {}
         while not self._stop_event.is_set():
             try:
                 item = self._send_queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             due_at, seq, cid, text, attempt = item
+            blocked_seq, retry_at = rate_limited.get(cid, (None, 0))
+            if blocked_seq is not None and seq != blocked_seq and due_at <= retry_at:
+                self._requeue_send((math.nextafter(retry_at, math.inf), seq, cid, text, attempt))
+                continue
             delay = due_at - time.time()
             if delay > 0:
-                try:
-                    self._send_queue.put_nowait(item)
-                except queue.Full:
-                    self._warn_throttled(
-                        "send-queue-full",
-                        "TG 待发队列已达上限 %s，丢弃一条重试消息以保护进程内存",
-                        self.MAX_QUEUE_SIZE,
-                    )
+                self._requeue_send(item)
                 self._stop_event.wait(min(delay, 0.5))
                 continue
             success, retryable, retry_after, reason = self._send_once(cid, text)
+            if seq == blocked_seq and not retryable:
+                rate_limited.pop(cid, None)
             if success:
                 if attempt:
                     LOGGER.info("TG 消息补发成功 chat=%s attempts=%s", cid, attempt + 1)
@@ -229,7 +245,24 @@ class TGClient:
                 "TG 发送失败，已排队重试 chat=%s reason=%s retry_in=%.1fs",
                 cid, reason, wait,
             )
-            self._enqueue_send(cid, text, attempt=next_attempt, delay=wait)
+            retry_at = time.time() + wait
+            pending = self._requeue_send((retry_at, seq, cid, text, next_attempt))
+            if pending and (reason == "HTTP 429" or seq == blocked_seq):
+                rate_limited[cid] = (seq, retry_at)
+            elif seq == blocked_seq:
+                rate_limited.pop(cid, None)
+
+    def _requeue_send(self, item: tuple) -> bool:
+        try:
+            self._send_queue.put_nowait(item)
+            return True
+        except queue.Full:
+            self._warn_throttled(
+                "send-queue-full",
+                "TG 待发队列已达上限 %s，丢弃一条重试消息以保护进程内存",
+                self.MAX_QUEUE_SIZE,
+            )
+            return False
 
     def _send_loop_store(self) -> None:
         assert self._store is not None
@@ -237,12 +270,10 @@ class TGClient:
             now = time.time()
             self._maybe_cleanup_outbox(now)
             self._store.expire_tg_outbox(now)
-            self._store.drop_tg_outbox_for_unlisted(self._chat_ids)
             item, next_wake_at = self._store.next_tg_outbox_item(now)
             if item is None:
                 self._send_wake.clear()
                 now = time.time()
-                self._store.expire_tg_outbox(now)
                 item, next_wake_at = self._store.next_tg_outbox_item(now)
                 if item is None:
                     if self._stop_event.is_set():
@@ -325,13 +356,15 @@ class TGClient:
     def _poll_loop(self, on_command: Callable[..., None]) -> None:
         # 长轮询主循环：失败指数退避；429 优先服从 retry_after；同类日志节流。
         failures = 0
-        while not self._stop_event.is_set():
+        while not self._poll_stop.is_set():
             try:
-                resp = requests.get(
+                resp = self._poll_session.get(
                     self._api_url("getUpdates"),
-                    params={"timeout": 25, "offset": self._offset},
-                    timeout=30,
+                    params={"timeout": 10, "offset": self._offset},
+                    timeout=(5, 15),
                 )
+                if self._poll_stop.is_set():
+                    return
                 if not resp.ok:
                     retry_after = self._retry_after(resp)
                     wait = self._retry_delay(failures, retry_after)
@@ -341,13 +374,15 @@ class TGClient:
                         "TG getUpdates 失败 status=%s retry_in=%.1fs",
                         resp.status_code, wait,
                     )
-                    self._stop_event.wait(wait)
+                    self._poll_stop.wait(wait)
                     continue
                 if failures:
                     LOGGER.info("TG 轮询连接已恢复")
                 failures = 0
                 data = resp.json()
                 for upd in data.get("result", []):
+                    if self._poll_stop.is_set():
+                        return
                     # 推进 offset，确保已处理的 update 不再回放
                     self._offset = upd.get("update_id", self._offset) + 1
                     self._handle_update(upd, on_command)
@@ -358,7 +393,7 @@ class TGClient:
                     "poll", "TG 轮询异常: %s retry_in=%.1fs",
                     self._safe_error(exc), wait,
                 )
-                self._stop_event.wait(wait)
+                self._poll_stop.wait(wait)
 
     def _handle_update(self, upd: dict, on_command: Callable[..., None]) -> None:
         # 只处理白名单 chat 的文本消息，非命令消息忽略。
@@ -400,10 +435,18 @@ class TGClient:
         rest = parts[1:]
         return " ".join([cmd_token] + rest)
 
+    def stop_polling(self) -> None:
+        self._poll_stop.set()
+        poll_thread = self._poll_thread
+        if poll_thread is not None and poll_thread is not threading.current_thread():
+            poll_thread.join()
+        self._poll_session.close()
+
     def stop(self, timeout: float = 15.0) -> None:
         # 置退出事件，轮询线程自然退出，并等待发送线程停止后再允许关闭数据库。
         self._stop_event.set()
         self._send_wake.set()
+        self.stop_polling()
         with self._send_lock:
             send_thread = self._send_thread
         if send_thread is not None and send_thread is not threading.current_thread():
@@ -411,3 +454,4 @@ class TGClient:
             if send_thread.is_alive():
                 LOGGER.warning("等待正在进行的通知请求结束后关闭数据库")
                 send_thread.join()
+        self._send_session.close()

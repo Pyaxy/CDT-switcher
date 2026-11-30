@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import billing_query as b
 import cdt_switcher as m
 from cdt_switcher import clock, rotator as rotator_mod
-from tests.mock_e2e import assert_one_running, make_world, ticks
+from tests.mock_e2e import assert_one_running, example_config, make_world, ticks
 
 
 def rows(amount="1", kind="PayAsYouGoBill", currency="USD"):
@@ -221,7 +221,7 @@ class BillBudgetTests(unittest.TestCase):
         assert_one_running(f, "B")
 
     def test_budget_config_validation_and_defaults(self):
-        data = yaml.safe_load((Path(__file__).resolve().parents[1] / "config.example.yaml").read_text())
+        data = example_config()
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
             path = Path(directory) / "config.yaml"
             def load(section):

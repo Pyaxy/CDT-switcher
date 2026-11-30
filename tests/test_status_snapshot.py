@@ -20,6 +20,7 @@ import billing_query as bq
 import cdt_switcher as m
 from status_page import start_status_server
 from status_snapshot import StatusSnapshotStore, build_snapshot
+from cdt_switcher import clock
 from tests.mock_e2e import make_world, ticks
 
 
@@ -212,7 +213,7 @@ class BuildSnapshotTests(unittest.TestCase):
         s._conn.execute("INSERT INTO traffic_snapshots (ts, account, gb) VALUES (?, ?, ?)",
                         ("2026-11-01T00:05:00", "A", 12.34))
         s._conn.execute("INSERT INTO traffic_snapshots (ts, account, gb) VALUES (?, ?, ?)",
-                        ("2026-10-31T23:59:00", "B", 55.5))
+                        ("2026-10-31T23:59:00", "B", 200.0))
         s._conn.commit()
 
         snap = build_snapshot(r, {}, "2026-11-01T00:15:00+08:00")
@@ -222,10 +223,11 @@ class BuildSnapshotTests(unittest.TestCase):
         self.assertEqual(by_key["A"]["traffic_updated_at"], "2026-11-01T00:05:00+08:00")
         self.assertFalse(by_key["A"]["traffic_stale"])
 
-        self.assertEqual(by_key["B"]["traffic_gb"], 55.5)
+        self.assertEqual(by_key["B"]["traffic_gb"], 200.0)
         self.assertEqual(by_key["B"]["traffic_updated_at"], "2026-10-31T23:59:00+08:00")
         self.assertTrue(by_key["B"]["traffic_stale"])
         self.assertIn("流量快照已过期", by_key["B"]["eligibility_reasons"])
+        self.assertNotIn("本月流量已达保护阈值", by_key["B"]["eligibility_reasons"])
 
         self.assertIsNone(by_key["C"]["traffic_gb"])
         self.assertIsNone(by_key["C"]["traffic_updated_at"])
@@ -237,6 +239,20 @@ class BuildSnapshotTests(unittest.TestCase):
         by_key_aged = {acc["key"]: acc for acc in snap_aged["accounts"]}
         self.assertTrue(by_key_aged["A"]["traffic_stale"])
         self.assertEqual(by_key_aged["A"]["traffic_updated_at"], "2026-11-01T00:05:00+08:00")
+
+    def test_controller_reports_exclude_previous_month_traffic(self):
+        r, _, s, j, tg = self._world(seed_traffic=False)
+        with patch.object(clock, "now_iso", return_value="2026-10-31T23:59:59"):
+            s.add_traffic("A", 200)
+        with patch.object(clock, "current_month", return_value="2026-11"):
+            r.tick()
+            r._tg_check()
+            r._tg_traffic()
+        self.assertIsNone(j.load()["accounts"]["A"]["quota_exceeded"])
+        for report in tg.messages[-2:]:
+            self.assertIn("暂无数据", report)
+            self.assertNotIn("200.0", report)
+            self.assertNotIn("已达到保护阈值", report)
 
     def test_eligibility_reasons_cover_all_constraints(self):
         r, f, s, j, tg = self._world(seed_traffic=False, account_names=("A", "B", "C", "D"))

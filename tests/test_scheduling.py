@@ -10,7 +10,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cdt_switcher as m
-from tests.mock_e2e import assert_one_running, make_world, ticks
+from tests.mock_e2e import assert_one_running, example_config, make_world, ticks
 
 
 class SchedulingTests(unittest.TestCase):
@@ -128,8 +128,7 @@ class SchedulingTests(unittest.TestCase):
 
 class SchedulingConfigTests(unittest.TestCase):
     def setUp(self):
-        config = Path(__file__).resolve().parents[1] / "config.example.yaml"
-        self.data = yaml.safe_load(config.read_text())
+        self.data = example_config()
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
 
@@ -167,6 +166,41 @@ class SchedulingConfigTests(unittest.TestCase):
                 data["accounts"]["A"]["priority"] = value
                 with self.assertRaisesRegex(ValueError, "priority"):
                     self.load(data)
+
+    def test_invalid_quota_and_control_config_fails_fast(self):
+        for section, key, value in (
+            ("thresholds", "traffic_threshold_gb", "150GB"),
+            ("thresholds", "tmax_hours", True),
+            ("thresholds", "patrol_interval_sec", True),
+            ("thresholds", "nostock_backoff_sec", [True]),
+            ("thresholds", "webhook_listen", "localhost:70000"),
+            ("A", "service_port", True),
+            ("A", "service_port", "31227"),
+            ("A", "access_key_id", "YOUR_EXAMPLE_KEY"),
+        ):
+            with self.subTest(section=section, key=key):
+                data = copy.deepcopy(self.data)
+                target = data["accounts"][section] if section == "A" else data[section]
+                target[key] = value
+                with self.assertRaisesRegex(ValueError, key):
+                    self.load(data)
+
+    def test_telegram_chat_ids_require_an_integer_list(self):
+        for value in (None, "12345", 12345, [True], ["12345"], [1.5]):
+            with self.subTest(value=value):
+                self.data["telegram"]["chat_ids"] = value
+                with self.assertRaisesRegex(ValueError, r"telegram\.chat_ids"):
+                    self.load(self.data)
+        for value in ([], [12345, -10012345]):
+            with self.subTest(value=value):
+                self.data["telegram"]["chat_ids"] = value
+                self.assertEqual(self.load(self.data).tg.chat_ids, value)
+
+    def test_unknown_top_level_config_warns(self):
+        self.data["threshholds"] = {}
+        with self.assertLogs("cdt_switcher", level="WARNING") as logs:
+            self.load(self.data)
+        self.assertIn("threshholds", logs.output[0])
 
 
 if __name__ == "__main__":

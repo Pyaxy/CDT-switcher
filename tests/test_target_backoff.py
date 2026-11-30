@@ -108,6 +108,44 @@ class TargetBackoffTests(unittest.TestCase):
         self.assertEqual(tr['meta']['reason'], 'rollback')
         self.assertNotEqual(f['C'].status, 'Running')
 
+    def test_nostock_automatic_manual_switch_skips_source_on_each_reselection(self):
+        r, f, store, journal, _ = make_world(account_names=("A", "B", "C", "D"))
+        self.addCleanup(store.close)
+        f["A"].status, f["A"].duty = "Running", True
+        ticks(r)
+        for name, runtime in (("A", 100), ("B", 0), ("C", 200), ("D", 300)):
+            store.set_runtime(name, runtime)
+        f["B"].nostock_times = f["C"].nostock_times = 1
+        r._start_transition(reason="manual", from_="A")
+        self.assertEqual(journal.load()["transition"]["to"], "B")
+        for _ in range(24):
+            r.transition_tick()
+        self.assertEqual(journal.load()["duty_account"], "D")
+        self.assertEqual(f["A"].stop_calls, 1)
+
+    def test_nostock_in_multi_quota_handover_preserves_pending_stops(self):
+        r, f, store, journal, _ = make_world(account_names=("A", "B", "C", "D"))
+        self.addCleanup(store.close)
+        for name in ("A", "B"):
+            f[name].status = "Running"
+            store.set_runtime(name, int(r.cfg.th.tmax_hours * 3600))
+        for name in ("C", "D"):
+            store.set_runtime(name, 0)
+        f["C"].nostock_times = 1
+        r.tick()
+        r.tick()
+        tr = journal.load()["transition"]
+        self.assertEqual(tr["to"], "C")
+        self.assertEqual(tr["meta"]["reason"], "tmax")
+        for _ in range(3):
+            r.transition_tick()
+        tr = journal.load()["transition"]
+        self.assertEqual(tr["to"], "D")
+        self.assertEqual(set(tr["stop_list"]), {"A", "B"})
+        ticks(r)
+        self.assertEqual(journal.load()["duty_account"], "D")
+        self.assertTrue(all(f[name].stop_calls == 1 for name in ("A", "B")))
+
     def test_legacy_started_and_starting_timeout_cleanup(self):
         for old_marker in (True, False):
             with self.subTest(old_marker=old_marker):

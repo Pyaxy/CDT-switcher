@@ -124,6 +124,8 @@ thresholds:
 
 支持环境变量覆盖的字段在[配置示例](../config.example.yaml)中注明。systemd 服务不会继承交互式终端临时设置的环境变量；长期配置优先写入 YAML，或在 unit 的 `[Service]` 中使用 `Environment=`。
 
+阈值的 YAML 值须使用对应的数值、整数、布尔值或列表类型。`accounts.<key>.service_port` 和 `telegram.chat_ids` 中的每个聊天 ID 都须写为整数，升级时请去掉这些值原有的引号。无效阈值、环境变量覆盖值和未替换的示例凭据会阻止启动，未知顶层字段会记录警告。实验性 webhook 的监听地址可写为 `127.0.0.1:8787`、`[::1]:8787`，或仅写端口字符串 `"8787"` 使用 IPv4 回环。
+
 ### 3.2 可选功能
 
 - **账单查询**：按[账单指南](billing.md)增加只读权限并设置 `billing.enabled: true`。

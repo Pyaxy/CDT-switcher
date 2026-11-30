@@ -6,7 +6,17 @@ from http.server import ThreadingHTTPServer
 from unittest.mock import Mock
 
 from cdt_switcher import make_webhook_handler
+from cdt_switcher.config import parse_webhook_listen
 
+
+class WebhookListenTests(unittest.TestCase):
+    def test_supported_listener_addresses(self):
+        self.assertEqual(parse_webhook_listen("8787"), ("127.0.0.1", 8787))
+        self.assertEqual(parse_webhook_listen("0.0.0.0:8787"), ("0.0.0.0", 8787))
+        self.assertEqual(parse_webhook_listen("[::1]:8787"), ("::1", 8787))
+        for listen in ("::1:8787", "[127.0.0.1]:8787", "localhost:", "127.0.0.1:nan"):
+            with self.subTest(listen=listen), self.assertRaises(ValueError):
+                parse_webhook_listen(listen)
 
 class WebhookTests(unittest.TestCase):
     def setUp(self):

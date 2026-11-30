@@ -2,14 +2,17 @@
 from pathlib import Path
 import os
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
 
+import yaml
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cdt_switcher as m
 from cdt_switcher import clock, config
-from tests.mock_e2e import make_world, ticks, assert_one_running
+from tests.mock_e2e import assert_one_running, example_config, make_world, ticks
 
 
 class ObservationTests(unittest.TestCase):
@@ -103,12 +106,19 @@ class ObservationTests(unittest.TestCase):
                 self.assertIn("连续 3 次", tg.messages[0])
 
     def test_config_yaml_environment_and_validation(self):
-        config_path = str(Path(__file__).resolve().parents[1] / "config.example.yaml")
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "config.yaml"
+        path.write_text(yaml.safe_dump(example_config()))
+        config_path = str(path)
         with patch.dict(os.environ, {}, clear=True):
             cfg = m.load_config(config_path)
             self.assertEqual(cfg.th.observation_failure_threshold, 3)
         with patch.dict(os.environ, {"OBSERVATION_FAILURE_THRESHOLD": "5"}, clear=True):
             self.assertEqual(m.load_config(config_path).th.observation_failure_threshold, 5)
+        with patch.dict(os.environ, {"TRAFFIC_THRESHOLD_GB": "150GB"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "TRAFFIC_THRESHOLD_GB"):
+                m.load_config(config_path)
         for value in (0, -1):
             cfg.th.observation_failure_threshold = value
             with self.assertRaisesRegex(ValueError, "observation_failure_threshold"):

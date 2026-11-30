@@ -65,6 +65,7 @@ _STEP_UI = {
 }
 
 _REASON_UI = {
+    "quota_multi": "多节点触发不同的额度上限",
     "manual": "手动切换",
     "traffic": "本月流量达到保护阈值",
     "tmax": "本月运行时长达到上限",

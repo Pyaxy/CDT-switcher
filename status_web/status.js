@@ -23,6 +23,7 @@
 
       var lastSnapshot = null;
       var lastFetchAtMs = null;
+      var lastFetchMonotonicMs = null;
       var lastErrorMsg = null;
 
       function el(tag, className, text) {
@@ -147,6 +148,10 @@
 
         var genInfo = formatTimestamp(lastSnapshot.generated_at);
         var staleAfter = lastSnapshot.stale_after_sec;
+        var serverEpoch = lastSnapshot.server_time_epoch;
+        var ageSec = isFiniteNumber(serverEpoch) && isFiniteNumber(genInfo.ms)
+          ? serverEpoch - genInfo.ms / 1000 + (performance.now() - lastFetchMonotonicMs) / 1000
+          : null;
         var hasValidThreshold = isFiniteNumber(staleAfter) && staleAfter > 0;
         var isStale = false;
         var reasonText = "";
@@ -157,8 +162,10 @@
         } else if (!hasValidThreshold) {
           isStale = true;
           reasonText = "快照缺少有效的过期阈值（stale_after_sec），无法确认时效性。";
+        } else if (!isFiniteNumber(ageSec)) {
+          isStale = true;
+          reasonText = "快照缺少服务端时间，无法确认时效性。";
         } else {
-          var ageSec = (Date.now() - genInfo.ms) / 1000;
           if (ageSec > staleAfter) {
             isStale = true;
             reasonText =
@@ -184,8 +191,8 @@
         }
 
         var genAgeEl = document.getElementById("summary-generated-age");
-        var ageLabel = isFiniteNumber(genInfo.ms)
-          ? formatAgeSec((Date.now() - genInfo.ms) / 1000)
+        var ageLabel = isFiniteNumber(ageSec)
+          ? formatAgeSec(ageSec)
           : "时间未知";
         var thrLabel = hasValidThreshold ? staleAfter + " 秒" : "未知";
         genAgeEl.textContent = ageLabel + " · 过期阈值：" + thrLabel;
@@ -455,6 +462,7 @@
           }
           lastSnapshot = data;
           lastFetchAtMs = Date.now();
+          lastFetchMonotonicMs = performance.now();
           lastErrorMsg = null;
           renderAll(lastSnapshot);
         } catch (err) {

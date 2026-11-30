@@ -80,8 +80,18 @@ class StateStore:
                 "created_at REAL NOT NULL, "
                 "expires_at REAL NOT NULL, "
                 "updated_at REAL NOT NULL, "
-                "last_error TEXT NOT NULL DEFAULT '')"
+                "last_error TEXT NOT NULL DEFAULT '', "
+                "blocks_recipient INTEGER NOT NULL DEFAULT 0)"
             )
+            columns = {col[1] for col in self._conn.execute("PRAGMA table_info(tg_outbox)")}
+            if "blocks_recipient" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE tg_outbox ADD COLUMN blocks_recipient INTEGER NOT NULL DEFAULT 0"
+                )
+                self._conn.execute(
+                    "UPDATE tg_outbox SET blocks_recipient = 1 "
+                    "WHERE status = 'pending' AND last_error = 'HTTP 429'"
+                )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tg_outbox_status_due "
                 "ON tg_outbox(status, due_at, id)"
@@ -141,9 +151,14 @@ class StateStore:
             ).fetchall()
         return {acc: (gb, ts) for acc, gb, ts in rows}
 
-    def latest_traffic(self, max_age_sec: Optional[int] = None) -> dict[str, float]:
-        """返回最新流量；指定 max_age_sec 时自动排除过期快照。"""
+    def latest_traffic(self, max_age_sec: Optional[int] = None, *,
+                       current_month_only: bool = False) -> dict[str, float]:
+        """返回最新流量；指定有效期时仅返回本月新鲜快照。"""
         details = self.latest_traffic_details()
+        if current_month_only or max_age_sec is not None:
+            month = clock.current_month()
+            details = {acc: (gb, ts) for acc, (gb, ts) in details.items()
+                       if isinstance(ts, str) and ts[:7] == month}
         if max_age_sec is None:
             return {acc: gb for acc, (gb, _ts) in details.items()}
         now = datetime.now(clock.APP_TZ).replace(tzinfo=None)
@@ -154,7 +169,7 @@ class StateStore:
             except (TypeError, ValueError):
                 continue
             # 少量 NTP 漂移可容忍；明显来自未来的数据不得绕过新鲜度守卫。
-            if ts[:7] == clock.current_month() and -300 <= age <= max_age_sec:
+            if -300 <= age <= max_age_sec:
                 fresh[acc] = gb
         return fresh
 
@@ -276,6 +291,11 @@ class StateStore:
     def expire_tg_outbox(self, now: Optional[float] = None) -> int:
         ts = time.time() if now is None else float(now)
         with self._lock:
+            if self._conn.execute(
+                "SELECT 1 FROM tg_outbox WHERE status = 'pending' AND expires_at <= ? LIMIT 1",
+                (ts,),
+            ).fetchone() is None:
+                return 0
             cur = self._conn.execute(
                 "UPDATE tg_outbox SET status = 'dead', updated_at = ?, "
                 "last_error = CASE WHEN last_error = '' THEN 'expired' "
@@ -300,20 +320,22 @@ class StateStore:
         ts = time.time() if now is None else float(now)
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, recipient, text, attempts, expires_at "
-                "FROM tg_outbox "
-                "WHERE status = 'pending' AND due_at <= ? "
-                "ORDER BY due_at ASC, id ASC LIMIT 1",
-                (ts,),
+                "WITH rate_limited AS ("
+                "SELECT recipient, MIN(id) AS retry_id FROM tg_outbox "
+                "WHERE status = 'pending' AND blocks_recipient = 1 GROUP BY recipient"
+                ") "
+                "SELECT t.id, t.recipient, t.text, t.attempts, t.expires_at, t.due_at "
+                "FROM tg_outbox t LEFT JOIN rate_limited r ON r.recipient = t.recipient "
+                "WHERE t.status = 'pending' AND (r.retry_id IS NULL OR t.id = r.retry_id) "
+                "ORDER BY MIN(t.due_at, t.expires_at), t.id LIMIT 1"
             ).fetchone()
-            if row is not None:
-                return (int(row[0]), int(row[1]), str(row[2]), int(row[3]), float(row[4])), None
-            wake = self._conn.execute(
-                "SELECT MIN(CASE WHEN due_at < expires_at THEN due_at ELSE expires_at END) "
-                "FROM tg_outbox WHERE status = 'pending'"
-            ).fetchone()
-        next_wake_at = float(wake[0]) if wake and wake[0] is not None else None
-        return None, next_wake_at
+        if row is None:
+            return None, None
+        msg_id, recipient, body, attempts, expires_at, due_at = row
+        wake_at = min(due_at, expires_at)
+        if wake_at > ts:
+            return None, wake_at
+        return (msg_id, recipient, body, attempts, expires_at), None
 
     def mark_tg_outbox_sent(self, msg_id: int, now: Optional[float] = None) -> None:
         ts = time.time() if now is None else float(now)
@@ -331,9 +353,9 @@ class StateStore:
         with self._lock:
             self._conn.execute(
                 "UPDATE tg_outbox SET attempts = attempts + 1, due_at = ?, "
-                "updated_at = ?, last_error = ? "
+                "updated_at = ?, last_error = ?, blocks_recipient = MAX(blocks_recipient, ?) "
                 "WHERE id = ? AND status = 'pending'",
-                (float(due_at), ts, str(reason), int(msg_id)),
+                (float(due_at), ts, str(reason), int(reason == "HTTP 429"), int(msg_id)),
             )
             self._conn.commit()
 
@@ -406,8 +428,10 @@ class StateStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            self._conn.close()
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            finally:
+                self._conn.close()
 
 
 class StateJson:
@@ -417,19 +441,36 @@ class StateJson:
         self._path = path
         self._lock = threading.RLock()
         self._last_good: Optional[dict] = None
+        self._last_signature: Optional[tuple[int, ...]] = None
         self._last_read_warning_at = 0.0
+        self._missing_at_start_logged = False
+
+    @staticmethod
+    def _signature(stat: os.stat_result) -> tuple[int, ...]:
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
     def load(self) -> dict:
         """读取有效字典；运行中损坏时返回最后一次有效状态，避免误判为空。"""
         with self._lock:
             try:
+                if (self._last_good is not None and self._last_signature is not None
+                        and self._signature(os.stat(self._path)) == self._last_signature):
+                    return copy.deepcopy(self._last_good)
                 with open(self._path, "r", encoding="utf-8") as fh:
+                    signature = self._signature(os.fstat(fh.fileno()))
                     payload = json.load(fh)
                 if not isinstance(payload, dict):
                     raise ValueError("根节点不是对象")
                 self._last_good = copy.deepcopy(payload)
+                self._last_signature = signature
                 return payload
             except (FileNotFoundError, json.JSONDecodeError, OSError, ValueError) as exc:
+                self._last_signature = None
+                if isinstance(exc, FileNotFoundError) and self._last_good is None:
+                    if not self._missing_at_start_logged:
+                        LOGGER.info("首次启动，state.json 尚未创建")
+                        self._missing_at_start_logged = True
+                    return {}
                 now = time.time()
                 if now - self._last_read_warning_at >= 60:
                     fallback = "最后有效状态" if self._last_good is not None else "空状态"
@@ -454,7 +495,8 @@ class StateJson:
                     json.dump(payload, fh, ensure_ascii=False, indent=2)
                     fh.flush()
                     os.fsync(fh.fileno())
-                os.replace(tmp, self._path)
+                    os.replace(tmp, self._path)
+                    signature = self._signature(os.fstat(fh.fileno()))
                 parent = str(Path(self._path).resolve().parent)
                 dir_fd = os.open(parent, os.O_RDONLY)
                 try:
@@ -462,6 +504,7 @@ class StateJson:
                 finally:
                     os.close(dir_fd)
                 self._last_good = copy.deepcopy(payload)
+                self._last_signature = signature
             except (OSError, TypeError, ValueError) as exc:
                 LOGGER.error("state.json 写入失败，已停止本轮状态推进: %s", exc)
                 try:

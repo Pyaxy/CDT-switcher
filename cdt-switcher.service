@@ -14,7 +14,7 @@ ExecStart=/opt/cdt-switcher/.venv/bin/python /opt/cdt-switcher/cdt_switcher.py /
 Environment=TZ=Asia/Shanghai
 Restart=always
 RestartSec=5
-TimeoutStopSec=20
+TimeoutStopSec=120
 NoNewPrivileges=true
 PrivateTmp=true
 LogRateLimitIntervalSec=60s
