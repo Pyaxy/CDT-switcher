@@ -179,7 +179,7 @@ PY
 启用账单功能时，另执行：
 
 ```bash
-runuser -u cdt-switcher -- .venv/bin/python billing_query.py --config config.yaml
+runuser -u cdt-switcher -- .venv/bin/python -m cdt_switcher.billing --config config.yaml
 ```
 
 这些只读检查不验证启停和标签写权限。写权限及完整切换流程需在服务启动后的维护窗口验证。
@@ -268,6 +268,11 @@ nano config.yaml
 runuser -u cdt-switcher -- .venv/bin/python -c \
   'import cdt_switcher as m; m.load_config("config.yaml"); print("配置校验通过")'
 
+install -m 644 /opt/cdt-switcher/cdt-switcher.service \
+  /etc/systemd/system/cdt-switcher.service
+systemctl daemon-reload
+systemctl cat cdt-switcher
+
 systemctl start cdt-switcher
 systemctl status cdt-switcher --no-pager
 journalctl -u cdt-switcher -n 50 --no-pager
@@ -275,7 +280,7 @@ journalctl -u cdt-switcher -n 50 --no-pager
 
 更新前可按下一节备份。若源码存在本地修改，先检查差异；`--ff-only` 不会强行覆盖本地分支。依赖文件未变化时可跳过依赖安装。`config.yaml` 和运行状态不由 Git 跟踪，需按更新说明手动合并新增配置字段。
 
-若更新了 service 文件且需采用其变更，重新安装 unit 并执行 `daemon-reload`，保留已有 drop-in。仅修改 `config.yaml` 时，编辑后直接重启服务即可。
+从早期 `cdt_switcher.py` 启动方式升级时，**必须在 `systemctl start` 之前**重新安装 `cdt-switcher.service` 并执行 `systemctl daemon-reload`（否则旧 unit 仍会调用已移除的 `cdt_switcher.py`）；同时通过 `systemctl cat cdt-switcher` 检查本地 drop-in（如 `/etc/systemd/system/cdt-switcher.service.d/*.conf`）是否覆盖了 `ExecStart`，如有则将其更新为 `/opt/cdt-switcher/.venv/bin/python -m cdt_switcher /opt/cdt-switcher/config.yaml`。常规更新若确认 unit 文件未变更，可跳过重装 unit；仅修改 `config.yaml` 时，编辑后直接重启服务即可。
 
 ## 8. 备份与迁移
 

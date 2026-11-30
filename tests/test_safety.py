@@ -371,7 +371,7 @@ class ProcessLockTests(unittest.TestCase):
         cfg.th.db_path = self.path
         cfg.th.state_path = str(Path(self.temp.name) / "other.json")
         with m.ProcessLock([self.path]), patch.object(app, "load_config", return_value=cfg), \
-             patch.object(app, "_run") as run, patch.object(sys, "argv", ["cdt_switcher.py", self.path]):
+             patch.object(app, "_run") as run, patch.object(sys, "argv", ["cdt_switcher", self.path]):
             with self.assertRaises(SystemExit):
                 m.main()
             run.assert_not_called()

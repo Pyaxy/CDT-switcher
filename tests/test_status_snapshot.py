@@ -1,4 +1,4 @@
-"""Offline tests for status_snapshot: persistence, derivation, freshness, billing, and scrubbing."""
+"""Offline tests for status snapshot: persistence, derivation, freshness, billing, and scrubbing."""
 
 from __future__ import annotations
 
@@ -16,11 +16,10 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import billing_query as bq
 import cdt_switcher as m
-from status_page import start_status_server
-from status_snapshot import StatusSnapshotStore, build_snapshot
-from cdt_switcher import clock
+from cdt_switcher import billing as bq, clock
+from cdt_switcher.status.page import start_status_server
+from cdt_switcher.status.snapshot import StatusSnapshotStore, build_snapshot
 from tests.mock_e2e import make_world, ticks
 
 

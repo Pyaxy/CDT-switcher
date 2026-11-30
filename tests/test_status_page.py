@@ -5,7 +5,7 @@ import time
 import unittest
 from http.server import ThreadingHTTPServer
 
-from status_page import is_allowed_host, parse_listen_address, start_status_server
+from cdt_switcher.status.page import is_allowed_host, parse_listen_address, start_status_server
 
 
 def _sample_snapshot():

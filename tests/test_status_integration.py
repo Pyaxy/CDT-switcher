@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 import cdt_switcher as m
 from cdt_switcher import app
-from status_snapshot import StatusSnapshotStore
+from cdt_switcher.status.snapshot import StatusSnapshotStore
 from tests.mock_e2e import example_config, make_world
 
 class StatusIntegrationTests(unittest.TestCase):

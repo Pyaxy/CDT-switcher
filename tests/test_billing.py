@@ -14,9 +14,8 @@ import requests
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import billing_query as b
 import cdt_switcher as m
-from cdt_switcher import rotator as rotator_mod
+from cdt_switcher import billing as b, rotator as rotator_mod
 from tests.mock_e2e import example_config, make_world, ticks
 
 

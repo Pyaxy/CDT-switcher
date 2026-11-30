@@ -12,10 +12,7 @@ import time
 from datetime import datetime
 from typing import Optional
 
-import billing_query as billing
-from status_snapshot import StatusSnapshotStore, build_snapshot
-
-from . import clock
+from . import billing, clock
 from .aliyun import AliyunAccountClient
 from .models import (
     ArrearsError,
@@ -52,6 +49,7 @@ from .models import (
     _STATE_UI,
     _STEP_UI,
 )
+from .status.snapshot import StatusSnapshotStore, build_snapshot
 from .storage import StateJson, StateStore
 from .telegram import TGClient
 

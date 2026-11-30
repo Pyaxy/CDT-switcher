@@ -15,13 +15,13 @@ from typing import Optional
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
-from status_page import start_status_server
-from status_snapshot import StatusSnapshotStore, collect_secrets
 
 from . import clock
 from .config import load_config, parse_webhook_listen, setup_logging
 from .models import Config, LOGGER
 from .rotator import Rotator
+from .status.page import start_status_server
+from .status.snapshot import StatusSnapshotStore, collect_secrets
 from .storage import StateJson, StateStore
 from .telegram import TGClient
 

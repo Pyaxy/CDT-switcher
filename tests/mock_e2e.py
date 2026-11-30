@@ -12,9 +12,8 @@ import requests
 import yaml
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import billing_query as billing  # noqa: E402
 import cdt_switcher as m  # noqa: E402
-from cdt_switcher import aliyun, clock, config  # noqa: E402
+from cdt_switcher import aliyun, billing, clock, config  # noqa: E402
 
 m.setup_logging("WARNING")  # 测试时静默日志
 
