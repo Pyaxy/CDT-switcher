@@ -98,6 +98,7 @@ ssh -N -L 8788:127.0.0.1:8788 user@控制机地址
 
 - `cdt_switcher/config.py`、`models.py`、`clock.py`：配置校验、共享数据类型与时间规则。
 - `cdt_switcher/aliyun.py`：阿里云 ECS/CDT API 适配。
+- `cdt_switcher/realtime_traffic.py`：可选 Komari 实时流量采集与 UTC+8 月度累加。
 - `cdt_switcher/billing.py`：账单查询及独立命令行入口。
 - `cdt_switcher/storage.py`：SQLite 数据与 JSON 切换进度持久化。
 - `cdt_switcher/telegram.py`：Telegram 收发、重试与持久发件箱。

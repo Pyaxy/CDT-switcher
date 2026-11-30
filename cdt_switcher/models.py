@@ -122,6 +122,7 @@ class AccountCfg:
     ecs_endpoint: str = ""                          # 空则默认 f"ecs.{region}.aliyuncs.com"
     cdt_endpoint: str = "cdt.aliyuncs.com"
     priority: int = 100                           # priority 策略使用；数值越小越优先
+    komari_uuid: str = ""                         # 可选 Komari 节点 UUID，用于实时流量融合
 
 
 @dataclass
@@ -177,6 +178,38 @@ class SchedulingCfg:
     strategy: str = "balanced"
 
 
+@dataclass
+class RealtimeTrafficCfg:
+    enabled: bool = False
+    provider: str = "komari"
+    base_url: str = "http://127.0.0.1:25774"
+    api_key: str = field(default="", repr=False)
+    interval_sec: int = 60
+    stale_sec: int = 300
+    max_rate_mbps: float = 1200.0
+    counter_timezone: str = "Asia/Shanghai"
+
+
+@dataclass(frozen=True)
+class RealtimeTrafficState:
+    month_bytes: int
+    last_raw_bytes: Optional[int]
+    last_uptime: Optional[int]
+    last_sample_time: Optional[str]
+    updated_at: Optional[str]
+    attempted_at: str
+    error: str = ""
+    counter_timezone: Optional[str] = None
+    source_uuid: Optional[str] = None
+
+    @property
+    def gb(self) -> float:
+        return self.month_bytes / (1024 ** 3)
+
+    def matches_source(self, uuid: str, counter_timezone: str) -> bool:
+        return self.source_uuid == uuid and self.counter_timezone == counter_timezone
+
+
 @dataclass(frozen=True)
 class BillSnapshot:
     summary: Optional[str]
@@ -204,6 +237,7 @@ class Config:
     billing: BillingCfg = field(default_factory=BillingCfg)
     scheduling: SchedulingCfg = field(default_factory=SchedulingCfg)
     status_page: StatusPageCfg = field(default_factory=StatusPageCfg)
+    realtime_traffic: RealtimeTrafficCfg = field(default_factory=RealtimeTrafficCfg)
 
 
 @dataclass

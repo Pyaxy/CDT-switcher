@@ -42,13 +42,13 @@ MAX_EVENTS = 10
 _BOT_TOKEN_RE = re.compile(r"bot[0-9]{4,}:[A-Za-z0-9_-]{8,}")
 _AK_PREFIX_RE = re.compile(r"\bLTAI[A-Za-z0-9]{10,}\b")
 _CRED_KV_RE = re.compile(
-    r"(?i)\b(access_key_id|access_key_secret|bot_token|AccessKeyId|SecurityToken|Signature)\s*([:=])\s*['\"]?([^\s,&;\"'<>]+)"
+    r"(?i)\b(access_key_id|access_key_secret|bot_token|api_key|AccessKeyId|SecurityToken|Signature)\s*([:=])\s*['\"]?([^\s,&;\"'<>]+)"
 )
 _RAW_CLOUD_ERROR_RE = re.compile(
     r"(?i)(Traceback\s*\(|TeaException|RequestId|HostId|SignatureDoesNotMatch|InvalidAccessKeyId|https?://|<Error>|\"Code\"\s*:)"
 )
 _UTC8_STAMP_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC\+8$")
-_SECRET_KEYS = frozenset({"access_key_id", "access_key_secret", "bot_token", "security_token", "signature"})
+_SECRET_KEYS = frozenset({"access_key_id", "access_key_secret", "bot_token", "api_key", "security_token", "signature"})
 
 
 def empty_snapshot(stale_after_sec: int = DEFAULT_STALE_AFTER_SEC) -> dict[str, Any]:
@@ -113,6 +113,10 @@ def collect_secrets(cfg: Any) -> list[str]:
         bot_token = getattr(tg, "bot_token", "") if tg is not None else ""
         if isinstance(bot_token, str) and bot_token.strip():
             found.add(bot_token.strip())
+        rt = getattr(cfg, "realtime_traffic", None)
+        api_key = getattr(rt, "api_key", "") if rt is not None else ""
+        if isinstance(api_key, str) and api_key.strip():
+            found.add(api_key.strip())
         accounts = getattr(cfg, "accounts", {}) or {}
         if isinstance(accounts, Mapping):
             for ac in accounts.values():
@@ -144,12 +148,13 @@ def _scrub_text(text: str, secrets: Iterable[str] = ()) -> str:
     return cleaned
 
 
-def _sanitize_error(err: Any, secrets: Iterable[str] = ()) -> str | None:
+def _sanitize_error(err: Any, secrets: Iterable[str] = (), *,
+                    generic_error: str = "账单查询异常，请查看本地日志") -> str | None:
     if not isinstance(err, str) or not err.strip():
         return None
     scrubbed = _scrub_text(err.strip(), secrets)
     if _RAW_CLOUD_ERROR_RE.search(scrubbed):
-        return "账单查询异常，请查看本地日志"
+        return generic_error
     return scrubbed[:300]
 
 
@@ -337,6 +342,9 @@ def build_snapshot(
 
     runtimes = rotator.store.get_runtimes()
     traffic_details = rotator.store.latest_traffic_details()
+    rt_cfg = getattr(cfg, "realtime_traffic", None)
+    rt_enabled = bool(rt_cfg is not None and getattr(rt_cfg, "enabled", False))
+    rt_map = rotator.store.get_all_realtime_traffic(ref_dt.strftime("%Y-%m")) if rt_enabled else {}
     read_bill_cache = getattr(rotator, "billing_cache_snapshot", None)
     bill_cache = read_bill_cache(ref_dt.strftime("%Y-%m")) if callable(read_bill_cache) else {}
     traffic_threshold_gb = float(th.traffic_threshold_gb)
@@ -366,6 +374,32 @@ def build_snapshot(
         runtime_sec = float(runtimes.get(key, 0) or 0)
         runtime_hours = round(runtime_sec / 3600.0, 4)
 
+        rt_info = None
+        rt_gb = None
+        if rt_enabled:
+            rt_st = rt_map.get(key)
+            rt_provider = str(getattr(rt_cfg, "provider", "komari") or "komari")
+            rt_stale_sec = int(getattr(rt_cfg, "stale_sec", 300) or 300)
+            if (rt_st is not None and rt_st.updated_at is not None
+                    and rt_st.matches_source(ac.komari_uuid, rt_cfg.counter_timezone)):
+                rt_gb = _finite_float(rt_st.gb)
+                rt_updated_at = _format_iso(rt_st.updated_at)
+                rt_stale = not _is_fresh_ts(rt_st.updated_at, ref_dt, rt_stale_sec)
+            else:
+                rt_updated_at = None
+                rt_stale = True
+            rt_err = _sanitize_error(
+                rt_st.error if rt_st is not None else None, secrets,
+                generic_error="实时流量查询异常，请查看本地日志",
+            )
+            rt_info = {
+                "provider": rt_provider,
+                "gb": rt_gb,
+                "updated_at": rt_updated_at,
+                "stale": rt_stale,
+                "error": rt_err,
+            }
+
         billing_info, bill_exceeded = _build_billing_info(rotator, key, ref_dt, secrets, bill_cache)
 
         reasons: list[str] = []
@@ -384,6 +418,8 @@ def build_snapshot(
                 reasons.append("流量快照已过期")
             elif traffic_gb >= traffic_threshold_gb:
                 reasons.append("本月流量已达保护阈值")
+        if rt_gb is not None and rt_gb >= traffic_threshold_gb and "本月流量已达保护阈值" not in reasons:
+            reasons.append("本月实时流量已达保护阈值")
         if runtime_sec >= tmax_sec:
             reasons.append("本月运行时长已达上限")
         if bill_exceeded:
@@ -402,6 +438,7 @@ def build_snapshot(
             "traffic_updated_at": traffic_updated_at,
             "traffic_stale": traffic_stale,
             "traffic_error": "最近一次流量查询失败，保留上次快照" if getattr(rotator, "_traffic_errors", {}).get(key) else None,
+            "realtime_traffic": rt_info,
             "traffic_threshold_gb": traffic_threshold_gb,
             "runtime_hours": runtime_hours,
             "runtime_limit_hours": tmax_hours,

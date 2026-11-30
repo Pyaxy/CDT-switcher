@@ -275,6 +275,21 @@
         if (acc.traffic_error) {
           td.appendChild(el("div", "cell-err", acc.traffic_error));
         }
+        var rt = acc.realtime_traffic;
+        if (rt && typeof rt === "object") {
+          var provider = typeof rt.provider === "string" && rt.provider ? rt.provider : "realtime";
+          var rtVal = isFiniteNumber(rt.gb) ? rt.gb.toFixed(2) + " GB" : "暂未采集";
+          td.appendChild(el("div", "cell-sub mono", "实时(" + provider + "): " + rtVal));
+          if (rt.updated_at) {
+            td.appendChild(el("div", "cell-sub mono", "实时更新: " + formatTimestamp(rt.updated_at).display));
+          }
+          if (rt.stale === true && rt.updated_at) {
+            td.appendChild(el("div", "cell-warn", "提示：实时流量快照较旧"));
+          }
+          if (typeof rt.error === "string" && rt.error.trim()) {
+            td.appendChild(el("div", "cell-err", "实时流量异常: " + rt.error.trim()));
+          }
+        }
         return td;
       }
 

@@ -36,6 +36,7 @@ from .models import (
     OBS_STOPPED_SC,
     OBS_STOPPING,
     OBS_UNKNOWN,
+    RealtimeTrafficState,
     STEP_T1,
     STEP_T2,
     STEP_T3,
@@ -49,6 +50,7 @@ from .models import (
     _STATE_UI,
     _STEP_UI,
 )
+from .realtime_traffic import KomariTrafficClient, compute_next_state
 from .status.snapshot import StatusSnapshotStore, build_snapshot
 from .storage import StateJson, StateStore
 from .telegram import TGClient
@@ -92,6 +94,11 @@ class Rotator:
         self._notification_last: dict[str, float] = {}  # 重复告警节流
         self._tick_lock = threading.Lock()
         self._traffic_lock = threading.Lock()
+        self._realtime_traffic_lock = threading.Lock()
+        self._realtime_client = (
+            KomariTrafficClient(cfg.realtime_traffic.base_url, cfg.realtime_traffic.api_key)
+            if cfg.realtime_traffic.enabled else None
+        )
         self._billing_lock = threading.Lock()  # 账单查询串行，与控制锁独立
         self._bill_cache_lock = threading.Lock()  # 只保护缓存读写，不覆盖网络请求
         self._bill_command_lock = threading.Lock()  # 仅保护后台任务调度，不持锁请求网络
@@ -217,6 +224,105 @@ class Rotator:
             self._refresh_traffic()
         except Exception:
             LOGGER.exception("traffic_job 异常")
+
+    def _realtime_traffic_enabled(self) -> bool:
+        cfg = getattr(self, "cfg", None)
+        rt = getattr(cfg, "realtime_traffic", None) if cfg is not None else None
+        return bool(rt is not None and getattr(rt, "enabled", False))
+
+    def _realtime_traffic_map(self) -> dict[str, RealtimeTrafficState]:
+        if not self._realtime_traffic_enabled():
+            return {}
+        return self.store.get_all_realtime_traffic()
+
+    def _realtime_traffic_gb(
+        self, account: str, rt_map: Optional[dict[str, RealtimeTrafficState]] = None
+    ) -> Optional[float]:
+        if not self._realtime_traffic_enabled():
+            return None
+        ac = self.cfg.accounts.get(account)
+        if ac is None:
+            return None
+        state = (self._realtime_traffic_map() if rt_map is None else rt_map).get(account)
+        if (state is None or state.updated_at is None or not state.matches_source(
+                ac.komari_uuid, self.cfg.realtime_traffic.counter_timezone)):
+            return None
+        return state.gb
+
+    def _traffic_exceeded(
+        self,
+        account: str,
+        cdt_traffic: dict[str, float],
+        rt_map: Optional[dict[str, RealtimeTrafficState]] = None,
+    ) -> bool:
+        thresh = self.cfg.th.traffic_threshold_gb
+        if cdt_traffic.get(account, -1) >= thresh:
+            return True
+        rt_gb = self._realtime_traffic_gb(account, rt_map)
+        return rt_gb is not None and rt_gb >= thresh
+
+    def close_realtime_client(self) -> None:
+        client = getattr(self, "_realtime_client", None)
+        if client is not None:
+            client.close()
+
+    def realtime_traffic_job(self) -> None:
+        """定时拉取 Komari 实时流量并按 UTC+8 自然月累加。"""
+        if not self._realtime_traffic_enabled() or self._realtime_client is None:
+            return
+        try:
+            with self._realtime_traffic_lock:
+                try:
+                    samples = self._realtime_client.fetch_latest_status()
+                except Exception as exc:
+                    err = str(exc)
+                    month = clock.current_month()
+                    for name, ac in self.cfg.accounts.items():
+                        if ac.komari_uuid:
+                            self.store.record_realtime_traffic_error(name, month, err)
+                    LOGGER.warning("Komari 实时流量查询失败: %s", err)
+                    self._notify_throttled(
+                        "realtime-traffic-error",
+                        self.cfg.th.alert_repeat_interval_sec,
+                        "切换异常",
+                        "实时流量源（Komari）查询失败，当前沿用阿里云 CDT 保护。",
+                    )
+                    return
+
+                now_dt = datetime.now(clock.APP_TZ)
+                month = now_dt.strftime("%Y-%m")
+                rt_map: dict[str, RealtimeTrafficState] = {}
+                rt_cfg = self.cfg.realtime_traffic
+                for name, ac in self.cfg.accounts.items():
+                    if not ac.komari_uuid:
+                        continue
+                    cur = self.store.get_realtime_traffic(name, month)
+                    sample = samples.get(ac.komari_uuid)
+                    next_state, warning = compute_next_state(
+                        cur, sample,
+                        uuid=ac.komari_uuid,
+                        now_dt=now_dt,
+                        counter_timezone=rt_cfg.counter_timezone,
+                        stale_sec=rt_cfg.stale_sec,
+                        max_rate_mbps=rt_cfg.max_rate_mbps,
+                    )
+                    self.store.save_realtime_traffic(name, month, next_state)
+                    rt_map[name] = next_state
+                    if warning:
+                        LOGGER.warning("节点 %s %s", name, warning)
+                        self._notify_throttled(
+                            f"realtime-traffic-anomaly:{name}",
+                            self.cfg.th.alert_repeat_interval_sec,
+                            "切换异常",
+                            f"节点 {self._account_label(name)} {warning}。",
+                        )
+
+                duty = self.sj.load().get("duty_account")
+                cdt_traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
+                if duty in self.cfg.accounts and self._traffic_exceeded(duty, cdt_traffic, rt_map):
+                    self.submit_intent("TRAFFIC", account=duty)
+        except Exception:
+            LOGGER.exception("realtime_traffic_job 异常")
 
     def _consume_traffic_refresh_requests(self) -> None:
         """在 tick 单写者上下文处理 TG 实时查询，避免 TG 轮询线程直接调用云 API。"""
@@ -740,7 +846,7 @@ class Rotator:
             return "bill_budget"
         if runtimes.get(account, 0) >= self.cfg.th.tmax_hours * 3600:
             return "tmax"
-        if traffic.get(account, -1) >= self.cfg.th.traffic_threshold_gb:
+        if self._traffic_exceeded(account, traffic):
             return "traffic"
         return None
 
@@ -882,7 +988,8 @@ class Rotator:
             traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
             if (state.get("global_state") != GS_BREAKER
                     and account == state.get("duty_account")
-                    and account in traffic and traffic[account] >= self.cfg.th.traffic_threshold_gb):
+                    and account is not None
+                    and self._traffic_exceeded(account, traffic)):
                 self._start_transition(reason="traffic")
         elif t == "SPOT_WARN":
             account = it.get("account")
@@ -1816,7 +1923,7 @@ class Rotator:
         tmax = self.cfg.th.tmax_hours * 3600
         return (runtimes.get(a, 0) < tmax
                 and a in traffic
-                and traffic[a] < self.cfg.th.traffic_threshold_gb
+                and not self._traffic_exceeded(a, traffic)
                 and self._healthy(a)
                 and not self._bill_exceeded(a))
 
@@ -2025,6 +2132,8 @@ class Rotator:
         acc = state.setdefault("accounts", {})
         details = self.store.latest_traffic_details()
         fresh = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
+        rt_enabled = self._realtime_traffic_enabled()
+        rt_map = self._realtime_traffic_map() if rt_enabled else {}
         thresh = self.cfg.th.traffic_threshold_gb
         for name, ob in obs.items():
             d = acc.setdefault(name, {})
@@ -2033,7 +2142,17 @@ class Rotator:
             d["traffic_gb"] = g
             d["traffic_ts"] = ts
             d["traffic_stale"] = name in details and name not in fresh
-            d["quota_exceeded"] = fresh[name] >= thresh if name in fresh else None
+            rt_gb = self._realtime_traffic_gb(name, rt_map) if rt_enabled else None
+            if rt_enabled:
+                rt_st = rt_map.get(name)
+                d["realtime_traffic_gb"] = rt_gb
+                d["realtime_traffic_ts"] = rt_st.updated_at if rt_st is not None else None
+            fresh_cdt = fresh.get(name)
+            if fresh_cdt is not None or rt_gb is not None:
+                effective = max(v for v in (fresh_cdt, rt_gb) if v is not None)
+                d["quota_exceeded"] = effective >= thresh
+            else:
+                d["quota_exceeded"] = None
 
     def _tg_check(self) -> None:
         self.tg.send(self._summary_text("📋 运行状态报告"))
@@ -2060,6 +2179,8 @@ class Rotator:
         runtimes = self.store.get_runtimes()
         traffic = self.store.latest_traffic(current_month_only=True)
         fresh_traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
+        rt_enabled = self._realtime_traffic_enabled()
+        rt_map = self._realtime_traffic_map() if rt_enabled else {}
         thresh = self.cfg.th.traffic_threshold_gb
         tmax = self.cfg.th.tmax_hours * 3600
         lines.extend(["", "🖥 节点详情"])
@@ -2067,16 +2188,30 @@ class Rotator:
             ob = st.get("accounts", {}).get(name, {})
             rt = runtimes.get(name, 0)
             g = traffic.get(name)
+            rt_st = rt_map.get(name) if rt_enabled else None
+            rt_gb = self._realtime_traffic_gb(name, rt_map) if rt_enabled else None
             icon, status_text = self._obs_label(ob.get("last_observed"))
-            traffic_text = (
-                f"{g:.1f} / {thresh:.1f} GB"
-                if g is not None else f"暂无数据（保护阈值 {thresh:.1f} GB）"
-            )
+            if rt_enabled:
+                vals = [v for v in (g, rt_gb) if v is not None]
+                if vals:
+                    eff = max(vals)
+                    cdt_part = f"{g:.1f}" if g is not None else "暂无"
+                    rt_part = f"{rt_gb:.1f}" if rt_gb is not None else "暂无"
+                    traffic_text = f"{eff:.1f} / {thresh:.1f} GB（CDT {cdt_part} · Komari {rt_part}）"
+                else:
+                    traffic_text = f"暂无数据（保护阈值 {thresh:.1f} GB）"
+            else:
+                traffic_text = (
+                    f"{g:.1f} / {thresh:.1f} GB"
+                    if g is not None else f"暂无数据（保护阈值 {thresh:.1f} GB）"
+                )
             warnings = []
-            if name in fresh_traffic and fresh_traffic[name] >= thresh:
+            if (name in fresh_traffic and fresh_traffic[name] >= thresh) or (rt_gb is not None and rt_gb >= thresh):
                 warnings.append("本月流量已达到保护阈值")
             if g is not None and name not in fresh_traffic:
                 warnings.append("流量数据已过期，不会用于自动选择")
+            if rt_st is not None and rt_st.error:
+                warnings.append(f"实时流量异常（{rt_st.error}）")
             if rt >= tmax:
                 warnings.append("本月运行时长已达到上限")
             lines.extend([
@@ -2101,27 +2236,41 @@ class Rotator:
             self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
             if using_snapshot else traffic
         )
+        rt_enabled = self._realtime_traffic_enabled()
+        rt_map = self._realtime_traffic_map() if rt_enabled else {}
         errors = errors or {}
         thresh = self.cfg.th.traffic_threshold_gb
         lines = [title, "━━━━━━━━━━━━"]
         for name in self.cfg.accounts:
             label = self._account_label(name)
-            if name in traffic:
-                g = traffic[name]
-                remaining = max(0.0, thresh - g)
-                stale = name not in fresh
-                icon = "🟠" if stale else ("🔴" if g >= thresh else "🟢")
+            rt_st = rt_map.get(name) if rt_enabled else None
+            rt_gb = self._realtime_traffic_gb(name, rt_map) if rt_enabled else None
+            if name in traffic or rt_gb is not None:
+                g = traffic.get(name)
+                eff = max(v for v in (g, rt_gb) if v is not None)
+                remaining = max(0.0, thresh - eff)
+                cdt_stale = g is not None and name not in fresh
+                exceeded = (name in fresh and fresh[name] >= thresh) or (rt_gb is not None and rt_gb >= thresh)
+                icon = "🔴" if exceeded else ("🟠" if (cdt_stale and rt_gb is None) else "🟢")
                 lines.extend([
                     "",
                     f"{icon} {label}",
-                    f"   已使用：{g:.1f} GB",
+                    f"   已使用：{eff:.1f} GB",
+                ])
+                if rt_enabled:
+                    cdt_part = f"{g:.1f}" if g is not None else "暂无"
+                    rt_part = f"{rt_gb:.1f}" if rt_gb is not None else "暂无"
+                    lines.append(f"   明细：CDT {cdt_part} GB · Komari {rt_part} GB")
+                lines.extend([
                     f"   保护阈值：{thresh:.1f} GB",
                     f"   剩余缓冲：{remaining:.1f} GB",
                 ])
-                if not stale and g >= thresh:
+                if exceeded:
                     lines.append("   ⚠️ 已达到保护阈值")
-                if stale:
-                    lines.append("   ⚠️ 数据已过期，不会用于自动选择")
+                if cdt_stale:
+                    lines.append("   ⚠️ CDT 数据已过期，不会用于自动选择" if rt_enabled else "   ⚠️ 数据已过期，不会用于自动选择")
+                if rt_st is not None and rt_st.error:
+                    lines.append(f"   ⚠️ 实时流量异常：{rt_st.error}")
             elif name in errors:
                 lines.extend([
                     "",
