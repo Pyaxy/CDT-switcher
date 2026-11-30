@@ -89,9 +89,18 @@ class FakeTG:
     def __init__(self, cfg):
         self.cfg = cfg
         self.messages = []
+        self.traffic_warnings = set()
 
     def send(self, text):
         self.messages.append(text)
+
+    def send_traffic_warning(self, account, month, text):
+        key = (account, month)
+        if key in self.traffic_warnings:
+            return False
+        self.traffic_warnings.add(key)
+        self.send(text)
+        return True
 
     def register_commands(self, billing_enabled=False):
         pass
