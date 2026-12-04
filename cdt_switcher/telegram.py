@@ -53,12 +53,16 @@ class TGClient:
         # 同类网络告警做节流，并在下次输出时报告被抑制条数。
         self._warn_lock = threading.Lock()
         self._warn_state: dict[str, tuple[float, int]] = {}
-        if self._store is not None:
+        if self._store is not None and self._cfg.enabled:
             self._store.drop_tg_outbox_for_unlisted(self._chat_ids)
             self._store.expire_tg_outbox()
             self._maybe_cleanup_outbox()
             if self._token and self._chat_ids and self._store.has_pending_tg_outbox():
                 self._ensure_send_worker()
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._cfg.enabled and self._token and self._chat_ids)
 
     def _api_url(self, method: str) -> str:
         # 形如 https://api.telegram.org/bot<token>/<method>
@@ -195,7 +199,7 @@ class TGClient:
 
     def send(self, text: str, ttl_sec: Optional[float] = None) -> None:
         # 发送线程与状态机解耦；网络失败进入重试队列，绝不拖死或打断切换。
-        if not self._token or not self._chat_ids:
+        if not self.enabled:
             return
         for chunk in self._message_chunks(text):
             for cid in self._chat_ids:
@@ -206,7 +210,7 @@ class TGClient:
 
     def send_traffic_warning(self, account: str, month: str, text: str) -> bool:
         """本月预警成功持久化入队时才返回 True。"""
-        if self._store is None or not self._token or not self._chat_ids:
+        if self._store is None or not self.enabled:
             return False
         messages = [(cid, chunk) for chunk in self._message_chunks(text) for cid in self._chat_ids]
         now = time.time()
@@ -335,7 +339,7 @@ class TGClient:
 
     def register_commands(self, billing_enabled: bool = False) -> None:
         # 注册机器人命令菜单（description 中文）
-        if not self._token:
+        if not self._cfg.enabled or not self._token:
             return
         commands = [
             {"command": "check", "description": "查看系统状态与全部节点详情"},
@@ -363,6 +367,9 @@ class TGClient:
     def start_polling(self, on_command: Callable[..., None]) -> None:
         # 启动守护线程做 getUpdates 长轮询；白名单过滤；把 "/cmd args"
         # 归一为 "cmd args" 后回调 on_command。线程内绝不调云 API。
+        if not self._cfg.enabled:
+            LOGGER.info("Telegram 已禁用，跳过轮询")
+            return
         if not self._token:
             LOGGER.warning("TG bot_token 为空，跳过轮询")
             return

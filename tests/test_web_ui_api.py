@@ -1,0 +1,726 @@
+"""Tests for Web UI snapshot building, secret redaction, API endpoints, actions, and SPA serving."""
+
+from __future__ import annotations
+
+import gzip
+import http.client
+import json
+import logging
+import os
+import signal
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import ExitStack
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+import cdt_switcher as m
+from cdt_switcher import app, billing as bq, clock
+from cdt_switcher.web.log_buffer import LogRingBuffer
+from cdt_switcher.web.server import start_web_server
+from cdt_switcher.web.snapshot import StatusSnapshotStore, build_snapshot, collect_secrets
+from tests.mock_e2e import make_world, ticks
+
+
+class SnapshotAndRedactionTests(unittest.TestCase):
+    def _world(self, seed_traffic=True, account_names=("A", "B")):
+        r, f, s, j, tg = make_world(seed_traffic=seed_traffic, account_names=account_names)
+        self.addCleanup(s.close)
+        return r, f, s, j, tg
+
+    def test_snapshot_store_initial_persistence_and_corrupt_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            db_path = os.path.join(d, "rotator.db")
+            store = StatusSnapshotStore(db_path)
+            initial = store.load()
+            self.assertEqual(initial["state"], "UNKNOWN")
+            self.assertIsNone(initial["generated_at"])
+            self.assertIsNone(initial["duty"])
+            self.assertIsNone(initial["transition"])
+            self.assertEqual(initial["accounts"], [])
+            self.assertEqual(initial["events"], [])
+            self.assertIn("summary", initial)
+            self.assertGreater(initial["stale_after_sec"], 0)
+
+            sample = {
+                "generated_at": "2026-11-17T14:30:00+08:00",
+                "stale_after_sec": 180,
+                "duty": "A",
+                "state": "STEADY",
+                "transition": None,
+                "accounts": [{"key": "A", "status": "RUNNING"}],
+                "events": [{"ts": "2026-11-17T14:29:00+08:00", "kind": "调度完成", "message": "ok"}],
+            }
+            store.save(sample)
+            store.save({**sample, "duty": "B"})
+            store.close()
+            store.close()
+
+            reopened = StatusSnapshotStore(db_path, secrets=["MY_SUPER_SECRET_KEY"])
+            self.addCleanup(reopened.close)
+            loaded = reopened.load()
+            self.assertEqual(loaded["duty"], "B")
+            self.assertEqual(loaded["generated_at"], "2026-11-17T14:30:00+08:00")
+            count = reopened._conn.execute("SELECT COUNT(*) FROM status_snapshot").fetchone()[0]
+            self.assertEqual(count, 1)
+
+            reopened._conn.execute("UPDATE status_snapshot SET payload = '{bad json' WHERE id = 1")
+            reopened._conn.commit()
+            fallback = reopened.load()
+            self.assertEqual(fallback["state"], "UNKNOWN")
+            self.assertIsNone(fallback["generated_at"])
+
+    def test_build_snapshot_no_cloud_calls_and_enriched_fields(self):
+        r, f, s, j, tg = self._world()
+        ticks(r)
+        for cli in f.values():
+            cli.get_instance_obs = Mock(side_effect=AssertionError("cloud obs called"))
+            cli.get_traffic_gb = Mock(side_effect=AssertionError("cloud traffic called"))
+            cli.start_instance = Mock(side_effect=AssertionError("cloud start called"))
+            cli.stop_instance_stopcharging = Mock(side_effect=AssertionError("cloud stop called"))
+            cli.set_duty = Mock(side_effect=AssertionError("cloud tag called"))
+        r.sj.save = Mock(side_effect=AssertionError("sj.save called"))
+        s.add_runtime = Mock(side_effect=AssertionError("add_runtime called"))
+        s.add_traffic = Mock(side_effect=AssertionError("add_traffic called"))
+        s.log_event = Mock(side_effect=AssertionError("log_event called"))
+
+        with patch.object(bq, "query_overview", side_effect=AssertionError("billing cloud called")):
+            snap = build_snapshot(r, {"A": m.now_iso(), "B": m.now_iso()}, m.now_iso())
+
+        self.assertEqual(snap["state"], m.GS_STEADY)
+        self.assertEqual(snap["duty"], "A")
+        self.assertEqual(snap["scheduling_strategy"], "balanced")
+        self.assertEqual(snap["stale_after_sec"], r.cfg.th.patrol_interval_sec * 3)
+        self.assertEqual(snap["summary"]["total_accounts"], 2)
+        self.assertEqual(snap["summary"]["eligible_accounts"], 2)
+        self.assertFalse(snap["summary"]["has_stopped_km"])
+
+        acc_a = snap["accounts"][0]
+        for field in (
+            "region", "instance_id", "eip", "service_port", "priority",
+            "eip_bound", "duty_on", "lock_recycling", "backoff_until",
+        ):
+            self.assertIn(field, acc_a)
+        self.assertEqual(acc_a["region"], "cn-hongkong")
+        self.assertEqual(acc_a["instance_id"], "i-a")
+        self.assertTrue(acc_a["duty_on"])
+
+    def test_enriched_transition_billing_products_and_summary(self):
+        r, f, s, j, tg = self._world()
+        now_str = m.now_iso()
+        obs_at = {"A": now_str, "B": now_str}
+        r.cfg.billing = m.BillingCfg(enabled=True, threshold_usd=Decimal("10"))
+        r.cfg.th.probe_required_success = 4
+        r._last_obs = {
+            "A": m.InstanceObs(exists=True, obs=m.OBS_RUNNING, duty_on=True),
+            "B": m.InstanceObs(exists=True, obs=m.OBS_STOPPED_KM, duty_on=False),
+        }
+        r._target_backoff["B"] = (2, time.time() + 600)
+        s.add_traffic("A", 42.5)
+        s.add_traffic("B", 17.5)
+        s.record_bill_budget("A", m.current_month(), Decimal("2.50"))
+        s.record_bill_budget("B", m.current_month(), Decimal("1.25"))
+        r._bill_cache_month = datetime.now(bq.BILL_TZ).strftime("%Y-%m")
+        r._bill_cache["A"] = m.BillSnapshot(
+            summary="按量付费小计：USD 2.50",
+            products="ECS: USD 1.50\nCDT: USD 1.00",
+            queried_at=datetime.now(bq.BILL_TZ).strftime("%Y-%m-%d %H:%M:%S UTC+8"),
+            attempted_at=datetime.now(bq.BILL_TZ).strftime("%Y-%m-%d %H:%M:%S UTC+8"),
+            attempted_mono=time.monotonic(),
+            error="",
+        )
+        j.save({
+            "global_state": m.GS_TRANSITION,
+            "duty_account": "A",
+            "transition": {
+                "step": "T3",
+                "from": "A",
+                "to": "B",
+                "breaker": False,
+                "started_at": time.time() - 30,
+                "meta": {"reason": "manual", "t3_success": 2, "t2_backoff_idx": 1},
+            },
+        })
+
+        snap = build_snapshot(r, obs_at, now_str)
+        self.assertEqual(snap["state"], m.GS_TRANSITION)
+        tr = snap["transition"]
+        self.assertEqual(tr["step"], "T3")
+        self.assertEqual(tr["from"], "A")
+        self.assertEqual(tr["to"], "B")
+        self.assertEqual(tr["reason"], "manual")
+        self.assertTrue(tr["reason_label"])
+        self.assertIsNotNone(tr["started_at"])
+        self.assertFalse(tr["breaker"])
+        self.assertEqual(tr["probe_ok"], 2)
+        self.assertEqual(tr["probe_required"], 4)
+        self.assertEqual(tr["nostock_attempts"], 1)
+
+        summary = snap["summary"]
+        self.assertEqual(summary["total_accounts"], 2)
+        self.assertEqual(summary["eligible_accounts"], 1)
+        self.assertEqual(summary["total_traffic_gb"], 60.0)
+        self.assertEqual(summary["total_traffic_threshold_gb"], 376.0)
+        self.assertEqual(summary["total_billing_usd"], 3.75)
+        self.assertTrue(summary["has_stopped_km"])
+
+        by_key = {a["key"]: a for a in snap["accounts"]}
+        self.assertEqual(by_key["A"]["billing"]["amount"], 2.5)
+        self.assertEqual(by_key["A"]["billing"]["highwater"], 2.5)
+        self.assertEqual(by_key["A"]["billing"]["threshold_usd"], 10.0)
+        self.assertIn("ECS: USD 1.50", by_key["A"]["billing"]["products"])
+        self.assertIsNotNone(by_key["B"]["backoff_until"])
+
+    def test_traffic_freshness_and_eligibility_constraints(self):
+        r, f, s, j, tg = self._world(seed_traffic=False, account_names=("A", "B", "C", "D"))
+        now_iso = m.now_iso()
+        for k in ("A", "B", "C", "D"):
+            s.add_traffic(k, 10.0)
+        r.cfg.th.tmax_hours = 100.0
+        r.cfg.th.traffic_threshold_gb = 188.0
+        r.cfg.billing = m.BillingCfg(enabled=True, threshold_usd=Decimal("10"))
+
+        r._last_obs["A"] = m.InstanceObs(exists=True, obs=m.OBS_STOPPED_SC)
+        s.set_runtime("A", 3600)
+        s.record_bill_budget("A", m.current_month(), Decimal("1.5"))
+
+        r._last_obs["B"] = m.InstanceObs(obs=m.OBS_UNKNOWN)
+        r._arrears.add("B")
+        r._target_backoff["B"] = (1, time.time() + 900)
+
+        r._last_obs["C"] = m.InstanceObs(exists=False, obs=m.OBS_NOT_FOUND)
+        s.set_runtime("C", 100 * 3600)
+        s.add_traffic("C", 190.0)
+
+        r._last_obs["D"] = m.InstanceObs(exists=True, obs=m.OBS_RUNNING, lock_recycling=True)
+        s.record_bill_budget("D", m.current_month(), Decimal("10.0"))
+
+        snap = build_snapshot(r, {"A": now_iso}, now_iso)
+        by_key = {acc["key"]: acc for acc in snap["accounts"]}
+
+        self.assertEqual(by_key["A"]["eligibility_reasons"], [])
+        self.assertIn("实例观测状态未知", by_key["B"]["eligibility_reasons"])
+        self.assertIn("账号欠费", by_key["B"]["eligibility_reasons"])
+        self.assertIn("目标失败冷却中", by_key["B"]["eligibility_reasons"])
+        self.assertIn("实例不存在", by_key["C"]["eligibility_reasons"])
+        self.assertIn("本月运行时长已达上限", by_key["C"]["eligibility_reasons"])
+        self.assertIn("本月流量已达保护阈值", by_key["C"]["eligibility_reasons"])
+        self.assertIn("实例收到回收预警", by_key["D"]["eligibility_reasons"])
+        self.assertIn("本月账单已达保护阈值", by_key["D"]["eligibility_reasons"])
+
+    def test_redacts_all_secrets_including_web_ui_password_and_komari_key(self):
+        r, f, s, j, tg = self._world()
+        ak = "LTAI5tSecretKeyIdExample123"
+        sk = "SuperSecretAccessKeyValue987"
+        bot = "987654321:AAH_FakeTelegramBotToken_XYZ"
+        komari_key = "KomariSecretApiKeyValue777"
+        web_pw = "WebUISuperSecretPass888"
+
+        r.cfg.accounts["A"].access_key_id = ak
+        r.cfg.accounts["A"].access_key_secret = sk
+        r.cfg.tg.bot_token = bot
+        r.cfg.realtime_traffic.api_key = komari_key
+        r.cfg.web_ui.password = web_pw
+        r.cfg.billing = m.BillingCfg(enabled=True, threshold_usd=Decimal("10"))
+
+        secrets = collect_secrets(r.cfg)
+        for sec in (ak, sk, bot, komari_key, web_pw):
+            self.assertIn(sec, secrets)
+
+        r._last_obs = {k: m.InstanceObs(exists=True, obs=m.OBS_RUNNING) for k in ("A", "B")}
+        s.log_event(
+            "切换异常",
+            f"obs=RUNNING ak={ak} sk={sk} bot={bot} komari={komari_key} pw={web_pw}",
+        )
+        s.record_bill_budget(
+            "A",
+            m.current_month(),
+            None,
+            f"TeaException RequestId=abc-123 AccessKeyId={ak} Signature={sk}",
+        )
+
+        snap = build_snapshot(r, {}, m.now_iso())
+        serialized = json.dumps(snap, ensure_ascii=False)
+        for sec in (ak, sk, bot, komari_key, web_pw, "TeaException", "RequestId"):
+            self.assertNotIn(sec, serialized)
+
+        with tempfile.TemporaryDirectory() as d:
+            store = StatusSnapshotStore(os.path.join(d, "s.db"), secrets=secrets)
+            self.addCleanup(store.close)
+            store.save({
+                **snap,
+                "password": web_pw,
+                "access_key_secret": sk,
+                "events": [{"ts": "2026-11-17T14:30:00+08:00", "kind": "k", "message": f"leak {web_pw} {komari_key}"}],
+            })
+            loaded = store.load()
+            loaded_json = json.dumps(loaded, ensure_ascii=False)
+            for sec in (ak, sk, bot, komari_key, web_pw):
+                self.assertNotIn(sec, loaded_json)
+            self.assertNotIn("password", loaded)
+            self.assertNotIn("access_key_secret", loaded)
+
+    def test_billing_refresh_without_budget_guard_and_app_lifecycle(self):
+        r, f, store, sj, tg = self._world()
+        r.cfg.billing.enabled = True
+        r.cfg.web_ui.enabled = True
+        self.assertIsNone(r.cfg.billing.threshold_usd)
+        with patch.object(r, "_billing_report_text") as refresh:
+            r.billing_job()
+            refresh.assert_called_once_with(force=True)
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg = m.Config(
+                accounts={"A": m.AccountCfg("A", "cn-hongkong", "key", "secret", "i-a", "127.0.0.1", 443)},
+                tg=m.TGCfg(bot_token="", chat_ids=[], enabled=False),
+                th=m.Thresholds(
+                    db_path=str(Path(d) / "db"),
+                    state_path=str(Path(d) / "state"),
+                    patrol_interval_sec=23,
+                ),
+                web_ui=m.WebUICfg(enabled=True, read_only=True),
+            )
+            handlers = {}
+            scheduler = Mock(running=True)
+            scheduler.start.side_effect = lambda: handlers[signal.SIGTERM](signal.SIGTERM, None)
+            server = Mock()
+            captured = {}
+
+            def fake_start(c, snap_store, st, rot, log_buf):
+                captured["snap_store"] = snap_store
+                captured["log_buf"] = log_buf
+                self.assertEqual(snap_store.load()["stale_after_sec"], 69)
+                self.assertIsInstance(log_buf, LogRingBuffer)
+                return server
+
+            pkg_logger = logging.getLogger("cdt_switcher")
+            before_handlers = set(pkg_logger.handlers)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(app, "BackgroundScheduler", return_value=scheduler))
+                stack.enter_context(patch.object(signal, "signal", side_effect=lambda s, h: handlers.update({s: h})))
+                stack.enter_context(patch.object(m.Rotator, "tick"))
+                stack.enter_context(patch.object(m.Rotator, "traffic_job"))
+                stack.enter_context(patch.object(app, "start_web_server", side_effect=fake_start))
+                app._run(cfg)
+
+            server.shutdown.assert_called_once()
+            server.server_close.assert_called_once()
+            self.assertTrue(captured["snap_store"]._closed)
+            self.assertNotIn(captured["log_buf"], pkg_logger.handlers)
+            self.assertEqual(set(pkg_logger.handlers), before_handlers)
+
+
+class WebUIHTTPAPITests(unittest.TestCase):
+    def _build_env(self, *, password="admin-password", read_only=False, billing_enabled=True, tg_enabled=True):
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db_path = str(Path(tmpdir.name) / "api.db")
+
+        rotator, fakes, old_store, sj, tg = make_world(seed_traffic=False, account_names=("A", "B"))
+        old_store.close()
+        store = m.StateStore(db_path)
+        self.addCleanup(store.close)
+        rotator.store = store
+
+        rotator.cfg.accounts["A"].access_key_id = "LTAI5tABCDEF1234567890"
+        rotator.cfg.accounts["A"].access_key_secret = "SecretA-DoNotExpose-999"
+        rotator.cfg.accounts["A"].instance_name = "香港节点A"
+        rotator.cfg.accounts["B"].access_key_id = "SHORTKEY"
+        rotator.cfg.accounts["B"].access_key_secret = "SecretB-DoNotExpose-888"
+        rotator.cfg.accounts["B"].instance_name = "新加坡节点B"
+        rotator.cfg.tg = m.TGCfg(
+            bot_token="123456789:AAH_BotSecretToken_XYZ" if tg_enabled else "",
+            chat_ids=[987654321] if tg_enabled else [],
+            enabled=tg_enabled,
+        )
+        rotator.cfg.billing = m.BillingCfg(
+            enabled=billing_enabled,
+            threshold_usd=Decimal("20") if billing_enabled else None,
+        )
+        rotator.cfg.realtime_traffic = m.RealtimeTrafficCfg(
+            enabled=True,
+            api_key="KomariSecretKey-999",
+        )
+        rotator.cfg.web_ui = m.WebUICfg(
+            enabled=True,
+            listen="127.0.0.1:0",
+            password=password,
+            read_only=read_only,
+        )
+        rotator.cfg.env_overrides = {
+            "web_ui.password": "WEB_UI_PASSWORD",
+            "thresholds.traffic_threshold_gb": "TRAFFIC_THRESHOLD_GB",
+        }
+
+        # Seed analytics, events, and TG outbox data
+        now = datetime.now(clock.APP_TZ).replace(tzinfo=None)
+        for i in range(300):
+            ts = (now - timedelta(minutes=300 - i)).isoformat(timespec="seconds")
+            store._conn.execute(
+                "INSERT INTO traffic_snapshots (ts, account, gb) VALUES (?, ?, ?)",
+                (ts, "A", round(i * 0.1, 3)),
+            )
+        store._conn.execute(
+            "INSERT INTO traffic_snapshots (ts, account, gb) VALUES (?, ?, ?)",
+            ((now - timedelta(hours=2)).isoformat(timespec="seconds"), "B", 15.5),
+        )
+        store._conn.commit()
+        store.set_runtime("A", 7200)
+        store.set_runtime("B", 3600)
+        store.record_bill_budget("A", m.current_month(), Decimal("4.50"))
+        store.log_event("临时调度", "切换到节点A SecretA-DoNotExpose-999")
+        store.log_event("全局熔断", "触发全局保护停机")
+        store.log_event("流量预警", "当班节点A 流量达到 85%")
+        store.enqueue_tg_outbox(
+            987654321,
+            "测试通知含密文 SecretA-DoNotExpose-999",
+            due_at=time.time(),
+            created_at=time.time(),
+            expires_at=time.time() + 3600,
+        )
+
+        secrets = collect_secrets(rotator.cfg)
+        log_buf = LogRingBuffer(secrets=secrets)
+        snap_store = StatusSnapshotStore(db_path, secrets=secrets)
+        self.addCleanup(snap_store.close)
+        rotator._snapshot_store = snap_store
+        rotator._last_obs = {
+            "A": m.InstanceObs(exists=True, obs=m.OBS_RUNNING, duty_on=True, eip_bound=True),
+            "B": m.InstanceObs(exists=True, obs=m.OBS_STOPPED_SC, duty_on=False, eip_bound=True),
+        }
+        snap_store.save(build_snapshot(rotator, {"A": m.now_iso(), "B": m.now_iso()}, m.now_iso()))
+
+        srv = start_web_server(rotator.cfg, snap_store, store, rotator, log_buf)
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        return srv, rotator, store, snap_store, log_buf
+
+    def _req(self, srv, method: str, path: str, *, headers=None, body=None):
+        host, port = srv.server_address[:2]
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        try:
+            req_headers = dict(headers or {})
+            payload = body
+            if isinstance(body, dict):
+                payload = json.dumps(body).encode("utf-8")
+                req_headers.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=payload, headers=req_headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            hdrs = {k.lower(): v for k, v in resp.getheaders()}
+            return resp.status, hdrs, raw
+        finally:
+            conn.close()
+
+    def _login(self, srv, password: str) -> str:
+        st, hdrs, raw = self._req(
+            srv,
+            "POST",
+            "/api/auth/login",
+            headers={"X-Requested-With": "fetch"},
+            body={"password": password},
+        )
+        self.assertEqual(st, 200, raw)
+        return hdrs["set-cookie"].split(";", 1)[0]
+
+    def _assert_security_headers(self, hdrs: dict, *, is_api: bool = True):
+        for k in hdrs:
+            self.assertFalse(k.startswith("access-control-"), f"unexpected CORS header: {k}")
+        self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
+        self.assertEqual(hdrs.get("x-frame-options"), "DENY")
+        self.assertEqual(hdrs.get("referrer-policy"), "no-referrer")
+        csp = hdrs.get("content-security-policy", "")
+        self.assertIn("default-src 'none'", csp)
+        self.assertIn("frame-ancestors 'none'", csp)
+        if is_api:
+            self.assertEqual(hdrs.get("cache-control"), "no-store")
+
+    def test_management_html_gzip_etag_304_and_csp(self):
+        html_path = Path(__file__).resolve().parents[1] / "cdt_switcher" / "web" / "management.html"
+        self.assertTrue(html_path.is_file(), "cdt_switcher/web/management.html must be built before verification")
+        raw_disk = html_path.read_bytes()
+        self.assertGreater(len(raw_disk), 5000, "management.html looks unexpectedly tiny/empty")
+
+        srv, *_ = self._build_env()
+        # Plain GET /
+        st, hdrs, raw = self._req(srv, "GET", "/")
+        self.assertEqual(st, 200)
+        self._assert_security_headers(hdrs, is_api=False)
+        self.assertEqual(hdrs.get("content-type"), "text/html; charset=utf-8")
+        self.assertEqual(raw, raw_disk)
+        etag = hdrs.get("etag", "")
+        self.assertTrue(etag)
+
+        # Gzip GET /
+        st_gz, hdrs_gz, raw_gz = self._req(srv, "GET", "/", headers={"Accept-Encoding": "gzip, deflate"})
+        self.assertEqual(st_gz, 200)
+        self.assertEqual(hdrs_gz.get("content-encoding"), "gzip")
+        self.assertEqual(gzip.decompress(raw_gz), raw_disk)
+
+        # ETag 304
+        st_304, hdrs_304, raw_304 = self._req(srv, "GET", "/", headers={"If-None-Match": etag})
+        self.assertEqual(st_304, 304)
+        self.assertEqual(raw_304, b"")
+        self._assert_security_headers(hdrs_304, is_api=False)
+
+        # Non-/api SPA deep link returns HTML shell
+        st_spa, _, raw_spa = self._req(srv, "GET", "/nodes")
+        self.assertEqual(st_spa, 200)
+        self.assertEqual(raw_spa, raw_disk)
+
+    def test_all_read_endpoints_auth_filtering_and_redaction(self):
+        srv, rotator, store, snap_store, log_buf = self._build_env()
+
+        # Public /api/auth/me before login
+        st, hdrs, raw = self._req(srv, "GET", "/api/auth/me")
+        self.assertEqual(st, 200)
+        self._assert_security_headers(hdrs)
+        me = json.loads(raw.decode("utf-8"))
+        self.assertFalse(me["authenticated"])
+        self.assertTrue(me["auth_required"])
+        self.assertFalse(me["read_only"])
+        self.assertTrue(me["telegram_enabled"])
+        self.assertTrue(me["billing_enabled"])
+        self.assertTrue(me["realtime_traffic_enabled"])
+        self.assertIn("version", me)
+        self.assertIn("managed_by_systemd", me)
+
+        # Protected endpoints require auth
+        for path in (
+            "/api/status",
+            "/api/analytics/traffic",
+            "/api/analytics/monthly",
+            "/api/events",
+            "/api/logs",
+            "/api/telegram/outbox",
+            "/api/config",
+        ):
+            with self.subTest(unauth_path=path):
+                st_u, _, _ = self._req(srv, "GET", path)
+                self.assertEqual(st_u, 401)
+
+        cookie = self._login(srv, "admin-password")
+        auth_hdr = {"Cookie": cookie}
+
+        # /api/status
+        st, hdrs, raw = self._req(srv, "GET", "/api/status", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        self._assert_security_headers(hdrs)
+        status_data = json.loads(raw.decode("utf-8"))
+        self.assertIn("server_time_epoch", status_data)
+        self.assertEqual(status_data["duty"], "A")
+        self.assertEqual(status_data["summary"]["total_accounts"], 2)
+
+        # /api/analytics/traffic (downsampling <= 240 points + invalid range 400)
+        st, _, raw = self._req(srv, "GET", "/api/analytics/traffic?range=7d", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        t_data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(t_data["range"], "7d")
+        self.assertEqual(t_data["threshold_gb"], 188.0)
+        series_by_acc = {s["account"]: s for s in t_data["series"]}
+        self.assertLessEqual(len(series_by_acc["A"]["points"]), 240)
+        self.assertGreater(len(series_by_acc["A"]["points"]), 100)
+        self.assertEqual(len(series_by_acc["B"]["points"]), 1)
+
+        st_bad, _, _ = self._req(srv, "GET", "/api/analytics/traffic?range=invalid", headers=auth_hdr)
+        self.assertEqual(st_bad, 400)
+
+        # /api/analytics/monthly
+        st, _, raw = self._req(srv, "GET", "/api/analytics/monthly?months=3", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        m_data = json.loads(raw.decode("utf-8"))
+        self.assertEqual(len(m_data["months"]), 3)
+        cur_month = m.current_month()
+        self.assertEqual(m_data["data"][cur_month]["A"]["runtime_hours"], 2.0)
+        self.assertEqual(m_data["data"][cur_month]["A"]["billing_usd"], 4.5)
+        self.assertGreater(m_data["data"][cur_month]["A"]["peak_traffic_gb"], 0)
+
+        # /api/events (filter, search, pagination, scrubbing)
+        st, _, raw = self._req(srv, "GET", "/api/events?limit=2&offset=0", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        ev_all = json.loads(raw.decode("utf-8"))
+        self.assertEqual(ev_all["total"], 3)
+        self.assertEqual(len(ev_all["items"]), 2)
+        self.assertIn("临时调度", ev_all["kinds"])
+        self.assertNotIn("SecretA-DoNotExpose-999", raw.decode("utf-8"))
+
+        st, _, raw = self._req(srv, "GET", "/api/events?kind=%E5%85%A8%E5%B1%80%E7%86%94%E6%96%AD", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        ev_kind = json.loads(raw.decode("utf-8"))
+        self.assertEqual(ev_kind["total"], 1)
+        self.assertEqual(ev_kind["items"][0]["kind"], "全局熔断")
+
+        st, _, raw = self._req(srv, "GET", "/api/events?q=85%25", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        ev_q = json.loads(raw.decode("utf-8"))
+        self.assertEqual(ev_q["total"], 1)
+        self.assertIn("85%", ev_q["items"][0]["message"])
+
+        # /api/logs (incremental after_seq, level filter, secret scrubbing)
+        test_logger = logging.getLogger("cdt_switcher.test_logs")
+        test_logger.setLevel(logging.INFO)
+        test_logger.addHandler(log_buf)
+        self.addCleanup(lambda: test_logger.removeHandler(log_buf))
+        test_logger.info("info msg with SecretA-DoNotExpose-999 and admin-password")
+        test_logger.warning("warn msg about KomariSecretKey-999")
+        test_logger.error("error msg about 123456789:AAH_BotSecretToken_XYZ")
+
+        st, _, raw = self._req(srv, "GET", "/api/logs?after_seq=0", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        logs1 = json.loads(raw.decode("utf-8"))
+        self.assertEqual(len(logs1["items"]), 3)
+        raw_text = raw.decode("utf-8")
+        for sec in ("SecretA-DoNotExpose-999", "admin-password", "KomariSecretKey-999", "AAH_BotSecretToken_XYZ"):
+            self.assertNotIn(sec, raw_text)
+        seq_after_3 = logs1["latest_seq"]
+
+        test_logger.error("second error line")
+        st, _, raw = self._req(srv, "GET", f"/api/logs?after_seq={seq_after_3}&level=ERROR", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        logs2 = json.loads(raw.decode("utf-8"))
+        self.assertEqual(len(logs2["items"]), 1)
+        self.assertEqual(logs2["items"][0]["level"], "ERROR")
+        self.assertIn("second error line", logs2["items"][0]["message"])
+
+        # /api/telegram/outbox (masked chat_id + scrubbed preview)
+        st, _, raw = self._req(srv, "GET", "/api/telegram/outbox", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        outbox = json.loads(raw.decode("utf-8"))
+        self.assertTrue(outbox["enabled"])
+        self.assertEqual(outbox["counts"]["pending"], 1)
+        self.assertEqual(outbox["items"][0]["recipient"], "***4321")
+        self.assertNotIn("987654321", raw.decode("utf-8"))
+        self.assertNotIn("SecretA-DoNotExpose-999", raw.decode("utf-8"))
+
+        # /api/config (masked secrets + env_overrides)
+        st, _, raw = self._req(srv, "GET", "/api/config", headers=auth_hdr)
+        self.assertEqual(st, 200)
+        cfg_text = raw.decode("utf-8")
+        for sec in (
+            "SecretA-DoNotExpose-999",
+            "SecretB-DoNotExpose-888",
+            "AAH_BotSecretToken_XYZ",
+            "KomariSecretKey-999",
+            "admin-password",
+            "LTAI5tABCDEF1234567890",
+        ):
+            self.assertNotIn(sec, cfg_text)
+        cfg_data = json.loads(cfg_text)
+        accs = {a["key"]: a for a in cfg_data["accounts"]}
+        self.assertEqual(accs["A"]["access_key_id"], "LTAI****7890")
+        self.assertTrue(accs["A"]["access_key_secret_configured"])
+        self.assertEqual(accs["B"]["access_key_id"], "****")
+        self.assertTrue(cfg_data["telegram"]["bot_token_configured"])
+        self.assertTrue(cfg_data["realtime_traffic"]["api_key_configured"])
+        self.assertTrue(cfg_data["web_ui"]["password_configured"])
+        self.assertEqual(cfg_data["env_overrides"]["web_ui.password"], "WEB_UI_PASSWORD")
+
+        # Unknown API route -> 404, wrong method -> 405, invalid JSON -> 400, >64KiB -> 413
+        self.assertEqual(self._req(srv, "GET", "/api/nonexistent", headers=auth_hdr)[0], 404)
+        self.assertEqual(
+            self._req(srv, "POST", "/api/status", headers={**auth_hdr, "X-Requested-With": "fetch"})[0],
+            405,
+        )
+        self.assertEqual(
+            self._req(
+                srv,
+                "POST",
+                "/api/actions/switch",
+                headers={**auth_hdr, "X-Requested-With": "fetch"},
+                body=b"{invalid json",
+            )[0],
+            400,
+        )
+        self.assertEqual(
+            self._req(
+                srv,
+                "POST",
+                "/api/actions/switch",
+                headers={**auth_hdr, "X-Requested-With": "fetch"},
+                body=b" " * (65 * 1024),
+            )[0],
+            413,
+        )
+
+    def test_control_actions_and_read_only_mode(self):
+        srv, rotator, *_ = self._build_env(password="ctrl-pass", read_only=False, billing_enabled=True)
+        cookie = self._login(srv, "ctrl-pass")
+        post_hdrs = {"Cookie": cookie, "X-Requested-With": "fetch"}
+
+        # Switch auto & specific & unknown account
+        st, _, raw = self._req(srv, "POST", "/api/actions/switch", headers=post_hdrs, body={})
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(rotator.intents.get_nowait()["type"], "SWITCH")
+
+        st, _, raw = self._req(srv, "POST", "/api/actions/switch", headers=post_hdrs, body={"account": "B"})
+        self.assertEqual(st, 200, raw)
+        intent = rotator.intents.get_nowait()
+        self.assertEqual(intent["type"], "SWITCH")
+        self.assertEqual(intent["account"], "B")
+
+        st, _, _ = self._req(srv, "POST", "/api/actions/switch", headers=post_hdrs, body={"account": "UNKNOWN"})
+        self.assertEqual(st, 400)
+
+        # Breaker requires confirm: true
+        st, _, raw = self._req(srv, "POST", "/api/actions/breaker", headers=post_hdrs, body={})
+        self.assertEqual(st, 400)
+        self.assertEqual(json.loads(raw.decode("utf-8"))["error"], "confirmation_required")
+
+        st, _, raw = self._req(srv, "POST", "/api/actions/breaker", headers=post_hdrs, body={"confirm": False})
+        self.assertEqual(st, 400)
+
+        st, _, raw = self._req(srv, "POST", "/api/actions/breaker", headers=post_hdrs, body={"confirm": True})
+        self.assertEqual(st, 200, raw)
+        self.assertTrue(rotator._breaker_requested.is_set())
+        rotator._breaker_requested.clear()
+
+        # Resume
+        st, _, raw = self._req(srv, "POST", "/api/actions/resume", headers=post_hdrs, body={})
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(rotator.intents.get_nowait()["type"], "RESUME")
+
+        # Refresh traffic + cooldown (429 on immediate repeat)
+        st1, _, raw1 = self._req(srv, "POST", "/api/actions/refresh-traffic", headers=post_hdrs, body={})
+        self.assertEqual(st1, 200, raw1)
+        self.assertEqual(rotator.intents.get_nowait()["type"], "TRAFFIC_REFRESH")
+
+        st2, _, raw2 = self._req(srv, "POST", "/api/actions/refresh-traffic", headers=post_hdrs, body={})
+        self.assertEqual(st2, 429, raw2)
+        self.assertFalse(json.loads(raw2.decode("utf-8"))["ok"])
+
+        # Refresh billing (mock _request_bill to avoid background cloud call)
+        with patch.object(rotator, "_request_bill") as req_bill:
+            st, _, raw = self._req(srv, "POST", "/api/actions/refresh-billing", headers=post_hdrs, body={"account": "A"})
+            self.assertEqual(st, 200, raw)
+            req_bill.assert_called_once_with("A", notify_tg=False)
+
+            st_bad, _, _ = self._req(
+                srv, "POST", "/api/actions/refresh-billing", headers=post_hdrs, body={"account": "NOPE"}
+            )
+            self.assertEqual(st_bad, 400)
+
+        # Read-only mode: loopback without password returns 403 on ALL /api/actions/*
+        srv_ro, *_ = self._build_env(password="", read_only=True, billing_enabled=True)
+        ro_hdrs = {"X-Requested-With": "fetch"}
+        for action, payload in (
+            ("/api/actions/switch", {}),
+            ("/api/actions/breaker", {"confirm": True}),
+            ("/api/actions/resume", {}),
+            ("/api/actions/refresh-traffic", {}),
+            ("/api/actions/refresh-billing", {}),
+        ):
+            with self.subTest(action=action):
+                st_ro, _, raw_ro = self._req(srv_ro, "POST", action, headers=ro_hdrs, body=payload)
+                self.assertEqual(st_ro, 403)
+                data_ro = json.loads(raw_ro.decode("utf-8"))
+                self.assertEqual(data_ro["error"], "read_only")
+                self.assertFalse(data_ro["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

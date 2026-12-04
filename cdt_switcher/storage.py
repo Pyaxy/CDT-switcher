@@ -71,6 +71,10 @@ class StateStore:
                 "ON traffic_snapshots(account, id DESC)"
             )
             self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_traffic_ts "
+                "ON traffic_snapshots(ts)"
+            )
+            self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)"
             )
             self._conn.execute(
@@ -118,6 +122,19 @@ class StateStore:
             for name in ("counter_timezone", "source_uuid"):
                 if name not in rt_columns:
                     self._conn.execute(f"ALTER TABLE realtime_traffic ADD COLUMN {name} TEXT")
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS web_sessions ("
+                "token_hash TEXT PRIMARY KEY, "
+                "created_at REAL NOT NULL, "
+                "expires_at REAL NOT NULL, "
+                "last_seen_at REAL NOT NULL, "
+                "ip TEXT NOT NULL DEFAULT '', "
+                "ua TEXT NOT NULL DEFAULT '')"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_web_sessions_expires "
+                "ON web_sessions(expires_at)"
+            )
             self._conn.commit()
 
     def add_runtime(self, account: str, seconds: int) -> None:
@@ -371,6 +388,18 @@ class StateStore:
         )
         return True
 
+    def claim_traffic_warning(self, account: str, month: str) -> bool:
+        """无 Telegram 时也按账号+月份原子去重流量预警，首次认领返回 True。"""
+        with self._lock:
+            if month != clock.current_month():
+                return False
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO traffic_warning_alerts (account, month) VALUES (?, ?)",
+                (account, month),
+            )
+            self._conn.commit()
+            return cursor.rowcount == 1
+
     def enqueue_traffic_warning(self, account: str, month: str, messages: list[tuple[int, str]],
                                 now: float, expires_at: float, max_pending: int) -> bool:
         """把本月预警去重标记和所有授权聊天的通知一起提交。"""
@@ -506,6 +535,275 @@ class StateStore:
             self._conn.commit()
         return max(0, cur.rowcount)
 
+    # —— Web UI 会话持久化 ——
+
+    def create_web_session(
+        self,
+        token_hash: str,
+        created_at: float,
+        expires_at: float,
+        ip: str = "",
+        ua: str = "",
+    ) -> None:
+        ts = float(created_at)
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO web_sessions "
+                "(token_hash, created_at, expires_at, last_seen_at, ip, ua) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (str(token_hash), ts, float(expires_at), ts, str(ip)[:128], str(ua)[:300]),
+            )
+            self._conn.commit()
+
+    def get_web_session(self, token_hash: str) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT token_hash, created_at, expires_at, last_seen_at, ip, ua "
+                "FROM web_sessions WHERE token_hash = ?",
+                (str(token_hash),),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "token_hash": str(row[0]),
+            "created_at": float(row[1]),
+            "expires_at": float(row[2]),
+            "last_seen_at": float(row[3]),
+            "ip": str(row[4] or ""),
+            "ua": str(row[5] or ""),
+        }
+
+    def touch_web_session(
+        self,
+        token_hash: str,
+        last_seen_at: Optional[float] = None,
+        expires_at: Optional[float] = None,
+    ) -> bool:
+        ts = time.time() if last_seen_at is None else float(last_seen_at)
+        with self._lock:
+            if expires_at is not None:
+                cur = self._conn.execute(
+                    "UPDATE web_sessions SET last_seen_at = ?, expires_at = ? "
+                    "WHERE token_hash = ?",
+                    (ts, float(expires_at), str(token_hash)),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE web_sessions SET last_seen_at = ? "
+                    "WHERE token_hash = ?",
+                    (ts, str(token_hash)),
+                )
+            self._conn.commit()
+        return cur.rowcount > 0
+
+    def delete_web_session(self, token_hash: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM web_sessions WHERE token_hash = ?",
+                (str(token_hash),),
+            )
+            self._conn.commit()
+        return cur.rowcount > 0
+
+    def delete_all_web_sessions(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM web_sessions")
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
+    def cleanup_web_sessions(self, now: Optional[float] = None) -> int:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM web_sessions WHERE expires_at <= ?",
+                (ts,),
+            )
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
+    # —— Web UI 只读分析与活动查询 ——
+
+    def query_traffic_series(self, since_iso: str) -> list[tuple[str, str, float]]:
+        """返回自 since_iso 起的流量快照序列 (ts, account, gb)，按 id 升序。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, account, gb FROM traffic_snapshots "
+                "WHERE ts >= ? ORDER BY id ASC",
+                (str(since_iso),),
+            ).fetchall()
+        return [(str(ts), str(account), float(gb)) for ts, account, gb in rows]
+
+    def query_monthly_runtimes(self, months: list[str]) -> dict[str, dict[str, int]]:
+        """返回指定月份列表的累计运行秒数 {month: {account: seconds}}。"""
+        unique_months = [str(m) for m in dict.fromkeys(months) if m]
+        if not unique_months:
+            return {}
+        placeholders = ",".join("?" for _ in unique_months)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT month, account, runtime_seconds FROM runtime_counters "
+                f"WHERE month IN ({placeholders})",
+                unique_months,
+            ).fetchall()
+        result: dict[str, dict[str, int]] = {m: {} for m in unique_months}
+        for month, account, seconds in rows:
+            result.setdefault(str(month), {})[str(account)] = int(seconds)
+        return result
+
+    def query_monthly_peak_traffic(self, months: list[str]) -> dict[str, dict[str, float]]:
+        """返回指定月份列表的各账号月峰值流量（GB） {month: {account: peak_gb}}。"""
+        unique_months = [str(m) for m in dict.fromkeys(months) if m]
+        if not unique_months:
+            return {}
+        placeholders = ",".join("?" for _ in unique_months)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT substr(ts, 1, 7) AS month, account, MAX(gb) "
+                f"FROM traffic_snapshots "
+                f"WHERE substr(ts, 1, 7) IN ({placeholders}) "
+                f"GROUP BY substr(ts, 1, 7), account",
+                unique_months,
+            ).fetchall()
+        result: dict[str, dict[str, float]] = {m: {} for m in unique_months}
+        for month, account, peak in rows:
+            if peak is not None:
+                result.setdefault(str(month), {})[str(account)] = float(peak)
+        return result
+
+    def query_monthly_bills(self, months: list[str]) -> dict[str, dict[str, dict]]:
+        """返回指定月份列表的账单快照 {month: {account: {...}}}。"""
+        unique_months = [str(m) for m in dict.fromkeys(months) if m]
+        if not unique_months:
+            return {}
+        placeholders = ",".join("?" for _ in unique_months)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT month, account, amount, highwater, queried_at, attempted_at, error "
+                f"FROM bill_budget WHERE month IN ({placeholders})",
+                unique_months,
+            ).fetchall()
+        result: dict[str, dict[str, dict]] = {m: {} for m in unique_months}
+        for month, account, amount_raw, highwater_raw, queried_at, attempted_at, error in rows:
+            amount: Optional[float] = None
+            if amount_raw is not None:
+                try:
+                    d = Decimal(str(amount_raw))
+                    if d.is_finite():
+                        amount = float(d)
+                except Exception:
+                    amount = None
+            highwater: Optional[float] = None
+            if highwater_raw is not None:
+                try:
+                    d = Decimal(str(highwater_raw))
+                    if d.is_finite():
+                        highwater = float(d)
+                except Exception:
+                    highwater = None
+            result.setdefault(str(month), {})[str(account)] = {
+                "amount": amount,
+                "highwater": highwater,
+                "queried_at": str(queried_at) if queried_at is not None else None,
+                "attempted_at": str(attempted_at),
+                "error": str(error or ""),
+            }
+        return result
+
+    def query_events(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        kind: str = "",
+        q: str = "",
+    ) -> tuple[list[tuple[int, str, str, str]], int, list[str]]:
+        """分页、筛选与检索系统事件，返回 (items, total, kinds)。"""
+        safe_limit = max(1, min(int(limit), 500))
+        safe_offset = max(0, int(offset))
+        kind_filter = str(kind or "").strip()
+        q_filter = str(q or "").strip()
+
+        clauses: list[str] = []
+        params: list[object] = []
+        if kind_filter:
+            clauses.append("kind = ?")
+            params.append(kind_filter)
+        if q_filter:
+            clauses.append(
+                "(instr(lower(COALESCE(message, '')), lower(?)) > 0 "
+                "OR instr(lower(kind), lower(?)) > 0)"
+            )
+            params.extend([q_filter, q_filter])
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._lock:
+            total_row = self._conn.execute(
+                f"SELECT COUNT(*) FROM events{where_sql}",
+                params,
+            ).fetchone()
+            rows = self._conn.execute(
+                f"SELECT id, ts, kind, message FROM events{where_sql} "
+                f"ORDER BY id DESC LIMIT ? OFFSET ?",
+                [*params, safe_limit, safe_offset],
+            ).fetchall()
+            kind_rows = self._conn.execute(
+                "SELECT DISTINCT kind FROM events WHERE kind != '' ORDER BY kind ASC"
+            ).fetchall()
+
+        items = [
+            (int(eid), str(ts), str(k), "" if msg is None else str(msg))
+            for eid, ts, k, msg in rows
+        ]
+        total = int(total_row[0]) if total_row else 0
+        kinds = [str(r[0]) for r in kind_rows if r[0]]
+        return items, total, kinds
+
+    def query_tg_outbox(
+        self,
+        status: str = "",
+        limit: int = 50,
+    ) -> tuple[dict[str, int], list[dict]]:
+        """返回 TG 发件箱状态计数与最近记录。"""
+        safe_limit = max(1, min(int(limit), 500))
+        status_filter = str(status or "").strip()
+        with self._lock:
+            count_rows = self._conn.execute(
+                "SELECT status, COUNT(*) FROM tg_outbox GROUP BY status"
+            ).fetchall()
+            if status_filter:
+                rows = self._conn.execute(
+                    "SELECT id, recipient, text, status, attempts, due_at, created_at, "
+                    "expires_at, updated_at, last_error FROM tg_outbox "
+                    "WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status_filter, safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id, recipient, text, status, attempts, due_at, created_at, "
+                    "expires_at, updated_at, last_error FROM tg_outbox "
+                    "ORDER BY id DESC LIMIT ?",
+                    (safe_limit,),
+                ).fetchall()
+
+        counts: dict[str, int] = {"pending": 0, "sent": 0, "dead": 0}
+        for st, cnt in count_rows:
+            counts[str(st)] = int(cnt)
+        items = [
+            {
+                "id": int(r[0]),
+                "recipient": int(r[1]),
+                "text": str(r[2] or ""),
+                "status": str(r[3] or ""),
+                "attempts": int(r[4]),
+                "due_at": float(r[5]),
+                "created_at": float(r[6]),
+                "expires_at": float(r[7]),
+                "updated_at": float(r[8]),
+                "last_error": str(r[9] or ""),
+            }
+            for r in rows
+        ]
+        return counts, items
+
     def cleanup_history(self, traffic_days: int, event_days: int,
                         runtime_months: int, outbox_days: int = 7) -> dict[str, int]:
         """删除过期历史；SQLite 会复用空闲页，避免数据库无限增长。"""
@@ -514,7 +812,8 @@ class StateStore:
         event_cutoff = (now - timedelta(days=event_days)).isoformat(timespec="seconds")
         month_index = now.year * 12 + now.month - 1 - runtime_months
         runtime_cutoff = f"{month_index // 12:04d}-{month_index % 12 + 1:02d}"
-        outbox_cutoff = time.time() - max(0, outbox_days) * 86400
+        now_epoch = time.time()
+        outbox_cutoff = now_epoch - max(0, outbox_days) * 86400
         with self._lock:
             t_cur = self._conn.execute(
                 "DELETE FROM traffic_snapshots WHERE ts < ?", (traffic_cutoff,)
@@ -541,6 +840,10 @@ class StateStore:
                 "DELETE FROM tg_outbox WHERE status IN ('sent', 'dead') AND updated_at <= ?",
                 (outbox_cutoff,),
             )
+            ws_cur = self._conn.execute(
+                "DELETE FROM web_sessions WHERE expires_at <= ?",
+                (now_epoch,),
+            )
             self._conn.commit()
             self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
         return {
@@ -550,6 +853,7 @@ class StateStore:
             "billing": max(0, b_cur.rowcount),
             "realtime_traffic": max(0, rt_cur.rowcount),
             "outbox": max(0, o_cur.rowcount),
+            "web_sessions": max(0, ws_cur.rowcount),
         }
 
     def close(self) -> None:

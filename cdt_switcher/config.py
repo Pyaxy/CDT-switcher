@@ -22,11 +22,10 @@ from .models import (
     LOGGER,
     RealtimeTrafficCfg,
     SchedulingCfg,
-    StatusPageCfg,
     TGCfg,
     Thresholds,
+    WebUICfg,
 )
-from .status.page import parse_listen_address
 
 # 环境变量 → Thresholds 字段
 _ENV_TYPE_MAP = {
@@ -59,9 +58,226 @@ _BOOL_FALSE = ("0", "false", "no", "off")
 _REMOVED_THRESHOLD_KEYS = {"dns_retry", "dns_retry_interval_sec"}
 _THRESHOLD_KEYS = {f.name for f in fields(Thresholds)}
 _TOP_LEVEL_KEYS = {
-    "accounts", "telegram", "thresholds", "billing", "scheduling", "status_page", "realtime_traffic",
+    "accounts", "telegram", "thresholds", "billing", "scheduling", "web_ui", "realtime_traffic",
 }
+_TG_KEYS = {f.name for f in fields(TGCfg)}
+_WEB_UI_KEYS = {f.name for f in fields(WebUICfg)}
 _REALTIME_TRAFFIC_KEYS = {f.name for f in fields(RealtimeTrafficCfg)}
+
+_LOOPBACK_IPV4 = ipaddress.IPv4Address("127.0.0.1")
+_LOOPBACK_IPV6 = ipaddress.IPv6Address("::1")
+_BRACKETED_LISTEN_RE = re.compile(r"^\[([^\]]+)\]:([0-9]+)$")
+_BRACKETED_HOST_RE = re.compile(r"^\[([^\]]+)\](?::([0-9]+))?$")
+_DIGITS_RE = re.compile(r"^[0-9]+$")
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def parse_web_listen_address(listen: str, allow_remote: bool = False) -> tuple[str, int]:
+    """Validate and parse web_ui.listen address; defaults to strict loopback only."""
+    if not isinstance(listen, str):
+        raise ValueError("web_ui.listen 必须是字符串")
+    if not listen or listen != listen.strip() or any(ch.isspace() for ch in listen):
+        raise ValueError(f"web_ui.listen 格式无效: {listen!r}")
+
+    if listen.startswith("["):
+        match = _BRACKETED_LISTEN_RE.fullmatch(listen)
+        if not match:
+            raise ValueError(f"web_ui.listen 必须为 [<ipv6>]:<port> 格式: {listen!r}")
+        host_raw, port_raw = match.group(1), match.group(2)
+        try:
+            ip = ipaddress.ip_address(host_raw)
+        except ValueError as exc:
+            raise ValueError(f"web_ui.listen 包含无效 IPv6 地址: {listen!r}") from exc
+        if not isinstance(ip, ipaddress.IPv6Address):
+            raise ValueError(f"web_ui.listen 方括号内必须是 IPv6 地址: {listen!r}")
+        if not allow_remote and ip != _LOOPBACK_IPV6:
+            raise ValueError(
+                f"web_ui.listen 默认仅允许回环地址 127.0.0.1 或 ::1（需绑定非回环地址请开启 allow_remote）: {listen!r}"
+            )
+        canonical_host = str(ip)
+    else:
+        if listen.count(":") != 1:
+            raise ValueError(
+                f"web_ui.listen 必须为 <ipv4>:<port> 或 [<ipv6>]:<port> 格式: {listen!r}"
+            )
+        host_raw, port_raw = listen.split(":", 1)
+        if not host_raw or not _DIGITS_RE.fullmatch(port_raw):
+            raise ValueError(f"web_ui.listen 格式无效: {listen!r}")
+        try:
+            ip = ipaddress.ip_address(host_raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"web_ui.listen 仅允许字面 IPv4/IPv6 地址: {listen!r}"
+            ) from exc
+        if not isinstance(ip, ipaddress.IPv4Address):
+            raise ValueError(f"web_ui.listen 的 IPv6 地址须使用方括号: {listen!r}")
+        if not allow_remote and ip != _LOOPBACK_IPV4:
+            raise ValueError(
+                f"web_ui.listen 默认仅允许回环地址 127.0.0.1 或 ::1（需绑定非回环地址请开启 allow_remote）: {listen!r}"
+            )
+        canonical_host = str(ip)
+
+    port = int(port_raw)
+    if port < 0 or port > 65535:
+        raise ValueError(f"web_ui.listen 端口超出范围 (0-65535): {listen!r}")
+    return canonical_host, port
+
+
+def _validate_trusted_hosts(raw: object) -> list[str]:
+    """Validate web_ui.trusted_hosts entries (host or host:port, no scheme/path/whitespace)."""
+    if not isinstance(raw, list):
+        raise ValueError("web_ui.trusted_hosts 必须是主机名字符串列表")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item:
+            raise ValueError("web_ui.trusted_hosts 的每一项必须是非空字符串")
+        if any(
+            ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F or ch in "/\\?#@,"
+            for ch in item
+        ):
+            raise ValueError(f"web_ui.trusted_hosts 包含非法主机名（不得包含协议、路径或空白）: {item!r}")
+        if "://" in item:
+            raise ValueError(f"web_ui.trusted_hosts 不得包含协议前缀: {item!r}")
+
+        if item.startswith("["):
+            match = _BRACKETED_HOST_RE.fullmatch(item)
+            if not match:
+                raise ValueError(f"web_ui.trusted_hosts IPv6 格式无效: {item!r}")
+            inner, port_raw = match.group(1), match.group(2)
+            try:
+                ip = ipaddress.ip_address(inner)
+            except ValueError as exc:
+                raise ValueError(f"web_ui.trusted_hosts IPv6 地址无效: {item!r}") from exc
+            if not isinstance(ip, ipaddress.IPv6Address):
+                raise ValueError(f"web_ui.trusted_hosts 方括号内必须是 IPv6 地址: {item!r}")
+            if port_raw is not None:
+                port = int(port_raw)
+                if not 1 <= port <= 65535:
+                    raise ValueError(f"web_ui.trusted_hosts 端口无效: {item!r}")
+                entry = f"[{ip}]:{port}"
+            else:
+                entry = f"[{ip}]"
+        else:
+            if item.count(":") > 1:
+                raise ValueError(f"web_ui.trusted_hosts 格式无效（IPv6 须使用方括号）: {item!r}")
+            host_part, sep, port_raw = item.partition(":")
+            if not host_part:
+                raise ValueError(f"web_ui.trusted_hosts 主机名为空: {item!r}")
+            port_suffix = ""
+            if sep:
+                if not _DIGITS_RE.fullmatch(port_raw):
+                    raise ValueError(f"web_ui.trusted_hosts 端口无效: {item!r}")
+                port = int(port_raw)
+                if not 1 <= port <= 65535:
+                    raise ValueError(f"web_ui.trusted_hosts 端口无效: {item!r}")
+                port_suffix = f":{port}"
+            try:
+                ip = ipaddress.ip_address(host_part)
+                if not isinstance(ip, ipaddress.IPv4Address):
+                    raise ValueError(f"web_ui.trusted_hosts IPv6 须使用方括号: {item!r}")
+                canonical_host = str(ip)
+            except ValueError:
+                if len(host_part) > 253 or host_part.startswith(".") or host_part.endswith("."):
+                    raise ValueError(f"web_ui.trusted_hosts 主机名无效: {item!r}") from None
+                labels = host_part.split(".")
+                if not all(_HOST_LABEL_RE.fullmatch(label) for label in labels):
+                    raise ValueError(f"web_ui.trusted_hosts 主机名无效: {item!r}") from None
+                canonical_host = host_part.lower()
+            entry = f"{canonical_host}{port_suffix}"
+
+        if entry not in seen:
+            seen.add(entry)
+            normalized.append(entry)
+    return normalized
+
+
+def _mask_access_key_id(value: str) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= 8:
+        return "****"
+    return f"{raw[:4]}****{raw[-4:]}"
+
+
+def _mask_chat_id(chat_id: int) -> str:
+    s = str(chat_id)
+    if len(s) <= 4:
+        return "***"
+    return f"***{s[-4:]}"
+
+
+def mask_config_for_web(cfg: Config) -> dict:
+    """Return a JSON-safe, secret-free representation of Config for Web UI /api/config."""
+    accounts_out = []
+    for key, ac in cfg.accounts.items():
+        accounts_out.append({
+            "key": key,
+            "instance_name": ac.instance_name,
+            "region": ac.region,
+            "instance_id": ac.instance_id,
+            "eip": ac.eip,
+            "service_port": ac.service_port,
+            "priority": ac.priority,
+            "ecs_endpoint": ac.ecs_endpoint,
+            "cdt_endpoint": ac.cdt_endpoint,
+            "komari_uuid": ac.komari_uuid,
+            "access_key_id": _mask_access_key_id(ac.access_key_id),
+            "access_key_secret_configured": bool(ac.access_key_secret and ac.access_key_secret.strip()),
+        })
+
+    thresholds_out = {
+        f.name: (list(getattr(cfg.th, f.name)) if isinstance(getattr(cfg.th, f.name), list) else getattr(cfg.th, f.name))
+        for f in fields(Thresholds)
+    }
+
+    return {
+        "scheduling": {
+            "strategy": cfg.scheduling.strategy,
+        },
+        "accounts": accounts_out,
+        "thresholds": thresholds_out,
+        "billing": {
+            "enabled": bool(cfg.billing.enabled),
+            "threshold_usd": (
+                float(cfg.billing.threshold_usd)
+                if cfg.billing.threshold_usd is not None and cfg.billing.threshold_usd.is_finite()
+                else None
+            ),
+            "refresh_interval_min": cfg.billing.refresh_interval_min,
+            "stale_sec": cfg.billing.stale_sec,
+        },
+        "realtime_traffic": {
+            "enabled": bool(cfg.realtime_traffic.enabled),
+            "provider": cfg.realtime_traffic.provider,
+            "base_url": cfg.realtime_traffic.base_url,
+            "api_key_configured": bool(cfg.realtime_traffic.api_key and cfg.realtime_traffic.api_key.strip()),
+            "interval_sec": cfg.realtime_traffic.interval_sec,
+            "stale_sec": cfg.realtime_traffic.stale_sec,
+            "max_rate_mbps": cfg.realtime_traffic.max_rate_mbps,
+            "counter_timezone": cfg.realtime_traffic.counter_timezone,
+        },
+        "telegram": {
+            "enabled": bool(cfg.tg.enabled),
+            "bot_token_configured": bool(cfg.tg.bot_token and cfg.tg.bot_token.strip()),
+            "chat_id_count": len(cfg.tg.chat_ids),
+            "chat_ids_masked": [_mask_chat_id(cid) for cid in cfg.tg.chat_ids],
+        },
+        "web_ui": {
+            "enabled": bool(cfg.web_ui.enabled),
+            "listen": cfg.web_ui.listen,
+            "password_configured": bool(cfg.web_ui.password and cfg.web_ui.password.strip()),
+            "password_hashed": bool(cfg.web_ui.password.startswith("scrypt$")),
+            "trust_proxy": bool(cfg.web_ui.trust_proxy),
+            "trusted_hosts": list(cfg.web_ui.trusted_hosts),
+            "allow_remote": bool(cfg.web_ui.allow_remote),
+            "session_ttl_hours": cfg.web_ui.session_ttl_hours,
+            "read_only": bool(cfg.web_ui.read_only),
+            "static_path": cfg.web_ui.static_path,
+        },
+        "env_overrides": dict(cfg.env_overrides),
+    }
 
 
 def parse_webhook_listen(listen: str) -> tuple[str, int]:
@@ -92,8 +308,9 @@ def setup_logging(level: str = "INFO") -> None:
     logging.getLogger("apscheduler").setLevel(logging.WARNING)
 
 
-def _apply_env_overrides(th: Thresholds) -> None:
-    """用环境变量覆盖 thresholds 中对应字段。"""
+def _apply_env_overrides(th: Thresholds) -> dict[str, str]:
+    """用环境变量覆盖 thresholds 中对应字段，返回生效的覆盖映射。"""
+    applied: dict[str, str] = {}
     for env_key, (attr, typ) in _ENV_TYPE_MAP.items():
         raw = os.environ.get(env_key)
         if raw is None:
@@ -112,6 +329,8 @@ def _apply_env_overrides(th: Thresholds) -> None:
         except (ValueError, TypeError):
             raise ValueError(f"环境变量 {env_key} 值无效") from None
         setattr(th, attr, val)
+        applied[f"thresholds.{attr}"] = env_key
+    return applied
 
 
 def _validate_config(accounts: dict[str, AccountCfg], th: Thresholds) -> None:
@@ -186,6 +405,8 @@ def load_config(path: str = "config.yaml") -> Config:
     # 账号映射
     if not isinstance(data, dict):
         raise ValueError("配置文件根节点必须是对象")
+    if "status_page" in data:
+        raise ValueError("status_page 已移除并由 web_ui 取代，请迁移至 web_ui 配置节")
     for key in data.keys() - _TOP_LEVEL_KEYS:
         LOGGER.warning("未知顶层配置字段: %s，已忽略", key)
     accounts_raw = data.get("accounts") or {}
@@ -218,17 +439,37 @@ def load_config(path: str = "config.yaml") -> Config:
     if not accounts:
         raise ValueError("配置中未定义任何账号（accounts 为空）")
 
-    # Telegram
-    tg_raw = data.get("telegram") or {}
-    if not isinstance(tg_raw, dict):
-        raise ValueError("telegram 必须是对象")
-    chat_ids = tg_raw.get("chat_ids", [])
-    if not isinstance(chat_ids, list) or any(type(chat_id) is not int for chat_id in chat_ids):
-        raise ValueError("telegram.chat_ids 必须是整数列表")
-    bot_token = tg_raw.get("bot_token", "")
-    if not isinstance(bot_token, str) or bot_token.strip().startswith("YOUR_"):
-        raise ValueError("telegram.bot_token 必须为有效配置或空字符串")
-    tg = TGCfg(bot_token=bot_token, chat_ids=chat_ids)
+    # Telegram（一等可选模块）
+    if "telegram" not in data or data.get("telegram") is None:
+        tg = TGCfg(bot_token="", chat_ids=[], enabled=False)
+    else:
+        tg_raw = data.get("telegram")
+        if not isinstance(tg_raw, dict):
+            raise ValueError("telegram 必须是对象")
+        for k in tg_raw:
+            if k not in _TG_KEYS:
+                LOGGER.warning("未知 telegram 字段: %s，已忽略", k)
+        raw_bot_token = tg_raw.get("bot_token", "")
+        if "enabled" in tg_raw:
+            tg_enabled = tg_raw["enabled"]
+            if type(tg_enabled) is not bool:
+                raise ValueError("telegram.enabled 必须是布尔值 true 或 false")
+        else:
+            if not isinstance(raw_bot_token, str):
+                raise ValueError("telegram.bot_token 必须是字符串")
+            tg_enabled = bool(raw_bot_token.strip())
+        if not tg_enabled:
+            tg = TGCfg(bot_token="", chat_ids=[], enabled=False)
+        else:
+            if not isinstance(raw_bot_token, str):
+                raise ValueError("telegram.bot_token 必须是字符串")
+            bot_token = raw_bot_token.strip()
+            if not bot_token or bot_token.startswith("YOUR_"):
+                raise ValueError("启用 telegram 时，telegram.bot_token 必须为有效配置且不能使用示例占位符")
+            chat_ids = tg_raw.get("chat_ids", [])
+            if not isinstance(chat_ids, list) or any(type(chat_id) is not int for chat_id in chat_ids):
+                raise ValueError("telegram.chat_ids 必须是整数列表")
+            tg = TGCfg(bot_token=bot_token, chat_ids=list(chat_ids), enabled=True)
 
     # Thresholds（yaml 覆盖默认，再叠加环境变量）
     th_raw = data.get("thresholds", {})
@@ -252,7 +493,7 @@ def load_config(path: str = "config.yaml") -> Config:
         if type(v) is not type(cur):
             raise ValueError(f"thresholds.{k} 类型无效，应为 {type(cur).__name__}")
         setattr(th, k, v)
-    _apply_env_overrides(th)
+    env_overrides = _apply_env_overrides(th)
 
     _validate_config(accounts, th)
 
@@ -286,11 +527,62 @@ def load_config(path: str = "config.yaml") -> Config:
     strategy = scheduling_raw.get("strategy", "balanced")
     if strategy not in ("balanced", "priority"):
         raise ValueError("scheduling.strategy 必须是 balanced 或 priority")
-    page_raw = data.get("status_page", {})
-    if not isinstance(page_raw, dict) or type(page_raw.get("enabled", False)) is not bool:
-        raise ValueError("status_page 必须是对象，enabled 必须为布尔值")
-    page_cfg = StatusPageCfg(**{k: page_raw[k] for k in ("enabled", "listen") if k in page_raw})
-    parse_listen_address(page_cfg.listen)
+    web_raw = data.get("web_ui", {})
+    if web_raw is None:
+        web_raw = {}
+    if not isinstance(web_raw, dict):
+        raise ValueError("web_ui 必须是对象")
+    for k in web_raw:
+        if k not in _WEB_UI_KEYS:
+            LOGGER.warning("未知 web_ui 字段: %s，已忽略", k)
+    web_enabled = web_raw.get("enabled", False)
+    web_trust_proxy = web_raw.get("trust_proxy", False)
+    web_allow_remote = web_raw.get("allow_remote", False)
+    web_read_only = web_raw.get("read_only", False)
+    for bname, bval in (
+        ("enabled", web_enabled),
+        ("trust_proxy", web_trust_proxy),
+        ("allow_remote", web_allow_remote),
+        ("read_only", web_read_only),
+    ):
+        if type(bval) is not bool:
+            raise ValueError(f"web_ui.{bname} 必须是布尔值 true 或 false")
+    web_listen = web_raw.get("listen", WebUICfg.listen)
+    parse_web_listen_address(web_listen, allow_remote=web_allow_remote)
+    web_trusted_hosts = _validate_trusted_hosts(web_raw.get("trusted_hosts", []))
+    web_session_ttl = web_raw.get("session_ttl_hours", WebUICfg.session_ttl_hours)
+    if type(web_session_ttl) is not int or not 1 <= web_session_ttl <= 8760:
+        raise ValueError("web_ui.session_ttl_hours 必须是 1..8760 的整数")
+    web_static_path = web_raw.get("static_path", "")
+    if not isinstance(web_static_path, str):
+        raise ValueError("web_ui.static_path 必须是字符串")
+    web_static_path = web_static_path.strip()
+    web_password = web_raw.get("password", "")
+    if not isinstance(web_password, str):
+        raise ValueError("web_ui.password 必须是字符串")
+    env_web_password = os.environ.get("WEB_UI_PASSWORD")
+    if env_web_password is not None and env_web_password != "":
+        web_password = env_web_password
+        env_overrides["web_ui.password"] = "WEB_UI_PASSWORD"
+    if web_enabled:
+        if web_password.strip().startswith("YOUR_"):
+            raise ValueError("web_ui.password 仍使用示例占位符")
+        if (not web_read_only) or bool(web_trusted_hosts) or web_allow_remote:
+            if not web_password.strip():
+                raise ValueError(
+                    "启用 web_ui（非只读、配置了 trusted_hosts 或开启 allow_remote）时必须设置 web_ui.password 或环境变量 WEB_UI_PASSWORD"
+                )
+    web_cfg = WebUICfg(
+        enabled=web_enabled,
+        listen=web_listen,
+        password=web_password,
+        trust_proxy=web_trust_proxy,
+        trusted_hosts=web_trusted_hosts,
+        allow_remote=web_allow_remote,
+        session_ttl_hours=web_session_ttl,
+        read_only=web_read_only,
+        static_path=web_static_path,
+    )
 
     rt_raw = data.get("realtime_traffic", {})
     if rt_raw is None:
@@ -368,6 +660,13 @@ def load_config(path: str = "config.yaml") -> Config:
         max_rate_mbps=rt_rate,
         counter_timezone=rt_timezone,
     )
-    return Config(accounts=accounts, tg=tg, th=th, billing=bill_cfg,
-                  scheduling=SchedulingCfg(strategy=strategy), status_page=page_cfg,
-                  realtime_traffic=rt_cfg)
+    return Config(
+        accounts=accounts,
+        tg=tg,
+        th=th,
+        billing=bill_cfg,
+        scheduling=SchedulingCfg(strategy=strategy),
+        web_ui=web_cfg,
+        realtime_traffic=rt_cfg,
+        env_overrides=env_overrides,
+    )

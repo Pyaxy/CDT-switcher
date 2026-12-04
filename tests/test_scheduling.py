@@ -186,6 +186,8 @@ class SchedulingConfigTests(unittest.TestCase):
                     self.load(data)
 
     def test_telegram_chat_ids_require_an_integer_list(self):
+        self.data["telegram"]["enabled"] = True
+        self.data["telegram"]["bot_token"] = "12345:valid-token"
         for value in (None, "12345", 12345, [True], ["12345"], [1.5]):
             with self.subTest(value=value):
                 self.data["telegram"]["chat_ids"] = value

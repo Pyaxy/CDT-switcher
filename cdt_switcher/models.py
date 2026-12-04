@@ -128,8 +128,9 @@ class AccountCfg:
 
 @dataclass
 class TGCfg:
-    bot_token: str
+    bot_token: str = field(default="", repr=False)
     chat_ids: list[int] = field(default_factory=list)
+    enabled: bool = True
 
 
 @dataclass
@@ -169,9 +170,16 @@ class BillingCfg:
 
 
 @dataclass
-class StatusPageCfg:
+class WebUICfg:
     enabled: bool = False
     listen: str = "127.0.0.1:8788"
+    password: str = field(default="", repr=False)
+    trust_proxy: bool = False
+    trusted_hosts: list[str] = field(default_factory=list)
+    allow_remote: bool = False
+    session_ttl_hours: int = 168
+    read_only: bool = False
+    static_path: str = ""
 
 
 @dataclass
@@ -237,8 +245,9 @@ class Config:
     th: Thresholds
     billing: BillingCfg = field(default_factory=BillingCfg)
     scheduling: SchedulingCfg = field(default_factory=SchedulingCfg)
-    status_page: StatusPageCfg = field(default_factory=StatusPageCfg)
+    web_ui: WebUICfg = field(default_factory=WebUICfg)
     realtime_traffic: RealtimeTrafficCfg = field(default_factory=RealtimeTrafficCfg)
+    env_overrides: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
