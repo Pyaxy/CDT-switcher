@@ -68,6 +68,9 @@ export interface StatusSummary {
   traffic_missing_accounts?: number
   traffic_incomplete?: boolean
   total_billing_usd: number | null
+  billing_sampled_accounts?: number
+  billing_missing_accounts?: number
+  billing_incomplete?: boolean
   billing_enabled?: boolean
   billing_guard_enabled?: boolean
   has_stopped_km: boolean

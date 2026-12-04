@@ -447,6 +447,7 @@ class WebUIHTTPAPITests(unittest.TestCase):
         store = m.StateStore(db_path)
         self.addCleanup(store.close)
         rotator.store = store
+        rotator.cfg.th.state_path = str(Path(tmpdir.name) / "state.json")
 
         rotator.cfg.accounts["A"].access_key_id = "LTAI5tABCDEF1234567890"
         rotator.cfg.accounts["A"].access_key_secret = "SecretA-DoNotExpose-999"
@@ -889,6 +890,9 @@ class WebUIHTTPAPITests(unittest.TestCase):
         self.assertTrue(status_data["summary"]["billing_enabled"])
         self.assertFalse(status_data["summary"]["billing_guard_enabled"])
         self.assertEqual(status_data["summary"]["total_billing_usd"], 5.0)
+        self.assertEqual(status_data["summary"]["billing_sampled_accounts"], 2)
+        self.assertEqual(status_data["summary"]["billing_missing_accounts"], 0)
+        self.assertFalse(status_data["summary"]["billing_incomplete"])
         by_key = {a["key"]: a for a in status_data["accounts"]}
         self.assertEqual(by_key["A"]["billing"]["amount"], 3.2)
         self.assertEqual(by_key["A"]["billing"]["currency"], "USD")
@@ -902,6 +906,82 @@ class WebUIHTTPAPITests(unittest.TestCase):
         cur_month = m.current_month()
         self.assertEqual(m_data["data"][cur_month]["A"]["billing_usd"], 3.2)
         self.assertEqual(m_data["data"][cur_month]["B"]["billing_usd"], 1.8)
+
+    def test_partial_billing_coverage_summary_states(self):
+        srv, rotator, store, snap_store, _ = self._build_env(
+            password="bill-partial-pass",
+            billing_enabled=True,
+            billing_threshold_usd=None,
+        )
+        cookie = self._login(srv, "bill-partial-pass")
+        auth_hdr = {"Cookie": cookie}
+
+        # State 1: 0 accounts sampled -> total_billing_usd is None, billing_incomplete is True
+        snap_store.save(build_snapshot(rotator, {"A": m.now_iso(), "B": m.now_iso()}, m.now_iso()))
+        st0, _, raw0 = self._req(srv, "GET", "/api/status", headers=auth_hdr)
+        self.assertEqual(st0, 200)
+        sum0 = json.loads(raw0.decode("utf-8"))["summary"]
+        self.assertIsNone(sum0["total_billing_usd"])
+        self.assertEqual(sum0["billing_sampled_accounts"], 0)
+        self.assertEqual(sum0["billing_missing_accounts"], 2)
+        self.assertTrue(sum0["billing_incomplete"])
+
+        # State 2: Partial billing query (A returns $12.50, B times out/fails)
+        def fake_partial_query(account, month):
+            if account.key == "A":
+                return [
+                    bq.BillRow(product="ECS", kind="PayAsYouGoBill", currency="USD", pretax=Decimal("10.00")),
+                    bq.BillRow(product="CDT", kind="PayAsYouGoBill", currency="USD", pretax=Decimal("2.50")),
+                ]
+            raise TimeoutError("billing api timed out")
+
+        with patch.object(bq, "query_overview", side_effect=fake_partial_query):
+            rotator.billing_job()
+
+        snap_store.save(build_snapshot(rotator, {"A": m.now_iso(), "B": m.now_iso()}, m.now_iso()))
+        st1, _, raw1 = self._req(srv, "GET", "/api/status", headers=auth_hdr)
+        self.assertEqual(st1, 200)
+        data1 = json.loads(raw1.decode("utf-8"))
+        sum1 = data1["summary"]
+        self.assertEqual(sum1["total_billing_usd"], 12.5)
+        self.assertEqual(sum1["billing_sampled_accounts"], 1)
+        self.assertEqual(sum1["billing_missing_accounts"], 1)
+        self.assertTrue(sum1["billing_incomplete"])
+        by_key1 = {a["key"]: a for a in data1["accounts"]}
+        self.assertEqual(by_key1["A"]["billing"]["amount"], 12.5)
+        self.assertIsNone(by_key1["B"]["billing"]["amount"])
+        self.assertTrue(by_key1["B"]["billing"]["error"])
+
+        # State 3: All accounts sampled -> billing_incomplete is False
+        def fake_complete_query(account, month):
+            if account.key == "A":
+                return [
+                    bq.BillRow(product="ECS", kind="PayAsYouGoBill", currency="USD", pretax=Decimal("12.50")),
+                ]
+            return [
+                bq.BillRow(product="ECS", kind="PayAsYouGoBill", currency="USD", pretax=Decimal("7.50")),
+            ]
+
+        with patch.object(bq, "query_overview", side_effect=fake_complete_query):
+            rotator.billing_job()
+
+        snap_store.save(build_snapshot(rotator, {"A": m.now_iso(), "B": m.now_iso()}, m.now_iso()))
+        st2, _, raw2 = self._req(srv, "GET", "/api/status", headers=auth_hdr)
+        self.assertEqual(st2, 200)
+        sum2 = json.loads(raw2.decode("utf-8"))["summary"]
+        self.assertEqual(sum2["total_billing_usd"], 20.0)
+        self.assertEqual(sum2["billing_sampled_accounts"], 2)
+        self.assertEqual(sum2["billing_missing_accounts"], 0)
+        self.assertFalse(sum2["billing_incomplete"])
+
+        # State 4: Billing disabled -> total_billing_usd is None, sampled/missing 0, incomplete False
+        rotator.cfg.billing = m.BillingCfg(enabled=False, threshold_usd=None)
+        snap_disabled = build_snapshot(rotator, {"A": m.now_iso(), "B": m.now_iso()}, m.now_iso())
+        sum_dis = snap_disabled["summary"]
+        self.assertIsNone(sum_dis["total_billing_usd"])
+        self.assertEqual(sum_dis["billing_sampled_accounts"], 0)
+        self.assertEqual(sum_dis["billing_missing_accounts"], 0)
+        self.assertFalse(sum_dis["billing_incomplete"])
 
     def test_logs_endpoint_stream_id_and_restart_reset(self):
         srv1, rotator1, store1, snap_store1, log_buf1 = self._build_env(password="log-pass")

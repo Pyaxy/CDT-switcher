@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import socket
 import threading
 import time
@@ -29,6 +30,7 @@ from .auth import (
     extract_client_ip,
     is_allowed_host,
     is_https_request,
+    load_or_create_cred_key,
     parse_session_cookie,
     verify_password,
 )
@@ -236,6 +238,8 @@ class WebUIContext:
     managed_by_systemd: Optional[bool] = None
     html_bundle: Optional[_HtmlBundle] = None
     secrets: Optional[list[str]] = None
+    cred_key: Optional[bytes] = None
+    cred_key_path: Optional[str | Path] = None
 
     def __post_init__(self) -> None:
         if not self.version:
@@ -246,10 +250,28 @@ class WebUIContext:
             web_ui_cfg = getattr(self.cfg, "web_ui", None)
             ttl_hours = int(getattr(web_ui_cfg, "session_ttl_hours", 168) or 168)
             configured_pw = str(getattr(web_ui_cfg, "password", "") or "")
+            if configured_pw:
+                key = self.cred_key
+                if key is None:
+                    key_path = self.cred_key_path
+                    if isinstance(key_path, str) and not key_path.strip():
+                        key_path = None
+                    if key_path is None:
+                        state_path = getattr(getattr(self.cfg, "th", None), "state_path", None)
+                        if isinstance(state_path, (str, Path)) and str(state_path).strip():
+                            key_path = f"{str(state_path).strip()}.web_key"
+                    if key_path is not None:
+                        key = load_or_create_cred_key(key_path)
+                    else:
+                        key = secrets.token_bytes(32)
+                    self.cred_key = key
+                cred_ver = credential_version(configured_pw, key)
+            else:
+                cred_ver = ""
             self.session_manager = SessionManager(
                 self.store,
                 ttl_hours=ttl_hours,
-                cred_version=credential_version(configured_pw),
+                cred_version=cred_ver,
             )
         if self.rate_limiter is None:
             self.rate_limiter = LoginRateLimiter()
@@ -966,6 +988,8 @@ def start_web_server(
     log_buffer: Optional[LogRingBuffer] = None,
     *,
     context: Optional[WebUIContext] = None,
+    cred_key: Optional[bytes] = None,
+    cred_key_path: Optional[str | Path] = None,
 ) -> ThreadingHTTPServer:
     """Start the CDT-switcher Web UI HTTP server on a background daemon thread."""
     if context is not None:
@@ -982,6 +1006,8 @@ def start_web_server(
             store=store,
             rotator=rotator,
             log_buffer=log_buffer,
+            cred_key=cred_key,
+            cred_key_path=cred_key_path,
         )
 
     web_cfg = ctx.cfg.web_ui

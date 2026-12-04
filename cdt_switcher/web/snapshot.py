@@ -79,6 +79,9 @@ def empty_snapshot(stale_after_sec: int = DEFAULT_STALE_AFTER_SEC) -> dict[str, 
             "traffic_missing_accounts": 0,
             "traffic_incomplete": False,
             "total_billing_usd": None,
+            "billing_sampled_accounts": 0,
+            "billing_missing_accounts": 0,
+            "billing_incomplete": False,
             "billing_enabled": False,
             "billing_guard_enabled": False,
             "has_stopped_km": False,
@@ -588,10 +591,11 @@ def build_snapshot(
         billing_info, bill_exceeded = _build_billing_info(
             rotator, key, ref_dt, secrets, bill_cache, bill_monthly_totals
         )
-        if billing_info is not None and isinstance(billing_info.get("amount"), (int, float)):
+        if billing_enabled and billing_info is not None:
+            amount_val = _finite_float(billing_info.get("amount"))
             ccy = billing_info.get("currency")
-            if ccy is None or str(ccy).upper() == "USD":
-                billing_amounts.append(float(billing_info["amount"]))
+            if amount_val is not None and (ccy is None or str(ccy).upper() == "USD"):
+                billing_amounts.append(amount_val)
 
         reasons: list[str] = []
         if status == OBS_UNKNOWN:
@@ -670,6 +674,11 @@ def build_snapshot(
         })
 
     traffic_missing_accounts = max(0, len(accounts_out) - traffic_sampled_accounts)
+    billing_sampled_accounts = len(billing_amounts) if billing_enabled else 0
+    billing_missing_accounts = (
+        max(0, len(accounts_out) - billing_sampled_accounts) if billing_enabled else 0
+    )
+    billing_incomplete = bool(billing_enabled and billing_missing_accounts > 0)
 
     summary = {
         "total_accounts": len(accounts_out),
@@ -679,7 +688,10 @@ def build_snapshot(
         "traffic_sampled_accounts": traffic_sampled_accounts,
         "traffic_missing_accounts": traffic_missing_accounts,
         "traffic_incomplete": traffic_missing_accounts > 0,
-        "total_billing_usd": round(sum(billing_amounts), 4) if billing_amounts else None,
+        "total_billing_usd": round(sum(billing_amounts), 4) if billing_sampled_accounts > 0 else None,
+        "billing_sampled_accounts": billing_sampled_accounts,
+        "billing_missing_accounts": billing_missing_accounts,
+        "billing_incomplete": billing_incomplete,
         "billing_enabled": billing_enabled,
         "billing_guard_enabled": billing_guard_enabled,
         "has_stopped_km": has_stopped_km,

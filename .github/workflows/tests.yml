@@ -46,6 +46,10 @@ jobs:
       - name: Verify management.html is up to date
         working-directory: .
         run: |
+          git ls-files --error-unmatch cdt_switcher/web/management.html >/dev/null || {
+            echo "::error::cdt_switcher/web/management.html is not tracked by git."
+            exit 1
+          }
           git diff --exit-code -- cdt_switcher/web/management.html || {
             echo "::error::cdt_switcher/web/management.html is out of date with frontend/. Run 'cd frontend && npm run build' or run the 'Build Web UI' workflow on this branch."
             exit 1

@@ -6,12 +6,15 @@ import hashlib
 import hmac
 import ipaddress
 import math
+import os
 import re
 import secrets
+import tempfile
 import threading
 import time
 from collections import deque
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
@@ -78,13 +81,72 @@ def hash_session_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def credential_version(configured_password: str) -> str:
-    """Derive a non-secret 32-hex fingerprint binding sessions to the configured credential."""
+def load_or_create_cred_key(key_path: str | Path) -> bytes:
+    """Load a 32-byte key from key_path, or atomically create one (mode 0o600) if missing."""
+    raw_path = str(key_path).strip() if isinstance(key_path, str) else str(key_path)
+    if not raw_path:
+        raise ValueError("cred_key path must not be empty")
+    path = Path(raw_path).expanduser()
+
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        raw = ""
+
+    if len(raw) == 64:
+        try:
+            existing = bytes.fromhex(raw)
+        except ValueError:
+            existing = b""
+        if len(existing) == 32:
+            return existing
+
+    key = secrets.token_bytes(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        dir=str(path.parent),
+    )
+    fd_closed = False
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd_closed = True
+            fh.write(key.hex() + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        if not fd_closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return key
+
+
+def credential_version(configured_password: str, key: bytes) -> str:
+    """Derive a memory-hard, externally-keyed 32-hex fingerprint binding sessions to the credential."""
     if not isinstance(configured_password, str) or not configured_password:
         return ""
-    return hashlib.sha256(
-        f"cdt-web-cred-v1:{configured_password}".encode("utf-8")
-    ).hexdigest()[:32]
+    if not isinstance(key, (bytes, bytearray)) or not key:
+        raise ValueError("cred_key must be non-empty bytes")
+    return hashlib.scrypt(
+        configured_password.encode("utf-8"),
+        salt=b"cdt-web-cred-v2:" + bytes(key),
+        n=SCRYPT_N,
+        r=SCRYPT_R,
+        p=SCRYPT_P,
+        maxmem=SCRYPT_MAXMEM,
+        dklen=16,
+    ).hex()
 
 
 def is_loopback_ip(ip_str: str) -> bool:

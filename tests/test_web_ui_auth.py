@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,7 @@ from cdt_switcher.web.auth import (
     hash_session_token,
     is_allowed_host,
     is_https_request,
+    load_or_create_cred_key,
     verify_password,
 )
 from cdt_switcher.web.server import start_web_server
@@ -400,11 +403,13 @@ class WebUIAuthHTTPTests(unittest.TestCase):
         trusted_hosts: list[str] | None = None,
         read_only: bool = False,
         session_ttl_hours: int = 168,
+        state_path: str | None = None,
     ):
         rotator, _, store, _, _ = make_world()
         store.close()
         store = m.StateStore(db_path)
         rotator.store = store
+        rotator.cfg.th.state_path = state_path or str(Path(db_path).with_suffix(".state.json"))
         rotator.cfg.web_ui = m.WebUICfg(
             enabled=True,
             listen="127.0.0.1:0",
@@ -743,27 +748,91 @@ class WebUIAuthHTTPTests(unittest.TestCase):
                 st_chk, _, _ = self._request(srv2, "GET", "/api/status", headers={"Cookie": ck})
                 self.assertEqual(st_chk, 401)
 
-    def test_password_rotation_revokes_existing_sessions(self):
+    def test_external_cred_key_and_keyed_scrypt_cred_version(self):
+        with tempfile.TemporaryDirectory() as d:
+            key_path = Path(d) / "nested" / "state.json.web_key"
+            self.assertFalse(key_path.exists())
+
+            key1 = load_or_create_cred_key(key_path)
+            self.assertEqual(len(key1), 32)
+            self.assertTrue(key_path.is_file())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+
+            # Reloading the same key file returns identical bytes
+            key2 = load_or_create_cred_key(key_path)
+            self.assertEqual(key1, key2)
+
+            # Empty password -> empty cred_version; empty key -> ValueError
+            self.assertEqual(credential_version("", key1), "")
+            with self.assertRaises(ValueError):
+                credential_version("plain-pass", b"")
+
+            # cred_version is deterministic for (password, key), NOT plain unsalted SHA-256
+            plain_pw = "MyPlaintextPassword!123"
+            ver1 = credential_version(plain_pw, key1)
+            self.assertEqual(len(ver1), 32)
+            self.assertEqual(ver1, credential_version(plain_pw, key2))
+            plain_sha256 = hashlib.sha256(plain_pw.encode("utf-8")).hexdigest()
+            legacy_sha256 = hashlib.sha256(f"cdt-web-cred-v1:{plain_pw}".encode("utf-8")).hexdigest()
+            self.assertNotEqual(ver1, plain_sha256[:32])
+            self.assertNotEqual(ver1, plain_sha256)
+            self.assertNotEqual(ver1, legacy_sha256[:32])
+
+            # Deleting the key file creates a new key with mode 0o600 and changes cred_version
+            key_path.unlink()
+            key3 = load_or_create_cred_key(key_path)
+            self.assertEqual(len(key3), 32)
+            self.assertNotEqual(key3, key1)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
+            self.assertNotEqual(credential_version(plain_pw, key3), ver1)
+
+            # Corrupt key file is regenerated fail-closed
+            key_path.write_text("not-valid-hex\n", encoding="utf-8")
+            key4 = load_or_create_cred_key(key_path)
+            self.assertEqual(len(key4), 32)
+            self.assertNotEqual(key4, key3)
+
+    def test_password_rotation_and_key_rotation_revoke_existing_sessions(self):
         with tempfile.TemporaryDirectory() as d:
             db_path = str(Path(d) / "rotation.db")
-            pw_a = hash_password("password-A")
+            state_path = str(Path(d) / "state.json")
+            key_path = Path(f"{state_path}.web_key")
+            plain_a = "password-A"
             pw_b = hash_password("password-B")
 
-            # Server 1 with password A -> create session
-            srv1, cleanup1 = self._make_server(db_path=db_path, password=pw_a)
+            # Server 1 with plaintext password A -> creates external key file & session
+            srv1, cleanup1 = self._make_server(db_path=db_path, password=plain_a, state_path=state_path)
+            self.assertTrue(key_path.is_file())
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(key_path.stat().st_mode), 0o600)
             st1, h1, raw1 = self._request(
                 srv1,
                 "POST",
                 "/api/auth/login",
                 headers={"X-Requested-With": "fetch", "Origin": self._origin(srv1)},
-                body={"password": "password-A"},
+                body={"password": plain_a},
             )
             self.assertEqual(st1, 200, raw1)
             cookie_a = _extract_cookie_pair(h1["set-cookie"])
+
+            # Verify cred_version stored in SQLite is NOT an unsalted SHA-256 of plaintext password
+            with sqlite3.connect(db_path) as conn:
+                stored_versions = [row[0] for row in conn.execute("SELECT cred_version FROM web_sessions").fetchall()]
+            self.assertEqual(len(stored_versions), 1)
+            stored_ver = stored_versions[0]
+            self.assertEqual(len(stored_ver), 32)
+            self.assertNotEqual(stored_ver, hashlib.sha256(plain_a.encode("utf-8")).hexdigest()[:32])
+            self.assertNotEqual(
+                stored_ver,
+                hashlib.sha256(f"cdt-web-cred-v1:{plain_a}".encode("utf-8")).hexdigest()[:32],
+            )
+            self.assertEqual(stored_ver, credential_version(plain_a, load_or_create_cred_key(key_path)))
             cleanup1()
 
-            # Restart with SAME password A -> session stays valid
-            srv2, cleanup2 = self._make_server(db_path=db_path, password=pw_a)
+            # Restart with SAME key file + SAME password A -> session stays valid
+            srv2, cleanup2 = self._make_server(db_path=db_path, password=plain_a, state_path=state_path)
             st2, _, raw2 = self._request(srv2, "GET", "/api/auth/me", headers={"Cookie": cookie_a})
             self.assertEqual(st2, 200)
             self.assertTrue(json.loads(raw2.decode("utf-8"))["authenticated"])
@@ -771,27 +840,53 @@ class WebUIAuthHTTPTests(unittest.TestCase):
             self.assertEqual(st2_status, 200)
             cleanup2()
 
-            # Restart with rotated password B -> old session is immediately 401 invalid
-            srv3, cleanup3 = self._make_server(db_path=db_path, password=pw_b)
+            # Deleting the external key file + restarting with SAME password A -> old session invalidated
+            key_path.unlink()
+            srv_key_rot, cleanup_key_rot = self._make_server(
+                db_path=db_path, password=plain_a, state_path=state_path
+            )
+            self.assertTrue(key_path.is_file())
+            st_kr_status, _, _ = self._request(srv_key_rot, "GET", "/api/status", headers={"Cookie": cookie_a})
+            self.assertEqual(st_kr_status, 401)
+            # Re-login under the new key so we can also test password rotation below
+            st_kr_login, h_kr_login, raw_kr_login = self._request(
+                srv_key_rot,
+                "POST",
+                "/api/auth/login",
+                headers={"X-Requested-With": "fetch", "Origin": self._origin(srv_key_rot)},
+                body={"password": plain_a},
+            )
+            self.assertEqual(st_kr_login, 200, raw_kr_login)
+            cookie_a2 = _extract_cookie_pair(h_kr_login["set-cookie"])
+            cleanup_key_rot()
+
+            # Restart with SAME key file + rotated password B -> old session is immediately 401 invalid
+            srv3, cleanup3 = self._make_server(db_path=db_path, password=pw_b, state_path=state_path)
             self.addCleanup(cleanup3)
-            st3_status, _, _ = self._request(srv3, "GET", "/api/status", headers={"Cookie": cookie_a})
+            st3_status, _, _ = self._request(srv3, "GET", "/api/status", headers={"Cookie": cookie_a2})
             self.assertEqual(st3_status, 401)
-            st3_me, _, raw3_me = self._request(srv3, "GET", "/api/auth/me", headers={"Cookie": cookie_a})
+            st3_me, _, raw3_me = self._request(srv3, "GET", "/api/auth/me", headers={"Cookie": cookie_a2})
             self.assertEqual(st3_me, 200)
             self.assertFalse(json.loads(raw3_me.decode("utf-8"))["authenticated"])
 
-            # Unit-level check: SessionManager rejects mismatched cred_version even if injected directly
+            # Unit-level check: SessionManager rejects mismatched cred_version (password or key change)
             store = m.StateStore(str(Path(d) / "mgr.db"))
             self.addCleanup(store.close)
-            mgr_a = SessionManager(store, ttl_hours=1, cred_version=credential_version("pass-A"))
+            key_x = b"x" * 32
+            key_y = b"y" * 32
+            mgr_a = SessionManager(store, ttl_hours=1, cred_version=credential_version("pass-A", key_x))
             tok = mgr_a.create_session(ip="127.0.0.1", ua="unittest")
             self.assertIsNotNone(mgr_a.verify_session(tok))
 
-            mgr_a_restarted = SessionManager(store, ttl_hours=1, cred_version=credential_version("pass-A"))
+            mgr_a_restarted = SessionManager(store, ttl_hours=1, cred_version=credential_version("pass-A", key_x))
             self.assertIsNotNone(mgr_a_restarted.verify_session(tok))
 
-            mgr_b = SessionManager(store, ttl_hours=1, cred_version=credential_version("pass-B"))
-            self.assertIsNone(mgr_b.verify_session(tok))
+            mgr_key_rotated = SessionManager(store, ttl_hours=1, cred_version=credential_version("pass-A", key_y))
+            self.assertIsNone(mgr_key_rotated.verify_session(tok))
+
+            tok2 = mgr_key_rotated.create_session(ip="127.0.0.1", ua="unittest")
+            mgr_b = SessionManager(store, ttl_hours=1, cred_version=credential_version("pass-B", key_y))
+            self.assertIsNone(mgr_b.verify_session(tok2))
 
     def test_pre_scrypt_reservation_bounds_concurrency_and_blocks_burst_bypass(self):
         # 1. Unit check on LoginRateLimiter.reserve / finish

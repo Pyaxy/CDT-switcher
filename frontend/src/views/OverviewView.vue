@@ -86,14 +86,27 @@ const summary = computed(() => {
     (acc, a) => acc + (a.traffic_threshold_gb || 0),
     0
   )
+  const billingEnabled = Boolean(authMe.value?.billing_enabled)
   const billingAmounts = s.accounts
-    .map((a) => a.billing?.amount)
-    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    .filter((a) => {
+      const amount = a.billing?.amount
+      const currency = (a.billing?.currency || 'USD').toUpperCase()
+      return (
+        typeof amount === 'number' &&
+        Number.isFinite(amount) &&
+        currency === 'USD'
+      )
+    })
+    .map((a) => a.billing!.amount as number)
+  const billingSampledAccounts = billingEnabled ? billingAmounts.length : 0
+  const billingMissingAccounts = billingEnabled
+    ? Math.max(0, totalAccounts - billingSampledAccounts)
+    : 0
+  const billingIncomplete = billingEnabled && billingMissingAccounts > 0
   const totalBilling =
-    billingAmounts.length > 0
+    billingEnabled && billingSampledAccounts > 0
       ? billingAmounts.reduce((acc, v) => acc + v, 0)
       : null
-  const billingEnabled = Boolean(authMe.value?.billing_enabled)
   const billingGuardEnabled = Boolean(
     authMe.value?.billing_guard_enabled ??
       s.accounts.some(
@@ -110,6 +123,9 @@ const summary = computed(() => {
     traffic_missing_accounts: missingAccounts,
     traffic_incomplete: missingAccounts > 0,
     total_billing_usd: totalBilling,
+    billing_sampled_accounts: billingSampledAccounts,
+    billing_missing_accounts: billingMissingAccounts,
+    billing_incomplete: billingIncomplete,
     billing_enabled: billingEnabled,
     billing_guard_enabled: billingGuardEnabled,
     has_stopped_km: hasStoppedKm,
@@ -162,6 +178,58 @@ const isBillingGuardEnabled = computed(() =>
   Boolean(
     summary.value?.billing_guard_enabled ?? authMe.value?.billing_guard_enabled
   )
+)
+
+const billingTotalAccounts = computed(
+  () => summary.value?.total_accounts ?? status.value?.accounts.length ?? 0
+)
+
+const billingSampledCount = computed(() => {
+  if (typeof summary.value?.billing_sampled_accounts === 'number') {
+    return summary.value.billing_sampled_accounts
+  }
+  if (!isBillingEnabled.value) return 0
+  return (status.value?.accounts ?? []).filter((a) => {
+    const amount = a.billing?.amount
+    const currency = (a.billing?.currency || 'USD').toUpperCase()
+    return (
+      typeof amount === 'number' &&
+      Number.isFinite(amount) &&
+      currency === 'USD'
+    )
+  }).length
+})
+
+const billingMissingCount = computed(() => {
+  if (typeof summary.value?.billing_missing_accounts === 'number') {
+    return summary.value.billing_missing_accounts
+  }
+  if (!isBillingEnabled.value) return 0
+  return Math.max(0, billingTotalAccounts.value - billingSampledCount.value)
+})
+
+const isBillingPending = computed(
+  () =>
+    isBillingEnabled.value &&
+    (billingSampledCount.value === 0 ||
+      summary.value?.total_billing_usd === null ||
+      summary.value?.total_billing_usd === undefined)
+)
+
+const isBillingIncomplete = computed(() => {
+  if (!isBillingEnabled.value) return false
+  if (typeof summary.value?.billing_incomplete === 'boolean') {
+    return summary.value.billing_incomplete
+  }
+  return billingMissingCount.value > 0
+})
+
+const isBillingPartial = computed(
+  () =>
+    isBillingEnabled.value &&
+    !isBillingPending.value &&
+    isBillingIncomplete.value &&
+    billingSampledCount.value > 0
 )
 
 const recentEvents = computed(() => (status.value?.events || []).slice(0, 5))
@@ -423,26 +491,61 @@ async function onRefreshBilling() {
         <!-- KPI 4: Monthly Total Billing (or Runtime Pool if billing off) -->
         <div class="rounded-xl border border-slate-200/80 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
           <template v-if="isBillingEnabled">
-            <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
-              <span>本月汇总账单</span>
-              <span class="font-mono text-[11px] text-slate-400">USD</span>
+            <div class="flex items-center justify-between gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
+              <div class="flex min-w-0 items-center gap-1.5">
+                <span class="truncate">{{ isBillingPartial ? '本月账单小计' : '本月汇总账单' }}</span>
+                <span
+                  v-if="isBillingPartial"
+                  class="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-500/15 dark:text-amber-300"
+                >
+                  部分小计
+                </span>
+              </div>
+              <span class="shrink-0 font-mono text-[11px] text-slate-400">USD</span>
             </div>
-            <div class="mt-2 font-mono text-lg font-bold text-slate-900 tabular-nums dark:text-white">
-              {{ formatUsd(summary?.total_billing_usd) }}
-            </div>
-            <div class="mt-3 flex items-center justify-between text-xs">
+            <div class="mt-2 tabular-nums">
               <span
-                v-if="isBillingGuardEnabled"
-                class="font-medium text-emerald-600 dark:text-emerald-400"
+                v-if="isBillingPending"
+                class="text-base font-bold text-amber-600 dark:text-amber-400"
               >
-                账单护栏监控 · 已启用
+                本月待查询
               </span>
               <span
                 v-else
-                class="text-slate-500 dark:text-slate-400"
+                class="font-mono text-lg font-bold text-slate-900 dark:text-white"
               >
-                账单查询 · 仅展示（未设阈值）
+                {{ formatUsd(summary?.total_billing_usd) }}
               </span>
+            </div>
+            <div :class="isBillingPartial || isBillingPending ? 'mt-2 space-y-1 text-xs' : 'mt-3 text-xs'">
+              <div
+                v-if="isBillingPartial"
+                class="flex items-center gap-1 text-[11px] font-medium text-amber-700 tabular-nums dark:text-amber-300"
+              >
+                <Icon name="alert" :size="12" class="shrink-0" />
+                <span>已查 {{ billingSampledCount }}/{{ billingTotalAccounts }} 节点（缺 {{ billingMissingCount }} 个）</span>
+              </div>
+              <div
+                v-else-if="isBillingPending"
+                class="flex items-center gap-1 text-[11px] font-medium text-amber-700 tabular-nums dark:text-amber-300"
+              >
+                <Icon name="alert" :size="12" class="shrink-0" />
+                <span>已查 0/{{ billingTotalAccounts }} 节点</span>
+              </div>
+              <div class="flex items-center justify-between">
+                <span
+                  v-if="isBillingGuardEnabled"
+                  class="font-medium text-emerald-600 dark:text-emerald-400"
+                >
+                  账单护栏监控 · 已启用
+                </span>
+                <span
+                  v-else
+                  class="text-slate-500 dark:text-slate-400"
+                >
+                  账单查询 · 仅展示（未设阈值）
+                </span>
+              </div>
             </div>
           </template>
           <template v-else>
