@@ -70,17 +70,35 @@ const summary = computed(() => {
   const eligibleAccounts = s.accounts.filter(
     (a) => a.eligibility_reasons.length === 0
   ).length
-  const totalTraffic = s.accounts.reduce(
-    (acc, a) => acc + (a.traffic_gb ?? 0),
-    0
+  const currentMonthAccounts = s.accounts.filter(
+    (a) =>
+      a.traffic_gb !== null &&
+      a.traffic_gb !== undefined &&
+      a.traffic_current_month !== false
   )
+  const sampledAccounts = currentMonthAccounts.length
+  const missingAccounts = Math.max(0, totalAccounts - sampledAccounts)
+  const totalTraffic =
+    sampledAccounts > 0
+      ? currentMonthAccounts.reduce((acc, a) => acc + (a.traffic_gb ?? 0), 0)
+      : null
   const totalThreshold = s.accounts.reduce(
     (acc, a) => acc + (a.traffic_threshold_gb || 0),
     0
   )
-  const totalBilling = s.accounts.reduce(
-    (acc, a) => acc + (a.billing?.amount ?? 0),
-    0
+  const billingAmounts = s.accounts
+    .map((a) => a.billing?.amount)
+    .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+  const totalBilling =
+    billingAmounts.length > 0
+      ? billingAmounts.reduce((acc, v) => acc + v, 0)
+      : null
+  const billingEnabled = Boolean(authMe.value?.billing_enabled)
+  const billingGuardEnabled = Boolean(
+    authMe.value?.billing_guard_enabled ??
+      s.accounts.some(
+        (a) => a.billing?.threshold_usd !== null && a.billing?.threshold_usd !== undefined
+      )
   )
   const hasStoppedKm = s.accounts.some((a) => a.status === 'STOPPED_KM')
   return {
@@ -88,7 +106,12 @@ const summary = computed(() => {
     eligible_accounts: eligibleAccounts,
     total_traffic_gb: totalTraffic,
     total_traffic_threshold_gb: totalThreshold,
+    traffic_sampled_accounts: sampledAccounts,
+    traffic_missing_accounts: missingAccounts,
+    traffic_incomplete: missingAccounts > 0,
     total_billing_usd: totalBilling,
+    billing_enabled: billingEnabled,
+    billing_guard_enabled: billingGuardEnabled,
     has_stopped_km: hasStoppedKm,
   }
 })
@@ -109,6 +132,35 @@ const poolTrafficPct = computed(() =>
   clampPct(
     summary.value?.total_traffic_gb,
     summary.value?.total_traffic_threshold_gb
+  )
+)
+
+const isTrafficPending = computed(
+  () =>
+    summary.value?.traffic_sampled_accounts === 0 ||
+    summary.value?.total_traffic_gb === null ||
+    summary.value?.total_traffic_gb === undefined
+)
+
+const isTrafficIncomplete = computed(() =>
+  Boolean(summary.value?.traffic_incomplete)
+)
+
+const trafficSampledCount = computed(
+  () => summary.value?.traffic_sampled_accounts ?? 0
+)
+
+const trafficTotalAccounts = computed(
+  () => summary.value?.total_accounts ?? status.value?.accounts.length ?? 0
+)
+
+const isBillingEnabled = computed(() =>
+  Boolean(summary.value?.billing_enabled ?? authMe.value?.billing_enabled)
+)
+
+const isBillingGuardEnabled = computed(() =>
+  Boolean(
+    summary.value?.billing_guard_enabled ?? authMe.value?.billing_guard_enabled
   )
 )
 
@@ -332,29 +384,45 @@ async function onRefreshBilling() {
           <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
             <span>节点池本月总流量</span>
             <span class="font-mono text-[11px] font-semibold text-slate-700 tabular-nums dark:text-slate-300">
-              {{ poolTrafficPct.toFixed(1) }}%
+              {{ isTrafficPending ? '—' : `${poolTrafficPct.toFixed(1)}%` }}
             </span>
           </div>
           <div class="mt-2 flex items-baseline gap-1.5 tabular-nums">
-            <span class="font-mono text-lg font-bold text-slate-900 dark:text-white">
+            <span
+              v-if="isTrafficPending"
+              class="text-base font-bold text-amber-600 dark:text-amber-400"
+            >
+              本月待采集
+            </span>
+            <span
+              v-else
+              class="font-mono text-lg font-bold text-slate-900 dark:text-white"
+            >
               {{ formatGb(summary?.total_traffic_gb, 2) }}
             </span>
             <span class="font-mono text-xs text-slate-400">
               / {{ formatGb(summary?.total_traffic_threshold_gb, 0) }}
             </span>
           </div>
-          <div class="mt-3 h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+          <div class="mt-2.5 h-2 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
             <div
               class="h-full rounded-full transition-all duration-500"
-              :class="progressBarTone(poolTrafficPct)"
-              :style="{ width: `${poolTrafficPct}%` }"
+              :class="isTrafficPending ? 'bg-slate-300 dark:bg-slate-700' : progressBarTone(poolTrafficPct)"
+              :style="{ width: `${isTrafficPending ? 0 : poolTrafficPct}%` }"
             />
+          </div>
+          <div
+            v-if="isTrafficIncomplete"
+            class="mt-1.5 flex items-center gap-1 text-[11px] font-medium text-amber-700 tabular-nums dark:text-amber-300"
+          >
+            <Icon name="alert" :size="12" class="shrink-0" />
+            <span>部分采样（已采 {{ trafficSampledCount }}/{{ trafficTotalAccounts }} 节点）</span>
           </div>
         </div>
 
         <!-- KPI 4: Monthly Total Billing (or Runtime Pool if billing off) -->
         <div class="rounded-xl border border-slate-200/80 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-          <template v-if="authMe?.billing_enabled">
+          <template v-if="isBillingEnabled">
             <div class="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
               <span>本月汇总账单</span>
               <span class="font-mono text-[11px] text-slate-400">USD</span>
@@ -362,9 +430,19 @@ async function onRefreshBilling() {
             <div class="mt-2 font-mono text-lg font-bold text-slate-900 tabular-nums dark:text-white">
               {{ formatUsd(summary?.total_billing_usd) }}
             </div>
-            <div class="mt-3 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>账单护栏监控</span>
-              <span class="text-emerald-600 dark:text-emerald-400">已启用</span>
+            <div class="mt-3 flex items-center justify-between text-xs">
+              <span
+                v-if="isBillingGuardEnabled"
+                class="font-medium text-emerald-600 dark:text-emerald-400"
+              >
+                账单护栏监控 · 已启用
+              </span>
+              <span
+                v-else
+                class="text-slate-500 dark:text-slate-400"
+              >
+                账单查询 · 仅展示（未设阈值）
+              </span>
             </div>
           </template>
           <template v-else>
@@ -517,7 +595,15 @@ async function onRefreshBilling() {
                   </span>
                 </div>
                 <div class="mt-1 flex flex-wrap items-center gap-3 text-xs text-slate-500 tabular-nums dark:text-slate-400">
-                  <span>流量 {{ formatGb(ac.traffic_gb, 1) }} / {{ formatGb(ac.traffic_threshold_gb, 0) }}</span>
+                  <span class="inline-flex items-center gap-1">
+                    <span>流量 {{ formatGb(ac.traffic_gb, 1) }} / {{ formatGb(ac.traffic_threshold_gb, 0) }}</span>
+                    <span
+                      v-if="ac.traffic_gb != null && ac.traffic_current_month === false"
+                      class="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-500/15 dark:text-amber-300"
+                    >
+                      上月旧采样
+                    </span>
+                  </span>
                   <span>时长 {{ formatHours(ac.runtime_hours) }} / {{ formatHours(ac.runtime_limit_hours) }}</span>
                   <span v-if="ac.billing?.amount !== null && ac.billing?.amount !== undefined">
                     账单 {{ formatUsd(ac.billing.amount, ac.billing.currency || 'USD') }}
@@ -529,13 +615,21 @@ async function onRefreshBilling() {
                 <div class="mb-1 flex justify-between text-[11px] tabular-nums">
                   <span class="text-slate-400">CDT</span>
                   <span class="font-mono font-medium text-slate-700 dark:text-slate-300">
-                    {{ clampPct(ac.traffic_gb, ac.traffic_threshold_gb).toFixed(0) }}%
+                    {{
+                      ac.traffic_gb != null && ac.traffic_current_month === false
+                        ? '上月'
+                        : `${clampPct(ac.traffic_gb, ac.traffic_threshold_gb).toFixed(0)}%`
+                    }}
                   </span>
                 </div>
                 <div class="h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
                   <div
                     class="h-full rounded-full"
-                    :class="progressBarTone(clampPct(ac.traffic_gb, ac.traffic_threshold_gb), ac.traffic_stale)"
+                    :class="
+                      ac.traffic_gb != null && ac.traffic_current_month === false
+                        ? 'bg-amber-400/75'
+                        : progressBarTone(clampPct(ac.traffic_gb, ac.traffic_threshold_gb), ac.traffic_stale)
+                    "
                     :style="{ width: `${clampPct(ac.traffic_gb, ac.traffic_threshold_gb)}%` }"
                   />
                 </div>

@@ -77,6 +77,8 @@ function goPage(page: number) {
 // --- Tab 2: Live Logs ---
 const logs = ref<LogEntry[]>([])
 const latestSeq = ref(0)
+const logStreamId = ref<string | null>(null)
+const logResetNotice = ref(false)
 const logLevel = ref<'ALL' | 'INFO' | 'WARNING' | 'ERROR'>('ALL')
 const logQuery = ref('')
 const logAutoScroll = ref(true)
@@ -84,56 +86,121 @@ const logLoading = ref(false)
 const logError = ref<string | null>(null)
 const logContainer = ref<HTMLElement | null>(null)
 
+let disposed = false
+let pollGen = 0
+let logAbortController: AbortController | null = null
 let logPollTimer: number | null = null
 let logQueryDebounce: number | null = null
 const MAX_LOCAL_LOGS = 1500
 
 function stopLogPolling() {
+  pollGen += 1
   if (logPollTimer !== null) {
     window.clearTimeout(logPollTimer)
     logPollTimer = null
   }
+  if (logAbortController !== null) {
+    logAbortController.abort()
+    logAbortController = null
+  }
 }
 
-function scheduleLogPoll() {
-  stopLogPolling()
-  if (subTab.value !== 'logs') return
+function scheduleLogPoll(gen: number) {
+  if (logPollTimer !== null) {
+    window.clearTimeout(logPollTimer)
+    logPollTimer = null
+  }
+  if (disposed || subTab.value !== 'logs' || gen !== pollGen) return
   if (typeof document !== 'undefined' && document.hidden) return
   logPollTimer = window.setTimeout(() => {
+    logPollTimer = null
+    if (disposed || subTab.value !== 'logs' || gen !== pollGen) return
     void fetchLogs(false)
   }, 3000)
 }
 
 async function fetchLogs(reset = false) {
+  if (disposed || subTab.value !== 'logs') return
+  stopLogPolling()
+  const gen = pollGen
+  const controller = new AbortController()
+  logAbortController = controller
+
   if (reset) {
     logs.value = []
     latestSeq.value = 0
+    logStreamId.value = null
+    logResetNotice.value = false
     logLoading.value = true
   }
+  const prevStreamId = logStreamId.value
   try {
-    const res = await api.getLogs({
-      after_seq: reset ? 0 : latestSeq.value,
-      level: logLevel.value,
-      q: logQuery.value.trim(),
-    })
+    const res = await api.getLogs(
+      {
+        after_seq: reset ? 0 : latestSeq.value,
+        level: logLevel.value,
+        q: logQuery.value.trim(),
+        stream_id: !reset && prevStreamId ? prevStreamId : undefined,
+      },
+      { signal: controller.signal }
+    )
+    if (disposed || subTab.value !== 'logs' || gen !== pollGen) return
+
     logError.value = null
-    if (res.items && res.items.length > 0) {
-      logs.value = [...logs.value, ...res.items].slice(-MAX_LOCAL_LOGS)
+    const incomingStreamId = res.stream_id || null
+    const streamChanged = Boolean(
+      !reset && incomingStreamId && prevStreamId && incomingStreamId !== prevStreamId
+    )
+    const serverReset = Boolean(!reset && (res.reset || streamChanged))
+
+    if (serverReset) {
+      logs.value = (res.items || []).slice(-MAX_LOCAL_LOGS)
+      latestSeq.value = typeof res.latest_seq === 'number' ? res.latest_seq : 0
+      logStreamId.value = incomingStreamId
+      logResetNotice.value = true
+      toast.info('检测到服务重启，日志游标已重置')
       if (logAutoScroll.value) {
         await nextTick()
-        if (logContainer.value) {
+        if (!disposed && subTab.value === 'logs' && gen === pollGen && logContainer.value) {
           logContainer.value.scrollTop = logContainer.value.scrollHeight
         }
       }
-    }
-    if (typeof res.latest_seq === 'number' && res.latest_seq > latestSeq.value) {
-      latestSeq.value = res.latest_seq
+    } else {
+      if (incomingStreamId) {
+        logStreamId.value = incomingStreamId
+      }
+      if (res.items && res.items.length > 0) {
+        logs.value = [...logs.value, ...res.items].slice(-MAX_LOCAL_LOGS)
+        if (logAutoScroll.value) {
+          await nextTick()
+          if (!disposed && subTab.value === 'logs' && gen === pollGen && logContainer.value) {
+            logContainer.value.scrollTop = logContainer.value.scrollHeight
+          }
+        }
+      }
+      if (typeof res.latest_seq === 'number' && (reset || res.latest_seq > latestSeq.value)) {
+        latestSeq.value = res.latest_seq
+      }
     }
   } catch (err) {
+    if (
+      disposed ||
+      gen !== pollGen ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      return
+    }
     logError.value = err instanceof Error ? err.message : '拉取日志失败'
   } finally {
-    logLoading.value = false
-    scheduleLogPoll()
+    if (logAbortController === controller) {
+      logAbortController = null
+    }
+    if (!disposed && gen === pollGen) {
+      logLoading.value = false
+    }
+    if (!disposed && subTab.value === 'logs' && gen === pollGen) {
+      scheduleLogPoll(gen)
+    }
   }
 }
 
@@ -147,7 +214,10 @@ watch(logQuery, () => {
   if (subTab.value !== 'logs') return
   if (logQueryDebounce !== null) window.clearTimeout(logQueryDebounce)
   logQueryDebounce = window.setTimeout(() => {
-    void fetchLogs(true)
+    logQueryDebounce = null
+    if (!disposed && subTab.value === 'logs') {
+      void fetchLogs(true)
+    }
   }, 300)
 })
 
@@ -225,6 +295,10 @@ watch(outboxStatus, () => {
 // Tab transitions & visibility handling
 watch(subTab, (next) => {
   stopLogPolling()
+  if (logQueryDebounce !== null) {
+    window.clearTimeout(logQueryDebounce)
+    logQueryDebounce = null
+  }
   if (next === 'events') {
     void loadEvents()
   } else if (next === 'logs') {
@@ -235,6 +309,7 @@ watch(subTab, (next) => {
 })
 
 function onVisibilityChange() {
+  if (disposed) return
   if (document.hidden) {
     stopLogPolling()
   } else if (subTab.value === 'logs') {
@@ -248,9 +323,16 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  disposed = true
   stopLogPolling()
-  if (searchDebounce !== null) window.clearTimeout(searchDebounce)
-  if (logQueryDebounce !== null) window.clearTimeout(logQueryDebounce)
+  if (searchDebounce !== null) {
+    window.clearTimeout(searchDebounce)
+    searchDebounce = null
+  }
+  if (logQueryDebounce !== null) {
+    window.clearTimeout(logQueryDebounce)
+    logQueryDebounce = null
+  }
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 
@@ -489,6 +571,20 @@ function outboxBadgeClass(status: string): string {
       </div>
 
       <div
+        v-if="logResetNotice"
+        class="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200"
+      >
+        <span>检测到服务重启，日志游标已重置</span>
+        <button
+          type="button"
+          class="rounded px-1.5 py-0.5 text-[11px] font-medium text-amber-700 hover:bg-amber-100 dark:text-amber-300 dark:hover:bg-amber-500/20"
+          @click="logResetNotice = false"
+        >
+          知道了
+        </button>
+      </div>
+
+      <div
         v-if="logError"
         class="border-b border-rose-200 bg-rose-50 px-4 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-200"
       >
@@ -507,7 +603,7 @@ function outboxBadgeClass(status: string): string {
         </div>
         <div
           v-for="entry in logs"
-          :key="entry.seq"
+          :key="`${logStreamId ?? 's'}-${entry.seq}`"
           class="flex gap-2 border-b border-slate-900/80 py-0.5 hover:bg-slate-900/70"
         >
           <span class="shrink-0 text-slate-500 tabular-nums">{{ formatDateTime(entry.ts) }}</span>

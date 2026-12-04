@@ -54,6 +54,7 @@ async function request<T>(
     method?: 'GET' | 'POST'
     body?: unknown
     skipUnauthorizedRedirect?: boolean
+    signal?: AbortSignal
   } = {}
 ): Promise<T> {
   const method = options.method ?? 'GET'
@@ -74,8 +75,12 @@ async function request<T>(
       credentials: 'same-origin',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: options.signal,
     })
-  } catch {
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw err
+    }
     throw new ApiError('无法连接到后端服务，请检查网络或服务状态', 0, {
       code: 'network_error',
     })
@@ -153,12 +158,18 @@ export const api = {
     return request<EventsPageResponse>(`/api/events?${qs.toString()}`)
   },
 
-  getLogs(params: { after_seq?: number; level?: string; q?: string }) {
+  getLogs(
+    params: { after_seq?: number; level?: string; q?: string; stream_id?: string },
+    options?: { signal?: AbortSignal }
+  ) {
     const qs = new URLSearchParams()
     if (params.after_seq !== undefined) qs.set('after_seq', String(params.after_seq))
     if (params.level && params.level !== 'ALL') qs.set('level', params.level)
     if (params.q) qs.set('q', params.q)
-    return request<LogsResponse>(`/api/logs?${qs.toString()}`)
+    if (params.stream_id) qs.set('stream_id', params.stream_id)
+    return request<LogsResponse>(`/api/logs?${qs.toString()}`, {
+      signal: options?.signal,
+    })
   },
 
   getTelegramOutbox(params: { status?: string; limit?: number } = {}) {

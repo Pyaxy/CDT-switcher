@@ -1,4 +1,4 @@
-"""Tests for first-class optional Telegram mode (config, TGClient, app lifecycle, and 90% traffic warning)."""
+"""Tests for first-class optional Telegram mode (config, TGClient, app lifecycle, and 85% traffic warning)."""
 
 from __future__ import annotations
 
@@ -136,7 +136,7 @@ class OptionalTelegramClientAndAppTests(unittest.TestCase):
             reg_mock.assert_not_called()
             poll_mock.assert_not_called()
 
-    def test_traffic_90_percent_warning_deduplicates_in_sqlite_without_telegram(self):
+    def test_traffic_85_percent_warning_deduplicates_in_sqlite_without_telegram(self):
         from datetime import datetime as real_datetime
 
         with tempfile.TemporaryDirectory() as d:
@@ -163,16 +163,21 @@ class OptionalTelegramClientAndAppTests(unittest.TestCase):
             ), patch.object(
                 clock, "now_iso", side_effect=lambda: month_now[0].replace(tzinfo=None).isoformat(timespec="seconds")
             ), patch("cdt_switcher.storage.datetime", fake_dt):
-                # First run: ~90% of 188 GiB (170.0 GiB) -> logs ONE 流量预警 event, no TG outbox
+                # Below 85% of 188 GiB (159.8 GiB) -> no warning; at >= 85% (160.0 GiB) -> ONE 流量预警 event
                 r1, cloud1, store1, tg1 = _make_rotator()
                 try:
-                    cloud1["A"].traffic_gb = 170.0
+                    self.assertAlmostEqual(m.Rotator.TRAFFIC_WARNING_FRACTION, 0.85)
+                    cloud1["A"].traffic_gb = 159.0
+                    r1.traffic_job()
+                    self.assertEqual([e for e in store1.recent_events(20) if e[1] == "流量预警"], [])
+
+                    cloud1["A"].traffic_gb = 160.0
                     r1.traffic_job()
                     r1.traffic_job()
                     events = store1.recent_events(20)
                     warn_events = [e for e in events if e[1] == "流量预警"]
                     self.assertEqual(len(warn_events), 1)
-                    self.assertIn("170.0 / 188.0 GiB", warn_events[0][2])
+                    self.assertIn("160.0 / 188.0 GiB（85%）", warn_events[0][2])
                     self.assertFalse(store1.has_pending_tg_outbox())
                 finally:
                     tg1.stop()
@@ -198,6 +203,54 @@ class OptionalTelegramClientAndAppTests(unittest.TestCase):
                 finally:
                     tg2.stop()
                     store2.close()
+
+    def test_traffic_warning_dedup_rolls_back_atomically_on_event_insert_failure(self):
+        with tempfile.TemporaryDirectory() as d:
+            db_path = str(Path(d) / "atomic_warn.db")
+            rotator, cloud, old_store, state, _ = make_world()
+            old_store.close()
+            store = m.StateStore(db_path)
+            self.addCleanup(store.close)
+            rotator.store = store
+            rotator.cfg.tg = m.TGCfg(bot_token="", chat_ids=[], enabled=False)
+            tg = m.TGClient(rotator.cfg.tg, store=store)
+            self.addCleanup(tg.stop)
+            rotator.tg = tg
+            state.save({"global_state": m.GS_STEADY, "duty_account": "A"})
+            cloud["A"].status = "Running"
+            cloud["A"].traffic_gb = 160.0  # >= 85% of 188.0 GiB (159.8 GiB)
+
+            # Inject a SQLite failure specifically when inserting the 流量预警 row into events
+            store._conn.execute(
+                "CREATE TRIGGER fail_warning_event "
+                "BEFORE INSERT ON events "
+                "WHEN NEW.kind = '流量预警' "
+                "BEGIN "
+                "  SELECT RAISE(ABORT, 'simulated events insert failure'); "
+                "END;"
+            )
+            store._conn.commit()
+
+            with self.assertLogs("cdt_switcher", level="WARNING"):
+                rotator.traffic_job()
+
+            # Both events and traffic_warning_alerts MUST have rolled back
+            self.assertEqual([e for e in store.recent_events(20) if e[1] == "流量预警"], [])
+            dedup_rows = store._conn.execute("SELECT account, month FROM traffic_warning_alerts").fetchall()
+            self.assertEqual(dedup_rows, [])
+
+            # Remove fault -> next cycle retries and succeeds exactly once
+            store._conn.execute("DROP TRIGGER fail_warning_event")
+            store._conn.commit()
+
+            rotator.traffic_job()
+            rotator.traffic_job()
+
+            warn_events = [e for e in store.recent_events(20) if e[1] == "流量预警"]
+            self.assertEqual(len(warn_events), 1)
+            self.assertIn("160.0 / 188.0 GiB（85%）", warn_events[0][2])
+            dedup_rows = store._conn.execute("SELECT account, month FROM traffic_warning_alerts").fetchall()
+            self.assertEqual(dedup_rows, [("A", m.current_month())])
 
 
 if __name__ == "__main__":

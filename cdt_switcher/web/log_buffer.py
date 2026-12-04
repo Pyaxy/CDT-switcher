@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import secrets as _secrets
 import threading
 from collections import deque
 from collections.abc import Iterable
@@ -27,8 +28,13 @@ class LogRingBuffer(logging.Handler):
         self._buf: deque[dict[str, Any]] = deque(maxlen=max(1, int(maxlen)))
         self._buf_lock = threading.Lock()
         self._seq: int = 0
+        self._stream_id: str = _secrets.token_hex(8)
         self._secrets: list[str] = self._normalize_secrets(secrets)
         self.setFormatter(logging.Formatter("%(message)s"))
+
+    @property
+    def stream_id(self) -> str:
+        return self._stream_id
 
     @staticmethod
     def _normalize_secrets(secrets: Iterable[str]) -> list[str]:
@@ -69,6 +75,7 @@ class LogRingBuffer(logging.Handler):
         level: str = "",
         q: str = "",
         limit: int = 200,
+        stream_id: str = "",
     ) -> dict[str, Any]:
         safe_after = max(0, int(after_seq))
         safe_limit = max(1, min(1000, int(limit)))
@@ -76,14 +83,22 @@ class LogRingBuffer(logging.Handler):
         if want_level == "ALL":
             want_level = ""
         needle = str(q or "").strip().lower()
+        req_stream_id = str(stream_id or "").strip()
 
         with self._buf_lock:
             snapshot = list(self._buf)
             current_seq = self._seq
+            cur_stream_id = self._stream_id
+
+        reset = bool(
+            (req_stream_id and req_stream_id != cur_stream_id)
+            or (safe_after > current_seq)
+        )
+        effective_after = 0 if reset else safe_after
 
         matched: list[dict[str, Any]] = []
         for entry in snapshot:
-            if entry["seq"] <= safe_after:
+            if entry["seq"] <= effective_after:
                 continue
             if want_level:
                 entry_level = entry["level"].upper()
@@ -100,7 +115,7 @@ class LogRingBuffer(logging.Handler):
                     continue
             matched.append(dict(entry))
 
-        if safe_after > 0:
+        if effective_after > 0:
             if len(matched) > safe_limit:
                 items = matched[:safe_limit]
                 latest_seq = items[-1]["seq"]
@@ -112,6 +127,8 @@ class LogRingBuffer(logging.Handler):
             latest_seq = current_seq
 
         return {
+            "stream_id": cur_stream_id,
+            "reset": reset,
             "items": items,
             "latest_seq": latest_seq,
         }

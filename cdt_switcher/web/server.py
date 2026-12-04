@@ -25,6 +25,7 @@ from .auth import (
     build_clear_session_cookie,
     build_session_cookie,
     check_csrf,
+    credential_version,
     extract_client_ip,
     is_allowed_host,
     is_https_request,
@@ -242,8 +243,14 @@ class WebUIContext:
         if self.managed_by_systemd is None:
             self.managed_by_systemd = _detect_systemd()
         if self.session_manager is None and self.store is not None:
-            ttl_hours = int(getattr(getattr(self.cfg, "web_ui", None), "session_ttl_hours", 168) or 168)
-            self.session_manager = SessionManager(self.store, ttl_hours=ttl_hours)
+            web_ui_cfg = getattr(self.cfg, "web_ui", None)
+            ttl_hours = int(getattr(web_ui_cfg, "session_ttl_hours", 168) or 168)
+            configured_pw = str(getattr(web_ui_cfg, "password", "") or "")
+            self.session_manager = SessionManager(
+                self.store,
+                ttl_hours=ttl_hours,
+                cred_version=credential_version(configured_pw),
+            )
         if self.rate_limiter is None:
             self.rate_limiter = LoginRateLimiter()
         if self.html_bundle is None:
@@ -527,6 +534,10 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                 tg_cfg = getattr(ctx.cfg, "tg", None)
                 billing_cfg = getattr(ctx.cfg, "billing", None)
                 rt_cfg = getattr(ctx.cfg, "realtime_traffic", None)
+                billing_enabled = bool(billing_cfg is not None and getattr(billing_cfg, "enabled", False))
+                billing_guard_enabled = bool(
+                    billing_enabled and getattr(billing_cfg, "threshold_usd", None) is not None
+                )
                 self._send_json(
                     200,
                     {
@@ -535,7 +546,8 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                         "read_only": bool(web_cfg.read_only),
                         "version": ctx.version,
                         "telegram_enabled": bool(tg_cfg is not None and getattr(tg_cfg, "enabled", False)),
-                        "billing_enabled": bool(billing_cfg is not None and getattr(billing_cfg, "enabled", False)),
+                        "billing_enabled": billing_enabled,
+                        "billing_guard_enabled": billing_guard_enabled,
                         "realtime_traffic_enabled": bool(rt_cfg is not None and getattr(rt_cfg, "enabled", False)),
                         "managed_by_systemd": bool(ctx.managed_by_systemd),
                     },
@@ -638,14 +650,16 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                     return
                 level = (query.get("level") or [""])[0]
                 q = (query.get("q") or [""])[0]
+                stream_id = (query.get("stream_id") or [""])[0]
                 if ctx.log_buffer is None:
-                    payload = {"items": [], "latest_seq": 0}
+                    payload = {"stream_id": "", "reset": False, "items": [], "latest_seq": 0}
                 else:
                     payload = ctx.log_buffer.query(
                         after_seq=after_seq,
                         level=level,
                         q=q,
                         limit=limit,
+                        stream_id=stream_id,
                     )
                 self._send_json(200, payload, head_only=head_only)
                 return
@@ -826,9 +840,29 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
-            if not verify_password(password, web_cfg.password):
+            if ctx.rate_limiter is not None:
+                allowed, retry_after = ctx.rate_limiter.reserve(client_ip)
+                if not allowed:
+                    self._send_json(
+                        429,
+                        {
+                            "ok": False,
+                            "error": "rate_limited",
+                            "retry_after_sec": retry_after,
+                            "message": f"登录请求过于频繁，请在 {retry_after} 秒后重试",
+                        },
+                        extra_headers=(("Retry-After", str(retry_after)),),
+                    )
+                    return
+
+            ok = False
+            try:
+                ok = verify_password(password, web_cfg.password)
+            finally:
                 if ctx.rate_limiter is not None:
-                    ctx.rate_limiter.record_failure(client_ip)
+                    ctx.rate_limiter.finish(client_ip, success=ok)
+
+            if not ok:
                 LOGGER.warning("Web UI 登录失败 ip=%s", client_ip)
                 self._send_json(
                     401,
@@ -836,8 +870,6 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                 )
                 return
 
-            if ctx.rate_limiter is not None:
-                ctx.rate_limiter.record_success(client_ip)
             assert ctx.session_manager is not None
             token = ctx.session_manager.create_session(
                 ip=client_ip,

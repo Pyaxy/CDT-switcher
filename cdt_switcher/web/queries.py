@@ -150,9 +150,11 @@ def build_monthly_analytics(
             raw_bill = m_bl.get(acc)
             bill_val: Optional[float] = None
             if isinstance(raw_bill, Mapping):
-                bill_val = _to_finite_float(raw_bill.get("amount"))
-                if bill_val is None:
-                    bill_val = _to_finite_float(raw_bill.get("highwater"))
+                ccy = raw_bill.get("currency")
+                if ccy is None or str(ccy).upper() == "USD":
+                    bill_val = _to_finite_float(raw_bill.get("amount"))
+                    if bill_val is None:
+                        bill_val = _to_finite_float(raw_bill.get("highwater"))
             else:
                 bill_val = _to_finite_float(raw_bill)
             billing_usd = round(bill_val, 4) if bill_val is not None else None

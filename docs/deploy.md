@@ -103,7 +103,7 @@ nano config.yaml
 | `billing.enabled` | 否 | 布尔值，默认 `false`；开启账单命令和每日费用汇总。 |
 | `web_ui.enabled` | 否 | 布尔值，默认 `false`；开启 Web 管理台。 |
 | `web_ui.listen` | 否 | 默认 `"127.0.0.1:8788"`；默认仅允许回环地址，设为 `allow_remote: true` 后可绑定其他地址。 |
-| `web_ui.password` | 写操作/反代/远程监听时 | 登录密码（支持明文或 `scrypt$` 哈希）；支持 `WEB_UI_PASSWORD` 环境变量覆盖。 |
+| `web_ui.password` | 写操作/反代/远程监听时 | 登录密码（支持明文或 `scrypt$` 哈希）；支持 `WEB_UI_PASSWORD` 环境变量覆盖。开启 `trust_proxy: true` 时也必须配置非空密码；修改密码并重启后会自动使所有旧登录会话失效。 |
 | `web_ui.trust_proxy` / `trusted_hosts` | 否 | 本机反代暴露公网时设 `trust_proxy: true`，并在 `trusted_hosts` 中配置允许的域名白名单。 |
 | `web_ui.read_only` | 否 | 布尔值，默认 `false`；设为 `true` 时仅开放只读观测并屏蔽所有控制操作。 |
 | `thresholds` | 否 | 调度、探测、历史保留及状态路径参数。 |
@@ -135,7 +135,7 @@ thresholds:
 - **可选 Telegram 模式**：仅使用 Web 管理台管理节点时，可在 `config.yaml` 中设置 `telegram.enabled: false` 或直接省略 `telegram` 节，控制器不会启动 Telegram 轮询与发件箱工作线程；85% 流量预警仍按月去重并写入事件日志供 Web 管理台展示。
 - **账单查询**：按[账单指南](billing.md)增加只读权限并设置 `billing.enabled: true`。
 - **Web 管理台（`web_ui`）**：默认关闭（`web_ui.enabled: false`，默认监听 `127.0.0.1:8788`）。仓库已预构建单文件前端 `cdt_switcher/web/management.html`，部署控制机**无需安装 Node.js**。
-  - **生成密码哈希**：开启写操作（`read_only: false`）、配置 `trusted_hosts` 或开启 `allow_remote: true` 时必须配置密码（仅回环地址且 `read_only: true` 时允许免密）。推荐使用内置工具生成 `scrypt` 哈希填入 `web_ui.password`，或通过 systemd `Environment=WEB_UI_PASSWORD=...` 覆盖：
+  - **生成密码哈希**：开启写操作（`read_only: false`）、开启 `trust_proxy: true`、配置 `trusted_hosts` 或开启 `allow_remote: true` 时必须配置非空密码（免密模式仅限严格本地回环、未开启 `trust_proxy` / `trusted_hosts` / `allow_remote` 且 `read_only: true` 的场景）。修改 `web_ui.password`（或 `WEB_UI_PASSWORD`）并重启服务后，此前签发的所有登录会话会自动失效。推荐使用内置工具生成 `scrypt` 哈希填入 `web_ui.password`，或通过 systemd `Environment=WEB_UI_PASSWORD=...` 覆盖：
     ```bash
     runuser -u cdt-switcher -- .venv/bin/python -m cdt_switcher.web hash-password
     ```
@@ -161,7 +161,7 @@ thresholds:
         reverse_proxy 127.0.0.1:8788
     }
     ```
-  - **安全边界**：仅当 `trust_proxy: true` 且 TCP 来源为本机回环（`127.0.0.1` / `::1`）时才信任 `X-Forwarded-Proto` 和 `X-Forwarded-For`；HTTPS 反代下自动为会话 Cookie 添加 `Secure` 标记。内置 `Host` 白名单校验、写接口 CSRF 校验、按客户端 IP 的失败锁定（5 次锁定 10 分钟）与全局限流、严格 CSP 及敏感凭据脱敏。切勿在未配置 HTTPS 反代与强密码的情况下开启 `allow_remote: true` 直接暴露公网。
+  - **安全边界**：仅当 `trust_proxy: true` 且 TCP 来源为本机回环（`127.0.0.1` / `::1`）时才信任 `X-Forwarded-Proto` 和 `X-Forwarded-For`（且启用 `trust_proxy: true` 时强制要求配置非空密码）；HTTPS 反代下自动为会话 Cookie 添加 `Secure` 标记，修改 `web_ui.password` 重启后所有旧会话自动失效。内置 `Host` 白名单校验、写接口 CSRF 校验、按客户端 IP 的失败锁定（5 次锁定 10 分钟）与并发/全局限流、严格 CSP 及敏感凭据脱敏。切勿在未配置 HTTPS 反代与强密码的情况下开启 `allow_remote: true` 直接暴露公网。
 - **OOS 恢复**：按 [OOS 指南](oos-setup.md)在云端独立配置，不需要在控制器中启用开关。
 - **EventBridge Webhook**：实验性事件入口，默认关闭。启用时由部署者提供来源认证和受限的网络入口；Telegram 长轮询不需要此入口。请求体须为 JSON 对象；`detail`（如提供）须为对象，`instance_id`（顶层或 `detail` 中，如提供）须为非空字符串。无效输入返回 400，超过 64 KiB 返回 413；有效但不匹配受管实例的事件返回 200 并忽略，意图队列无法接收时返回 503。
 
@@ -306,7 +306,7 @@ systemctl status cdt-switcher --no-pager
 journalctl -u cdt-switcher -n 50 --no-pager
 ```
 
-更新前可按下一节备份。若源码存在本地修改，先检查差异；`--ff-only` 不会强行覆盖本地分支。依赖文件未变化时可跳过依赖安装。`config.yaml` 和运行状态不由 Git 跟踪，需按更新说明手动合并新增配置字段；如旧配置仍使用已移除的只读状态页配置节，升级启动前须改为 `web_ui` 配置节。
+更新前可按下一节备份。若源码存在本地修改，先检查差异；`--ff-only` 不会强行覆盖本地分支。依赖文件未变化时可跳过依赖安装。`config.yaml` 和运行状态不由 Git 跟踪，需按更新说明手动合并新增配置字段；如旧配置仍包含已移除的 `status_page` 配置节，控制器启动时会记录迁移告警并忽略该节，建议尽快迁移至 `web_ui` 配置节。
 
 从早期 `cdt_switcher.py` 启动方式升级时，**必须在 `systemctl start` 之前**重新安装 `cdt-switcher.service` 并执行 `systemctl daemon-reload`（否则旧 unit 仍会调用已移除的 `cdt_switcher.py`）；同时通过 `systemctl cat cdt-switcher` 检查本地 drop-in（如 `/etc/systemd/system/cdt-switcher.service.d/*.conf`）是否覆盖了 `ExecStart`，如有则将其更新为 `/opt/cdt-switcher/.venv/bin/python -m cdt_switcher /opt/cdt-switcher/config.yaml`。常规更新若确认 unit 文件未变更，可跳过重装 unit；仅修改 `config.yaml` 时，编辑后直接重启服务即可。
 

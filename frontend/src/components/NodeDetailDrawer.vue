@@ -330,8 +330,14 @@ async function onRefreshNodeBilling() {
               <h3 class="text-xs font-semibold tracking-wider text-slate-500 uppercase dark:text-slate-400">
                 近 7 天流量趋势
               </h3>
-              <span class="font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
-                CDT 官方：{{ formatGb(account.traffic_gb) }} / {{ formatGb(account.traffic_threshold_gb, 0) }}
+              <span class="inline-flex items-center gap-1.5 font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                <span>CDT 官方：{{ formatGb(account.traffic_gb) }} / {{ formatGb(account.traffic_threshold_gb, 0) }}</span>
+                <span
+                  v-if="account.traffic_gb != null && account.traffic_current_month === false"
+                  class="rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-700 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-500/15 dark:text-amber-300"
+                >
+                  上月旧采样
+                </span>
               </span>
             </div>
             <div class="rounded-xl border border-slate-200/80 p-3 dark:border-slate-800">

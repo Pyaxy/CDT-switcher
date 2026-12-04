@@ -10,6 +10,7 @@ import os
 import signal
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import ExitStack
@@ -315,9 +316,128 @@ class SnapshotAndRedactionTests(unittest.TestCase):
             self.assertNotIn(captured["log_buf"], pkg_logger.handlers)
             self.assertEqual(set(pkg_logger.handlers), before_handlers)
 
+    def test_month_rollover_excludes_previous_month_traffic_from_summary(self):
+        r, f, s, j, tg = self._world(seed_traffic=False, account_names=("A", "B"))
+        r._last_obs = {
+            "A": m.InstanceObs(exists=True, obs=m.OBS_RUNNING, duty_on=True),
+            "B": m.InstanceObs(exists=True, obs=m.OBS_STOPPED_SC, duty_on=False),
+        }
+        # Only account A has a previous-month snapshot (2026-11-30); B has none
+        s._conn.execute(
+            "INSERT INTO traffic_snapshots (ts, account, gb) VALUES (?, ?, ?)",
+            ("2026-11-30T23:55:00", "A", 180.0),
+        )
+        s._conn.commit()
+
+        dec_now = "2026-12-01T00:10:00+08:00"
+        snap0 = build_snapshot(r, {"A": dec_now, "B": dec_now}, dec_now)
+        by_key0 = {a["key"]: a for a in snap0["accounts"]}
+        self.assertEqual(by_key0["A"]["traffic_gb"], 180.0)
+        self.assertFalse(by_key0["A"]["traffic_current_month"])
+        self.assertFalse(by_key0["B"]["traffic_current_month"])
+        self.assertIsNone(snap0["summary"]["total_traffic_gb"])
+        self.assertEqual(snap0["summary"]["traffic_sampled_accounts"], 0)
+        self.assertEqual(snap0["summary"]["traffic_missing_accounts"], 2)
+        self.assertTrue(snap0["summary"]["traffic_incomplete"])
+
+        # Partial current-month sampling: B sampled in Dec, A still only Nov
+        s._conn.execute(
+            "INSERT INTO traffic_snapshots (ts, account, gb) VALUES (?, ?, ?)",
+            ("2026-12-01T00:08:00", "B", 3.5),
+        )
+        s._conn.commit()
+
+        snap1 = build_snapshot(r, {"A": dec_now, "B": dec_now}, dec_now)
+        by_key1 = {a["key"]: a for a in snap1["accounts"]}
+        self.assertFalse(by_key1["A"]["traffic_current_month"])
+        self.assertTrue(by_key1["B"]["traffic_current_month"])
+        self.assertEqual(snap1["summary"]["total_traffic_gb"], 3.5)
+        self.assertEqual(snap1["summary"]["traffic_sampled_accounts"], 1)
+        self.assertEqual(snap1["summary"]["traffic_missing_accounts"], 1)
+        self.assertTrue(snap1["summary"]["traffic_incomplete"])
+
+        # Complete current-month sampling: A also sampled in Dec
+        s._conn.execute(
+            "INSERT INTO traffic_snapshots (ts, account, gb) VALUES (?, ?, ?)",
+            ("2026-12-01T00:09:00", "A", 1.5),
+        )
+        s._conn.commit()
+
+        snap2 = build_snapshot(r, {"A": dec_now, "B": dec_now}, dec_now)
+        by_key2 = {a["key"]: a for a in snap2["accounts"]}
+        self.assertTrue(by_key2["A"]["traffic_current_month"])
+        self.assertTrue(by_key2["B"]["traffic_current_month"])
+        self.assertEqual(snap2["summary"]["total_traffic_gb"], 5.0)
+        self.assertEqual(snap2["summary"]["traffic_sampled_accounts"], 2)
+        self.assertEqual(snap2["summary"]["traffic_missing_accounts"], 0)
+        self.assertFalse(snap2["summary"]["traffic_incomplete"])
+
+    def test_concurrent_web_billing_refresh_does_not_swallow_telegram_bill(self):
+        r, f, s, j, tg = self._world()
+        r.cfg.billing = m.BillingCfg(enabled=True, threshold_usd=None)
+        r.cfg.tg = m.TGCfg(bot_token="123:tok", chat_ids=[1001], enabled=True)
+
+        # Case 1: All-accounts refresh (target=None)
+        started = threading.Event()
+        release = threading.Event()
+        calls: list[str | None] = []
+
+        def fake_report(account=None, force=False):
+            calls.append(account)
+            started.set()
+            release.wait(timeout=3.0)
+            return f"💰 本月账单 report account={account}"
+
+        with patch.object(r, "_billing_report_text", side_effect=fake_report):
+            ok, _ = r.web_refresh_billing()
+            self.assertTrue(ok)
+            self.assertTrue(started.wait(timeout=3.0))
+
+            # Telegram /bill arrives while Web refresh is still in-flight
+            r._request_bill(None, notify_tg=True)
+            release.set()
+            assert r._bill_thread is not None
+            r._bill_thread.join(timeout=5.0)
+
+        self.assertEqual(calls, [None])
+        self.assertTrue(
+            any("💰 本月账单 report account=None" in msg for msg in tg.messages),
+            f"Telegram bill report was swallowed! messages={tg.messages}",
+        )
+
+        # Case 2: Single-account refresh (target="A")
+        tg.messages.clear()
+        started.clear()
+        release.clear()
+        calls.clear()
+
+        with patch.object(r, "_billing_report_text", side_effect=fake_report):
+            ok, _ = r.web_refresh_billing(account="A")
+            self.assertTrue(ok)
+            self.assertTrue(started.wait(timeout=3.0))
+
+            r._request_bill("A", notify_tg=True)
+            release.set()
+            assert r._bill_thread is not None
+            r._bill_thread.join(timeout=5.0)
+
+        self.assertEqual(calls, ["A"])
+        self.assertTrue(
+            any("💰 本月账单 report account=A" in msg for msg in tg.messages),
+            f"Telegram single-account bill report was swallowed! messages={tg.messages}",
+        )
+
 
 class WebUIHTTPAPITests(unittest.TestCase):
-    def _build_env(self, *, password="admin-password", read_only=False, billing_enabled=True, tg_enabled=True):
+    def _build_env(
+        self,
+        *,
+        password="admin-password",
+        read_only=False,
+        billing_enabled=True,
+        billing_threshold_usd: Decimal | None = Decimal("20"),
+        tg_enabled=True,
+    ):
         tmpdir = tempfile.TemporaryDirectory()
         self.addCleanup(tmpdir.cleanup)
         db_path = str(Path(tmpdir.name) / "api.db")
@@ -341,7 +461,7 @@ class WebUIHTTPAPITests(unittest.TestCase):
         )
         rotator.cfg.billing = m.BillingCfg(
             enabled=billing_enabled,
-            threshold_usd=Decimal("20") if billing_enabled else None,
+            threshold_usd=billing_threshold_usd if billing_enabled else None,
         )
         rotator.cfg.realtime_traffic = m.RealtimeTrafficCfg(
             enabled=True,
@@ -373,7 +493,8 @@ class WebUIHTTPAPITests(unittest.TestCase):
         store._conn.commit()
         store.set_runtime("A", 7200)
         store.set_runtime("B", 3600)
-        store.record_bill_budget("A", m.current_month(), Decimal("4.50"))
+        if billing_enabled and billing_threshold_usd is not None:
+            store.record_bill_budget("A", m.current_month(), Decimal("4.50"))
         store.log_event("临时调度", "切换到节点A SecretA-DoNotExpose-999")
         store.log_event("全局熔断", "触发全局保护停机")
         store.log_event("流量预警", "当班节点A 流量达到 85%")
@@ -417,12 +538,16 @@ class WebUIHTTPAPITests(unittest.TestCase):
         finally:
             conn.close()
 
+    def _origin(self, srv) -> str:
+        host, port = srv.server_address[:2]
+        return f"http://{host}:{port}"
+
     def _login(self, srv, password: str) -> str:
         st, hdrs, raw = self._req(
             srv,
             "POST",
             "/api/auth/login",
-            headers={"X-Requested-With": "fetch"},
+            headers={"X-Requested-With": "fetch", "Origin": self._origin(srv)},
             body={"password": password},
         )
         self.assertEqual(st, 200, raw)
@@ -621,9 +746,10 @@ class WebUIHTTPAPITests(unittest.TestCase):
         self.assertEqual(cfg_data["env_overrides"]["web_ui.password"], "WEB_UI_PASSWORD")
 
         # Unknown API route -> 404, wrong method -> 405, invalid JSON -> 400, >64KiB -> 413
+        post_csrf = {**auth_hdr, "X-Requested-With": "fetch", "Origin": self._origin(srv)}
         self.assertEqual(self._req(srv, "GET", "/api/nonexistent", headers=auth_hdr)[0], 404)
         self.assertEqual(
-            self._req(srv, "POST", "/api/status", headers={**auth_hdr, "X-Requested-With": "fetch"})[0],
+            self._req(srv, "POST", "/api/status", headers=post_csrf)[0],
             405,
         )
         self.assertEqual(
@@ -631,7 +757,7 @@ class WebUIHTTPAPITests(unittest.TestCase):
                 srv,
                 "POST",
                 "/api/actions/switch",
-                headers={**auth_hdr, "X-Requested-With": "fetch"},
+                headers=post_csrf,
                 body=b"{invalid json",
             )[0],
             400,
@@ -641,7 +767,7 @@ class WebUIHTTPAPITests(unittest.TestCase):
                 srv,
                 "POST",
                 "/api/actions/switch",
-                headers={**auth_hdr, "X-Requested-With": "fetch"},
+                headers=post_csrf,
                 body=b" " * (65 * 1024),
             )[0],
             413,
@@ -650,7 +776,7 @@ class WebUIHTTPAPITests(unittest.TestCase):
     def test_control_actions_and_read_only_mode(self):
         srv, rotator, *_ = self._build_env(password="ctrl-pass", read_only=False, billing_enabled=True)
         cookie = self._login(srv, "ctrl-pass")
-        post_hdrs = {"Cookie": cookie, "X-Requested-With": "fetch"}
+        post_hdrs = {"Cookie": cookie, "X-Requested-With": "fetch", "Origin": self._origin(srv)}
 
         # Switch auto & specific & unknown account
         st, _, raw = self._req(srv, "POST", "/api/actions/switch", headers=post_hdrs, body={})
@@ -706,7 +832,7 @@ class WebUIHTTPAPITests(unittest.TestCase):
 
         # Read-only mode: loopback without password returns 403 on ALL /api/actions/*
         srv_ro, *_ = self._build_env(password="", read_only=True, billing_enabled=True)
-        ro_hdrs = {"X-Requested-With": "fetch"}
+        ro_hdrs = {"X-Requested-With": "fetch", "Origin": self._origin(srv_ro)}
         for action, payload in (
             ("/api/actions/switch", {}),
             ("/api/actions/breaker", {"confirm": True}),
@@ -720,6 +846,130 @@ class WebUIHTTPAPITests(unittest.TestCase):
                 data_ro = json.loads(raw_ro.decode("utf-8"))
                 self.assertEqual(data_ro["error"], "read_only")
                 self.assertFalse(data_ro["ok"])
+
+    def test_query_only_billing_populates_snapshot_summary_and_monthly_analytics(self):
+        srv, rotator, store, snap_store, _ = self._build_env(
+            password="bill-pass",
+            billing_enabled=True,
+            billing_threshold_usd=None,
+        )
+
+        def fake_query_overview(account, month):
+            if account.key == "A":
+                return [
+                    bq.BillRow(product="ECS", kind="PayAsYouGoBill", currency="USD", pretax=Decimal("2.20")),
+                    bq.BillRow(product="CDT", kind="PayAsYouGoBill", currency="USD", pretax=Decimal("1.00")),
+                ]
+            return [
+                bq.BillRow(product="ECS", kind="PayAsYouGoBill", currency="USD", pretax=Decimal("1.80")),
+            ]
+
+        with patch.object(bq, "query_overview", side_effect=fake_query_overview):
+            rotator.billing_job()
+
+        # Guard table must stay empty in query-only mode
+        budget_count = store._conn.execute("SELECT COUNT(*) FROM bill_budget").fetchone()[0]
+        self.assertEqual(budget_count, 0)
+
+        snap_store.save(build_snapshot(rotator, {"A": m.now_iso(), "B": m.now_iso()}, m.now_iso()))
+        cookie = self._login(srv, "bill-pass")
+        auth_hdr = {"Cookie": cookie}
+
+        # /api/auth/me exposes billing_enabled=True and billing_guard_enabled=False
+        st_me, _, raw_me = self._req(srv, "GET", "/api/auth/me", headers=auth_hdr)
+        self.assertEqual(st_me, 200)
+        me = json.loads(raw_me.decode("utf-8"))
+        self.assertTrue(me["billing_enabled"])
+        self.assertFalse(me["billing_guard_enabled"])
+
+        # /api/status exposes per-account billing.amount and summary.total_billing_usd
+        st_s, _, raw_s = self._req(srv, "GET", "/api/status", headers=auth_hdr)
+        self.assertEqual(st_s, 200)
+        status_data = json.loads(raw_s.decode("utf-8"))
+        self.assertTrue(status_data["summary"]["billing_enabled"])
+        self.assertFalse(status_data["summary"]["billing_guard_enabled"])
+        self.assertEqual(status_data["summary"]["total_billing_usd"], 5.0)
+        by_key = {a["key"]: a for a in status_data["accounts"]}
+        self.assertEqual(by_key["A"]["billing"]["amount"], 3.2)
+        self.assertEqual(by_key["A"]["billing"]["currency"], "USD")
+        self.assertIsNone(by_key["A"]["billing"]["threshold_usd"])
+        self.assertEqual(by_key["B"]["billing"]["amount"], 1.8)
+
+        # /api/analytics/monthly populates billing_usd in query-only mode
+        st_m, _, raw_m = self._req(srv, "GET", "/api/analytics/monthly?months=3", headers=auth_hdr)
+        self.assertEqual(st_m, 200)
+        m_data = json.loads(raw_m.decode("utf-8"))
+        cur_month = m.current_month()
+        self.assertEqual(m_data["data"][cur_month]["A"]["billing_usd"], 3.2)
+        self.assertEqual(m_data["data"][cur_month]["B"]["billing_usd"], 1.8)
+
+    def test_logs_endpoint_stream_id_and_restart_reset(self):
+        srv1, rotator1, store1, snap_store1, log_buf1 = self._build_env(password="log-pass")
+        cookie1 = self._login(srv1, "log-pass")
+        auth_hdr1 = {"Cookie": cookie1}
+
+        logger1 = logging.getLogger("cdt_switcher.test_restart_logs_1")
+        logger1.setLevel(logging.INFO)
+        logger1.addHandler(log_buf1)
+        self.addCleanup(lambda: logger1.removeHandler(log_buf1))
+        logger1.info("proc1 line one")
+        logger1.info("proc1 line two")
+
+        # Initial fetch returns stream_id and reset=False
+        st, _, raw = self._req(srv1, "GET", "/api/logs?after_seq=0", headers=auth_hdr1)
+        self.assertEqual(st, 200)
+        res1 = json.loads(raw.decode("utf-8"))
+        stream_id_1 = res1["stream_id"]
+        self.assertTrue(stream_id_1)
+        self.assertFalse(res1["reset"])
+        self.assertEqual(res1["latest_seq"], 2)
+        self.assertEqual(len(res1["items"]), 2)
+
+        # Normal incremental poll with matching stream_id -> reset=False, no new items
+        st, _, raw = self._req(
+            srv1, "GET", f"/api/logs?after_seq=2&stream_id={stream_id_1}", headers=auth_hdr1
+        )
+        self.assertEqual(st, 200)
+        res_idle = json.loads(raw.decode("utf-8"))
+        self.assertEqual(res_idle["stream_id"], stream_id_1)
+        self.assertFalse(res_idle["reset"])
+        self.assertEqual(res_idle["items"], [])
+
+        # Stale cursor (after_seq > latest_seq) -> reset=True with full current logs
+        st, _, raw = self._req(
+            srv1, "GET", f"/api/logs?after_seq=999&stream_id={stream_id_1}", headers=auth_hdr1
+        )
+        self.assertEqual(st, 200)
+        res_stale = json.loads(raw.decode("utf-8"))
+        self.assertTrue(res_stale["reset"])
+        self.assertEqual(res_stale["stream_id"], stream_id_1)
+        self.assertEqual(len(res_stale["items"]), 2)
+        self.assertEqual(res_stale["latest_seq"], 2)
+
+        # Simulated process restart: new LogRingBuffer with a new stream_id and seq starting at 1
+        srv2, _, _, _, log_buf2 = self._build_env(password="log-pass")
+        cookie2 = self._login(srv2, "log-pass")
+        auth_hdr2 = {"Cookie": cookie2}
+        logger2 = logging.getLogger("cdt_switcher.test_restart_logs_2")
+        logger2.setLevel(logging.INFO)
+        logger2.addHandler(log_buf2)
+        self.addCleanup(lambda: logger2.removeHandler(log_buf2))
+        logger2.info("proc2 line one")
+        logger2.info("proc2 line two")
+        logger2.info("proc2 line three")
+
+        # Client still sends old stream_id and after_seq=2 (<= new latest_seq 3!)
+        # Server MUST detect stream_id mismatch, set reset=True, and return all new process logs from seq 1!
+        st, _, raw = self._req(
+            srv2, "GET", f"/api/logs?after_seq=2&stream_id={stream_id_1}", headers=auth_hdr2
+        )
+        self.assertEqual(st, 200)
+        res_restarted = json.loads(raw.decode("utf-8"))
+        self.assertTrue(res_restarted["reset"])
+        self.assertNotEqual(res_restarted["stream_id"], stream_id_1)
+        self.assertEqual(res_restarted["latest_seq"], 3)
+        self.assertEqual(len(res_restarted["items"]), 3)
+        self.assertIn("proc2 line one", res_restarted["items"][0]["message"])
 
 
 if __name__ == "__main__":

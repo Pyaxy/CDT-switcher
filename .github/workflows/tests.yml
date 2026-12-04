@@ -43,3 +43,10 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
+      - name: Verify management.html is up to date
+        working-directory: .
+        run: |
+          git diff --exit-code -- cdt_switcher/web/management.html || {
+            echo "::error::cdt_switcher/web/management.html is out of date with frontend/. Run 'cd frontend && npm run build' or run the 'Build Web UI' workflow on this branch."
+            exit 1
+          }

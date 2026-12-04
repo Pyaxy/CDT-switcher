@@ -28,6 +28,7 @@ export interface AuthMeResponse {
   version: string
   telegram_enabled: boolean
   billing_enabled: boolean
+  billing_guard_enabled?: boolean
   realtime_traffic_enabled: boolean
   managed_by_systemd: boolean
 }
@@ -63,7 +64,12 @@ export interface StatusSummary {
   eligible_accounts: number
   total_traffic_gb: number | null
   total_traffic_threshold_gb: number | null
+  traffic_sampled_accounts?: number
+  traffic_missing_accounts?: number
+  traffic_incomplete?: boolean
   total_billing_usd: number | null
+  billing_enabled?: boolean
+  billing_guard_enabled?: boolean
   has_stopped_km: boolean
 }
 
@@ -103,6 +109,7 @@ export interface AccountStatus {
   traffic_gb: number | null
   traffic_updated_at: string | null
   traffic_stale: boolean
+  traffic_current_month?: boolean
   traffic_error: string | null
   realtime_traffic: RealtimeTrafficInfo | null
   traffic_threshold_gb: number
@@ -178,6 +185,8 @@ export interface LogEntry {
 export interface LogsResponse {
   items: LogEntry[]
   latest_seq: number
+  stream_id?: string
+  reset?: boolean
 }
 
 export interface TelegramOutboxItem {

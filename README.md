@@ -103,7 +103,7 @@ python -m cdt_switcher.web hash-password
   }
   ```
 
-- **安全边界**：默认仅允许绑定回环地址（`127.0.0.1` / `[::1]`），开启写操作、设置 `trusted_hosts` 或开启 `allow_remote` 时强制要求配置密码（仅本地回环且 `read_only: true` 允许免密）。单密码登录后在 SQLite 持久化会话令牌哈希（`HttpOnly`、`SameSite=Lax`，本机受信任 HTTPS 反代下自动附加 `Secure`），支持单端退出和退出所有设备；具备按客户端 IP 的暴力破解锁定（5 次失败锁定 10 分钟）与全局限流、`Host` 白名单校验、写接口 CSRF 校验、严格 CSP（零外链静态资源）以及快照/日志/配置中的敏感信息自动脱敏。
+- **安全边界**：默认仅允许绑定回环地址（`127.0.0.1` / `[::1]`），开启写操作、开启 `trust_proxy: true`、设置 `trusted_hosts` 或开启 `allow_remote` 时强制要求配置非空密码（免密模式仅限严格本地回环、未启用 `trust_proxy` / `trusted_hosts` / `allow_remote` 且 `read_only: true`）。单密码登录后在 SQLite 持久化会话令牌哈希（`HttpOnly`、`SameSite=Lax`，本机受信任 HTTPS 反代下自动附加 `Secure`），支持单端退出和退出所有设备，修改 `web_ui.password`（或 `WEB_UI_PASSWORD`）并重启后会自动使所有旧登录会话失效；具备按客户端 IP 的暴力破解锁定（5 次失败锁定 10 分钟）与并发/全局限流、`Host` 白名单校验、写接口 CSRF 校验、严格 CSP（零外链静态资源）以及快照/日志/配置中的敏感信息自动脱敏。
 
 详细部署与反代配置见[部署指南](docs/deploy.md#32-可选功能)。
 

@@ -406,8 +406,18 @@ def load_config(path: str = "config.yaml") -> Config:
     if not isinstance(data, dict):
         raise ValueError("配置文件根节点必须是对象")
     if "status_page" in data:
-        raise ValueError("status_page 已移除并由 web_ui 取代，请迁移至 web_ui 配置节")
-    for key in data.keys() - _TOP_LEVEL_KEYS:
+        sp_raw = data.get("status_page")
+        if isinstance(sp_raw, dict) and bool(sp_raw.get("enabled")):
+            LOGGER.warning(
+                "检测到旧配置节 status_page（且已启用），该功能已移除并由 web_ui 取代；"
+                "原状态页不会自动启动，请尽快将配置迁移至 web_ui（本次启动已忽略 status_page）"
+            )
+        else:
+            LOGGER.warning(
+                "检测到已废弃的旧配置节 status_page，该功能已移除并由 web_ui 取代；"
+                "本次启动已忽略 status_page，建议从配置文件中删除或迁移至 web_ui"
+            )
+    for key in data.keys() - _TOP_LEVEL_KEYS - {"status_page"}:
         LOGGER.warning("未知顶层配置字段: %s，已忽略", key)
     accounts_raw = data.get("accounts") or {}
     if not isinstance(accounts_raw, dict):
@@ -567,10 +577,10 @@ def load_config(path: str = "config.yaml") -> Config:
     if web_enabled:
         if web_password.strip().startswith("YOUR_"):
             raise ValueError("web_ui.password 仍使用示例占位符")
-        if (not web_read_only) or bool(web_trusted_hosts) or web_allow_remote:
+        if (not web_read_only) or bool(web_trusted_hosts) or web_allow_remote or web_trust_proxy:
             if not web_password.strip():
                 raise ValueError(
-                    "启用 web_ui（非只读、配置了 trusted_hosts 或开启 allow_remote）时必须设置 web_ui.password 或环境变量 WEB_UI_PASSWORD"
+                    "启用 web_ui（非只读、配置了 trusted_hosts、开启 allow_remote 或 trust_proxy）时必须设置 web_ui.password 或环境变量 WEB_UI_PASSWORD"
                 )
     web_cfg = WebUICfg(
         enabled=web_enabled,

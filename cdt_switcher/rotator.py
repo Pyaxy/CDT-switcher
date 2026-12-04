@@ -10,6 +10,7 @@ import socket
 import threading
 import time
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional
 
 from . import billing, clock
@@ -106,8 +107,7 @@ class Rotator:
         self._bill_command_lock = threading.Lock()  # 仅保护后台任务调度，不持锁请求网络
         self._bill_thread: Optional[threading.Thread] = None
         self._bill_running = False
-        self._bill_requests: set[Optional[str]] = set()  # 最多账户数 + 1 个查询视图
-        self._bill_notify_tg: set[Optional[str]] = set()
+        self._bill_inflight: dict[Optional[str], bool] = {}  # target -> notify_tg
         self._bill_cache_month = ""
         self._bill_cache: dict[str, BillSnapshot] = {}  # 每账户仅保留当月最近一次汇总
         self._breaker_requested = threading.Event()
@@ -425,6 +425,32 @@ class Rotator:
         finally:
             self._publish_status_snapshot()
 
+    @property
+    def _bill_requests(self) -> dict[Optional[str], bool]:
+        return self._bill_inflight
+
+    @staticmethod
+    def _extract_monthly_bill_total(
+        rows: list[billing.BillRow],
+    ) -> tuple[Optional[Decimal], Optional[str]]:
+        """从账单明细提取单一币种正向费用总额；空账单或多币种不强行合并。"""
+        if not rows:
+            return None, None
+        try:
+            return billing.budget_amount_usd(rows), "USD"
+        except billing.BillingError:
+            pass
+        currencies = {row.currency for row in rows}
+        if len(currencies) != 1:
+            return None, None
+        if any(row.kind not in billing.BILL_TYPES or not row.pretax.is_finite() for row in rows):
+            return None, None
+        charges = [row for row in rows if row.kind != "Refund"]
+        if not charges:
+            return None, None
+        total = sum((max(row.pretax, Decimal(0)) for row in charges), Decimal(0))
+        return total, next(iter(currencies))
+
     def billing_cache_snapshot(self, month: str) -> dict[str, BillSnapshot]:
         with self._bill_cache_lock:
             return dict(self._bill_cache) if month == self._bill_cache_month else {}
@@ -457,11 +483,14 @@ class Rotator:
                     error = ""
                     budget_error = ""
                     budget_amount = None
+                    total_amount: Optional[Decimal] = None
+                    total_currency: Optional[str] = None
                     summary = products = None
                     try:
                         rows = billing.query_overview(account, month)
                         summary = billing.format_overview(rows, include_products=False)
                         products = billing.format_overview(rows)
+                        total_amount, total_currency = self._extract_monthly_bill_total(rows)
                         if self._bill_guard_enabled():
                             try:
                                 budget_amount = billing.budget_amount_usd(rows)
@@ -484,6 +513,9 @@ class Rotator:
                         if self._bill_guard_enabled():
                             self.store.record_bill_budget(
                                 name, month, budget_amount, error or budget_error)
+                        self.store.save_bill_monthly_total(
+                            name, month, total_amount, total_currency, error=error,
+                        )
                         with self._bill_cache_lock:
                             self._bill_cache[name] = cached
                     else:
@@ -515,48 +547,57 @@ class Rotator:
             return
 
         def run() -> None:
-            while True:
-                with self._bill_command_lock:
-                    if not self._bill_requests:
-                        self._bill_running = False
-                        return
-                    # 全账户查询优先，使其他详情视图复用同一轮数据。
-                    target = None if None in self._bill_requests else next(iter(self._bill_requests))
-                    should_notify = target in self._bill_notify_tg
-                try:
-                    report = self._billing_report_text(target)
-                    if should_notify:
-                        self.tg.send(report)
-                except Exception:
+            try:
+                while True:
+                    with self._bill_command_lock:
+                        if not self._bill_inflight:
+                            self._bill_running = False
+                            return
+                        # 全账户查询优先，使其他详情视图复用同一轮数据。
+                        target = (
+                            None
+                            if None in self._bill_inflight
+                            else next(iter(self._bill_inflight))
+                        )
+                    report: Optional[str] = None
+                    failed = False
+                    try:
+                        report = self._billing_report_text(target)
+                    except Exception:
+                        failed = True
+                    finally:
+                        with self._bill_command_lock:
+                            should_notify = self._bill_inflight.pop(target, False)
                     if should_notify:
                         try:
-                            self.tg.send("⚠️ 账单查询未完成，金额未知，请稍后重试。")
+                            if failed or report is None:
+                                self.tg.send("⚠️ 账单查询未完成，金额未知，请稍后重试。")
+                            else:
+                                self.tg.send(report)
                         except Exception:
                             LOGGER.warning("账单报告未能进入发送队列")
-                finally:
                     self._publish_status_snapshot()
-                    with self._bill_command_lock:
-                        self._bill_requests.discard(target)
-                        self._bill_notify_tg.discard(target)
+            except Exception:
+                LOGGER.exception("账单查询后台线程异常退出")
+                with self._bill_command_lock:
+                    self._bill_running = False
+                    self._bill_inflight.clear()
 
         with self._bill_command_lock:
-            self._bill_requests.add(selected)
-            if notify_tg:
-                self._bill_notify_tg.add(selected)
+            self._bill_inflight[selected] = self._bill_inflight.get(selected, False) or bool(notify_tg)
             if self._bill_running:
                 if notify_tg:
                     self.tg.send("💰 已有账单查询正在进行，已合并请求，完成后会发送所需报告。")
                 return
-            if notify_tg:
-                self.tg.send("💰 正在查询本月账单，五分钟内重复查询会复用最近结果。")
             self._bill_running = True
             try:
+                if notify_tg:
+                    self.tg.send("💰 正在查询本月账单，五分钟内重复查询会复用最近结果。")
                 self._bill_thread = threading.Thread(target=run, name="billing-query", daemon=True)
                 self._bill_thread.start()
             except Exception:
                 self._bill_running = False
-                self._bill_requests.clear()
-                self._bill_notify_tg.clear()
+                self._bill_inflight.clear()
                 raise
 
     # —— Web UI 线程安全控制入口 ——
@@ -2239,8 +2280,12 @@ class Rotator:
                     if not self.tg.send_traffic_warning(*traffic_warning, public_text):
                         return
                 else:
-                    if not self.store.claim_traffic_warning(*traffic_warning):
-                        return
+                    account, month = traffic_warning
+                    try:
+                        self.store.record_traffic_warning_event(account, month, kind, text)
+                    except Exception as e:
+                        LOGGER.warning("事件记录失败: %s", e)
+                    return
             elif ttl_sec is not None and self._notify_supports_ttl:
                 self.tg.send(public_text, ttl_sec=ttl_sec)
             else:

@@ -73,9 +73,14 @@ def empty_snapshot(stale_after_sec: int = DEFAULT_STALE_AFTER_SEC) -> dict[str, 
         "summary": {
             "total_accounts": 0,
             "eligible_accounts": 0,
-            "total_traffic_gb": 0.0,
+            "total_traffic_gb": None,
             "total_traffic_threshold_gb": 0.0,
+            "traffic_sampled_accounts": 0,
+            "traffic_missing_accounts": 0,
+            "traffic_incomplete": False,
             "total_billing_usd": None,
+            "billing_enabled": False,
+            "billing_guard_enabled": False,
             "has_stopped_km": False,
         },
         "accounts": [],
@@ -318,6 +323,7 @@ def _build_billing_info(
     ref_dt: datetime,
     secrets: list[str],
     bill_cache: Mapping,
+    bill_monthly_totals: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Return (billing_dict_or_none, bill_exceeded_bool) without cloud calls."""
     cfg_billing = getattr(rotator.cfg, "billing", None)
@@ -388,17 +394,48 @@ def _build_billing_info(
             info["summary"] = cached_summary
         return info, exceeded
 
-    if cached is None:
+    persisted: Mapping[str, Any] | None = None
+    if isinstance(bill_monthly_totals, Mapping):
+        entry = bill_monthly_totals.get(key)
+        if isinstance(entry, Mapping):
+            persisted = entry
+    else:
+        get_monthly = getattr(rotator.store, "get_bill_monthly_total", None)
+        if callable(get_monthly):
+            entry = get_monthly(key, ref_dt.strftime("%Y-%m"))
+            if isinstance(entry, Mapping):
+                persisted = entry
+
+    if cached is None and persisted is None:
         return None, False
-    error = _sanitize_error(getattr(cached, "error", ""), secrets)
-    if not error and not _is_fresh_ts(cached.queried_at, ref_dt, int(cfg_billing.stale_sec)):
+
+    raw_amount = persisted.get("amount") if persisted is not None else None
+    amount = _finite_float(raw_amount) if raw_amount is not None else None
+    raw_currency = persisted.get("currency") if persisted is not None else None
+    currency = str(raw_currency).strip().upper() if isinstance(raw_currency, str) and raw_currency.strip() else None
+
+    cached_queried_at = _format_iso(getattr(cached, "queried_at", None)) if cached is not None else None
+    persisted_queried_at = _format_iso(persisted.get("queried_at")) if persisted is not None else None
+    cached_dt = _parse_dt(cached_queried_at) if cached_queried_at else None
+    persisted_dt = _parse_dt(persisted_queried_at) if persisted_queried_at else None
+    if cached_dt is not None and persisted_dt is not None:
+        queried_at = persisted_queried_at if persisted_dt >= cached_dt else cached_queried_at
+    else:
+        queried_at = cached_queried_at or persisted_queried_at
+
+    cached_err = getattr(cached, "error", "") if cached is not None else ""
+    persisted_err = persisted.get("error", "") if persisted is not None else ""
+    raw_err = cached_err or (persisted_err if cached is None else "")
+    error = _sanitize_error(raw_err, secrets)
+    if not error and not _is_fresh_ts(queried_at, ref_dt, int(cfg_billing.stale_sec)):
         error = "账单快照已过期"
+
     return {
-        "amount": None,
+        "amount": amount,
         "highwater": None,
         "threshold_usd": None,
-        "currency": None,
-        "queried_at": _format_iso(getattr(cached, "queried_at", None)),
+        "currency": currency,
+        "queried_at": queried_at,
         "error": error,
         "summary": cached_summary,
         "products": cached_products,
@@ -436,13 +473,25 @@ def build_snapshot(
     target_backoff = dict(getattr(rotator, "_target_backoff", {}) or {})
     now_epoch = time.time()
 
+    current_month = ref_dt.strftime("%Y-%m")
     runtimes = rotator.store.get_runtimes()
     traffic_details = rotator.store.latest_traffic_details()
     rt_cfg = getattr(cfg, "realtime_traffic", None)
     rt_enabled = bool(rt_cfg is not None and getattr(rt_cfg, "enabled", False))
-    rt_map = rotator.store.get_all_realtime_traffic(ref_dt.strftime("%Y-%m")) if rt_enabled else {}
+    rt_map = rotator.store.get_all_realtime_traffic(current_month) if rt_enabled else {}
     read_bill_cache = getattr(rotator, "billing_cache_snapshot", None)
-    bill_cache = read_bill_cache(ref_dt.strftime("%Y-%m")) if callable(read_bill_cache) else {}
+    bill_cache = read_bill_cache(current_month) if callable(read_bill_cache) else {}
+    cfg_billing = getattr(cfg, "billing", None)
+    billing_enabled = bool(cfg_billing is not None and getattr(cfg_billing, "enabled", False))
+    billing_guard_enabled = bool(
+        billing_enabled and getattr(cfg_billing, "threshold_usd", None) is not None
+    )
+    get_all_monthly_bills = getattr(rotator.store, "get_all_bill_monthly_totals", None)
+    bill_monthly_totals = (
+        get_all_monthly_bills(current_month)
+        if (billing_enabled and not billing_guard_enabled and callable(get_all_monthly_bills))
+        else {}
+    )
     traffic_threshold_gb = float(th.traffic_threshold_gb)
     traffic_stale_sec = int(th.traffic_stale_sec)
     tmax_hours = float(th.tmax_hours)
@@ -459,6 +508,7 @@ def build_snapshot(
 
     accounts_out: list[dict[str, Any]] = []
     total_traffic_gb = 0.0
+    traffic_sampled_accounts = 0
     billing_amounts: list[float] = []
     eligible_count = 0
     has_stopped_km = False
@@ -478,6 +528,12 @@ def build_snapshot(
         raw_gb, raw_ts = traffic_details.get(key, (None, None))
         traffic_gb = _finite_float(raw_gb) if raw_gb is not None else None
         traffic_updated_at = _format_iso(raw_ts) if raw_ts is not None else None
+        traffic_dt = _parse_dt(raw_ts) if raw_ts is not None else None
+        traffic_current_month = bool(
+            traffic_gb is not None
+            and traffic_dt is not None
+            and traffic_dt.strftime("%Y-%m") == current_month
+        )
         if traffic_gb is None or traffic_updated_at is None:
             traffic_stale = True
         else:
@@ -517,13 +573,25 @@ def build_snapshot(
                 "error": rt_err,
             }
 
-        eff_gb_candidates = [v for v in (traffic_gb, rt_gb if not rt_stale else None) if v is not None]
+        eff_gb_candidates = [
+            v
+            for v in (
+                traffic_gb if traffic_current_month else None,
+                rt_gb if not rt_stale else None,
+            )
+            if v is not None
+        ]
         if eff_gb_candidates:
             total_traffic_gb += max(eff_gb_candidates)
+            traffic_sampled_accounts += 1
 
-        billing_info, bill_exceeded = _build_billing_info(rotator, key, ref_dt, secrets, bill_cache)
+        billing_info, bill_exceeded = _build_billing_info(
+            rotator, key, ref_dt, secrets, bill_cache, bill_monthly_totals
+        )
         if billing_info is not None and isinstance(billing_info.get("amount"), (int, float)):
-            billing_amounts.append(float(billing_info["amount"]))
+            ccy = billing_info.get("currency")
+            if ccy is None or str(ccy).upper() == "USD":
+                billing_amounts.append(float(billing_info["amount"]))
 
         reasons: list[str] = []
         if status == OBS_UNKNOWN:
@@ -575,6 +643,7 @@ def build_snapshot(
             "observed_at": obs_ts,
             "traffic_gb": traffic_gb,
             "traffic_updated_at": traffic_updated_at,
+            "traffic_current_month": traffic_current_month,
             "traffic_stale": traffic_stale,
             "traffic_error": (
                 "最近一次流量查询失败，保留上次快照"
@@ -600,12 +669,19 @@ def build_snapshot(
             "message": _scrub_text(str(friendly or ""), secrets),
         })
 
+    traffic_missing_accounts = max(0, len(accounts_out) - traffic_sampled_accounts)
+
     summary = {
         "total_accounts": len(accounts_out),
         "eligible_accounts": eligible_count,
-        "total_traffic_gb": round(total_traffic_gb, 4),
+        "total_traffic_gb": round(total_traffic_gb, 4) if traffic_sampled_accounts > 0 else None,
         "total_traffic_threshold_gb": round(traffic_threshold_gb * len(accounts_out), 4),
+        "traffic_sampled_accounts": traffic_sampled_accounts,
+        "traffic_missing_accounts": traffic_missing_accounts,
+        "traffic_incomplete": traffic_missing_accounts > 0,
         "total_billing_usd": round(sum(billing_amounts), 4) if billing_amounts else None,
+        "billing_enabled": billing_enabled,
+        "billing_guard_enabled": billing_guard_enabled,
         "has_stopped_km": has_stopped_km,
     }
 

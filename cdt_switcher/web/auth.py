@@ -78,6 +78,15 @@ def hash_session_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def credential_version(configured_password: str) -> str:
+    """Derive a non-secret 32-hex fingerprint binding sessions to the configured credential."""
+    if not isinstance(configured_password, str) or not configured_password:
+        return ""
+    return hashlib.sha256(
+        f"cdt-web-cred-v1:{configured_password}".encode("utf-8")
+    ).hexdigest()[:32]
+
+
 def is_loopback_ip(ip_str: str) -> bool:
     """Return True if ip_str is a valid loopback IPv4/IPv6 (including ::ffff:127.0.0.1)."""
     if not isinstance(ip_str, str) or not ip_str.strip():
@@ -335,6 +344,8 @@ def check_csrf(
 
     origin_vals = _get_header_values(headers, "Origin")
     if origin_vals:
+        if len(origin_vals) != 1:
+            return False, "Origin 请求头无效"
         origin = origin_vals[0].strip()
         if origin.lower() == "null" or not _origin_matches_host(origin, host_header):
             return False, "Origin 与当前站点不匹配"
@@ -342,16 +353,18 @@ def check_csrf(
 
     referer_vals = _get_header_values(headers, "Referer")
     if referer_vals:
+        if len(referer_vals) != 1:
+            return False, "Referer 请求头无效"
         referer = referer_vals[0].strip()
         if not _origin_matches_host(referer, host_header):
             return False, "Referer 与当前站点不匹配"
         return True, ""
 
-    return True, ""
+    return False, "缺少 Origin 或 Referer 请求头"
 
 
 class LoginRateLimiter:
-    """Thread-safe per-IP and global sliding-window brute-force limiter."""
+    """Thread-safe per-IP, global sliding-window, and concurrency brute-force limiter."""
 
     def __init__(
         self,
@@ -362,6 +375,7 @@ class LoginRateLimiter:
         global_max_failures: int = 30,
         global_window_sec: float = 60.0,
         global_lockout_sec: float = 60.0,
+        max_concurrent: int = 2,
         time_fn: Callable[[], float] = time.monotonic,
     ) -> None:
         self._ip_max_failures = max(1, int(ip_max_failures))
@@ -370,16 +384,21 @@ class LoginRateLimiter:
         self._global_max_failures = max(1, int(global_max_failures))
         self._global_window_sec = float(global_window_sec)
         self._global_lockout_sec = float(global_lockout_sec)
+        self._max_concurrent = max(1, int(max_concurrent))
         self._time = time_fn
         self._lock = threading.Lock()
         self._ip_failures: dict[str, deque[float]] = {}
         self._ip_locked_until: dict[str, float] = {}
         self._global_failures: deque[float] = deque()
         self._global_locked_until: float = 0.0
+        self._inflight_total: int = 0
+        self._inflight_by_ip: dict[str, int] = {}
 
     def _prune_locked(self, now: float) -> None:
         while self._global_failures and now - self._global_failures[0] > self._global_window_sec:
             self._global_failures.popleft()
+        if self._global_locked_until <= now:
+            self._global_locked_until = 0.0
         if len(self._ip_locked_until) > 1024:
             expired = [ip for ip, until in self._ip_locked_until.items() if until <= now]
             for ip in expired:
@@ -392,18 +411,104 @@ class LoginRateLimiter:
             for ip in stale:
                 self._ip_failures.pop(ip, None)
 
+    def _prune_ip_locked(self, ip: str, now: float) -> Optional[deque[float]]:
+        ip_until = self._ip_locked_until.get(ip, 0.0)
+        if ip_until and ip_until <= now:
+            self._ip_locked_until.pop(ip, None)
+        dq = self._ip_failures.get(ip)
+        if dq is not None:
+            while dq and now - dq[0] > self._ip_window_sec:
+                dq.popleft()
+            if not dq:
+                self._ip_failures.pop(ip, None)
+                return None
+        return dq
+
+    def _lockout_remaining_locked(self, ip: str, now: float) -> float:
+        remaining = 0.0
+        if self._global_locked_until > now:
+            remaining = max(remaining, self._global_locked_until - now)
+        ip_until = self._ip_locked_until.get(ip, 0.0)
+        if ip_until > now:
+            remaining = max(remaining, ip_until - now)
+        elif ip in self._ip_locked_until:
+            self._ip_locked_until.pop(ip, None)
+        return remaining
+
+    def _record_failure_locked(self, ip: str, now: float) -> Optional[int]:
+        self._prune_locked(now)
+        dq = self._ip_failures.setdefault(ip, deque())
+        while dq and now - dq[0] > self._ip_window_sec:
+            dq.popleft()
+        dq.append(now)
+
+        self._global_failures.append(now)
+
+        remaining = 0.0
+        if len(dq) >= self._ip_max_failures:
+            self._ip_locked_until[ip] = now + self._ip_lockout_sec
+            dq.clear()
+            remaining = max(remaining, self._ip_lockout_sec)
+
+        if len(self._global_failures) >= self._global_max_failures:
+            self._global_locked_until = max(
+                self._global_locked_until, now + self._global_lockout_sec
+            )
+            self._global_failures.clear()
+            remaining = max(remaining, self._global_locked_until - now)
+
+        if remaining > 0.0:
+            return max(1, int(math.ceil(remaining)))
+        return None
+
+    def reserve(self, client_ip: str) -> tuple[bool, int]:
+        """Atomically reserve an in-flight password verification slot before running scrypt."""
+        now = self._time()
+        with self._lock:
+            self._prune_locked(now)
+            ip_dq = self._prune_ip_locked(client_ip, now)
+
+            remaining = self._lockout_remaining_locked(client_ip, now)
+            if remaining > 0.0:
+                return False, max(1, int(math.ceil(remaining)))
+
+            if self._inflight_total >= self._max_concurrent:
+                return False, 2
+
+            ip_failures = len(ip_dq) if ip_dq is not None else 0
+            ip_inflight = self._inflight_by_ip.get(client_ip, 0)
+            if ip_failures + ip_inflight >= self._ip_max_failures:
+                return False, 2
+
+            if len(self._global_failures) + self._inflight_total >= self._global_max_failures:
+                return False, 2
+
+            self._inflight_total += 1
+            self._inflight_by_ip[client_ip] = ip_inflight + 1
+            return True, 0
+
+    def finish(self, client_ip: str, *, success: bool) -> None:
+        """Release a reserved verification slot and record login outcome."""
+        now = self._time()
+        with self._lock:
+            self._inflight_total = max(0, self._inflight_total - 1)
+            cur = self._inflight_by_ip.get(client_ip, 0)
+            if cur <= 1:
+                self._inflight_by_ip.pop(client_ip, None)
+            else:
+                self._inflight_by_ip[client_ip] = cur - 1
+
+            if success:
+                self._ip_failures.pop(client_ip, None)
+                self._ip_locked_until.pop(client_ip, None)
+            else:
+                self._record_failure_locked(client_ip, now)
+
     def check(self, ip: str) -> Optional[int]:
         """Return retry_after_sec if locked out, otherwise None."""
         now = self._time()
         with self._lock:
-            remaining = 0.0
-            if self._global_locked_until > now:
-                remaining = max(remaining, self._global_locked_until - now)
-            ip_until = self._ip_locked_until.get(ip, 0.0)
-            if ip_until > now:
-                remaining = max(remaining, ip_until - now)
-            elif ip in self._ip_locked_until:
-                self._ip_locked_until.pop(ip, None)
+            remaining = self._lockout_remaining_locked(ip, now)
             if remaining > 0.0:
                 return max(1, int(math.ceil(remaining)))
             return None
@@ -412,35 +517,15 @@ class LoginRateLimiter:
         """Record a failed login attempt; returns retry_after_sec if lockout triggered."""
         now = self._time()
         with self._lock:
-            self._prune_locked(now)
-            dq = self._ip_failures.setdefault(ip, deque())
-            while dq and now - dq[0] > self._ip_window_sec:
-                dq.popleft()
-            dq.append(now)
-
-            self._global_failures.append(now)
-
-            remaining = 0.0
-            if len(dq) >= self._ip_max_failures:
-                self._ip_locked_until[ip] = now + self._ip_lockout_sec
-                dq.clear()
-                remaining = max(remaining, self._ip_lockout_sec)
-
-            if len(self._global_failures) >= self._global_max_failures:
-                self._global_locked_until = max(
-                    self._global_locked_until, now + self._global_lockout_sec
-                )
-                self._global_failures.clear()
-                remaining = max(remaining, self._global_locked_until - now)
-
-            if remaining > 0.0:
-                return max(1, int(math.ceil(remaining)))
-            return None
+            return self._record_failure_locked(ip, now)
 
     def record_success(self, ip: str) -> None:
         with self._lock:
             self._ip_failures.pop(ip, None)
             self._ip_locked_until.pop(ip, None)
+
+    def clear(self, ip: str) -> None:
+        self.record_success(ip)
 
 
 class SessionManager:
@@ -453,15 +538,23 @@ class SessionManager:
         store: Any,
         *,
         ttl_hours: int = 168,
+        cred_version: str = "",
         time_fn: Callable[[], float] = time.time,
     ) -> None:
         self._store = store
         self._ttl_sec = max(60, int(ttl_hours) * 3600)
+        self._cred_version = str(cred_version or "")
         self._time = time_fn
+        if self._cred_version:
+            self._store.delete_web_sessions_except_version(self._cred_version)
 
     @property
     def ttl_sec(self) -> int:
         return self._ttl_sec
+
+    @property
+    def cred_version(self) -> str:
+        return self._cred_version
 
     def create_session(self, *, ip: str = "", ua: str = "") -> str:
         token = secrets.token_urlsafe(32)
@@ -471,7 +564,12 @@ class SessionManager:
         safe_ip = str(ip or "")[:64]
         safe_ua = str(ua or "")[:200]
         self._store.create_web_session(
-            token_hash, now, expires_at, ip=safe_ip, ua=safe_ua
+            token_hash,
+            now,
+            expires_at,
+            ip=safe_ip,
+            ua=safe_ua,
+            cred_version=self._cred_version,
         )
         return token
 
@@ -481,6 +579,10 @@ class SessionManager:
         token_hash = hash_session_token(token)
         session = self._store.get_web_session(token_hash)
         if not session:
+            return None
+        session_cred_version = str(session.get("cred_version", "") or "")
+        if not hmac.compare_digest(session_cred_version, self._cred_version):
+            self._store.delete_web_session(token_hash)
             return None
         now = float(self._time())
         expires_at = float(session.get("expires_at", 0.0))

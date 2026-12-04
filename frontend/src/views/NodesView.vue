@@ -169,8 +169,14 @@ async function confirmSwitch() {
           <!-- CDT Official Traffic -->
           <div>
             <div class="mb-1 flex items-center justify-between gap-2">
-              <div class="flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+              <div class="flex flex-wrap items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
                 <span>CDT 官方流量</span>
+                <span
+                  v-if="ac.traffic_gb != null && ac.traffic_current_month === false"
+                  class="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-500/15 dark:text-amber-300"
+                >
+                  上月旧采样
+                </span>
                 <span
                   v-if="ac.traffic_stale"
                   class="rounded bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:bg-amber-500/15 dark:text-amber-300"
@@ -419,8 +425,14 @@ async function confirmSwitch() {
                 </span>
               </td>
               <td class="px-4 py-3 font-mono tabular-nums">
-                <div class="text-slate-800 dark:text-slate-200">
-                  {{ formatGb(ac.traffic_gb) }} / {{ formatGb(ac.traffic_threshold_gb, 0) }}
+                <div class="flex flex-wrap items-center gap-1.5 text-slate-800 dark:text-slate-200">
+                  <span>{{ formatGb(ac.traffic_gb) }} / {{ formatGb(ac.traffic_threshold_gb, 0) }}</span>
+                  <span
+                    v-if="ac.traffic_gb != null && ac.traffic_current_month === false"
+                    class="rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-700 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-500/15 dark:text-amber-300"
+                  >
+                    上月旧采样
+                  </span>
                 </div>
                 <div v-if="ac.realtime_traffic" class="mt-0.5 text-[11px] text-teal-600 dark:text-teal-400">
                   实时 {{ formatGb(ac.realtime_traffic.gb) }}

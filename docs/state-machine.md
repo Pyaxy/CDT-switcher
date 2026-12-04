@@ -137,7 +137,7 @@
 | 账单缓存 | 当前月的格式化汇总、查询时间和失败状态。 | 仅内存，重启清空。 |
 | SQLite `bill_budget`（启用阈值后写入） | 账号按月的最新保护金额、最高已知金额、查询时间和失败状态。 | SQLite 事务；金额使用十进制文本保存，未知值不写成零。 |
 | SQLite Telegram 持久化发件箱（启用 Telegram 时写入） | 待发送及待重试的 Telegram 通知记录。 | SQLite 事务；进程重启后恢复并继续重试。 |
-| SQLite `status_snapshots` / `web_sessions`（启用 Web 管理台时写入） | 脱敏展示快照与 Web 登录会话的 SHA-256 令牌哈希及过期时间。 | SQLite 事务；重启保留登录态，过期会话随历史清理移除。 |
+| SQLite `status_snapshots` / `web_sessions`（启用 Web 管理台时写入） | 脱敏展示快照与 Web 登录会话的 SHA-256 令牌哈希、凭据版本及过期时间。 | SQLite 事务；同密码重启保留登录态，修改 `web_ui.password` 重启后旧会话自动失效，过期会话随历史清理移除。 |
 | Web 实时日志缓冲（启用 Web 管理台时采集） | 最近 1000 条已脱敏的控制器运行日志。 | 仅内存环形缓冲，重启清空。 |
 
 数据库与状态文件分别持久化，不构成统一事务。恢复流程结合本地记录和新云端观测继续处理。
@@ -179,6 +179,6 @@ Telegram 为可选通道：设置 `telegram.enabled: false` 或省略 `telegram`
 
 可选 Web 管理台（`web_ui`）默认关闭（`enabled: false`，默认监听 `127.0.0.1:8788`）。开启后在内置 HTTP 服务提供预构建的单文件前端页面（`cdt_switcher/web/management.html`，支持 gzip 压缩与 ETag 缓存协商）及 JSON API，覆盖实时快照（`/api/status`）、流量与月度趋势分析（`/api/analytics/traffic`、`/api/analytics/monthly`）、分页事件（`/api/events`）、增量脱敏日志（`/api/logs`）、Telegram 发件箱状态（`/api/telegram/outbox`）和脱敏只读配置（`/api/config`）。控制接口（`/api/actions/{switch,breaker,resume,refresh-traffic,refresh-billing}`）与 Telegram 命令共用控制器意图与安全执行路径，其中全局熔断要求显式确认、手动刷新流量带 15 秒冷却、全部写操作写入 `[Web]` 前缀事件；配置 `read_only: true` 时全部控制接口返回 `403`。
 
-前端采用自适应轮询（稳态每 10 秒轮询 `/api/status`，处于 `TRANSITION` 状态或触发控制操作后 30 秒内提速至 2 秒，标签页隐藏时自动暂停并在返回前台时立即刷新；实时日志视图按 3 秒增量拉取）。安全机制包括单密码鉴权（支持明文或 `python -m cdt_switcher.web hash-password` 生成的 `scrypt` 哈希，并支持 `WEB_UI_PASSWORD` 环境变量覆盖）、SQLite 持久化会话哈希（`HttpOnly; SameSite=Lax`，受信任本机 HTTPS 反代自动加 `Secure`）、按客户端 IP 的暴力破解锁定与全局限流、`Host` 白名单（回环地址 + `trusted_hosts`）、本机回环反代头信任边界（`trust_proxy`）、写接口 CSRF 校验、严格 CSP 以及全链路凭据脱敏。快照在巡检、切换控制循环及后台刷新完成后写入 SQLite；开启 `web_ui` 且启用账单功能时，即使未设置账单阈值，后台也会按 `billing.refresh_interval_min` 定时刷新账单供管理台展示。
+前端采用自适应轮询（稳态每 10 秒轮询 `/api/status`，处于 `TRANSITION` 状态或触发控制操作后 30 秒内提速至 2 秒，标签页隐藏时自动暂停并在返回前台时立即刷新；实时日志视图按 3 秒增量拉取并在服务重启后自动重置游标）。安全机制包括单密码鉴权（支持明文或 `python -m cdt_switcher.web hash-password` 生成的 `scrypt` 哈希，并支持 `WEB_UI_PASSWORD` 环境变量覆盖；开启 `trust_proxy: true` 时同样强制要求非空密码，修改密码重启后自动使旧会话失效）、SQLite 持久化会话哈希（`HttpOnly; SameSite=Lax`，受信任本机 HTTPS 反代自动加 `Secure`）、按客户端 IP 的暴力破解锁定与并发/全局限流、`Host` 白名单（回环地址 + `trusted_hosts`）、本机回环反代头信任边界（`trust_proxy`）、写接口 CSRF 校验、严格 CSP 以及全链路凭据脱敏。快照在巡检、切换控制循环及后台刷新完成后写入 SQLite；开启 `web_ui` 且启用账单功能时，即使未设置账单阈值，后台也会按 `billing.refresh_interval_min` 定时刷新账单并持久化月度汇总供管理台展示。
 
 OOS 通过 `duty=on` 选择当班实例。控制器为当班节点设置该标签，为其他节点删除 `duty` 标签；OOS 独立执行，标签变更存在时间窗口。配置及运行边界见 [OOS 指南](oos-setup.md)。

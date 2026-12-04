@@ -10,6 +10,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -24,6 +26,7 @@ from cdt_switcher.web.auth import (
     LoginRateLimiter,
     SessionManager,
     check_csrf,
+    credential_version,
     extract_client_ip,
     hash_password,
     hash_session_token,
@@ -100,14 +103,30 @@ class PasswordAndCLITests(unittest.TestCase):
 
 
 class WebUIConfigValidationTests(unittest.TestCase):
-    def test_rejects_legacy_status_page_with_migration_error(self):
+    def test_ignores_legacy_status_page_with_migration_warning(self):
         with tempfile.TemporaryDirectory() as d:
-            raw = example_config()
-            raw["status_page"] = {"enabled": True, "listen": "127.0.0.1:8788"}
-            with self.assertRaises(ValueError) as ctx:
-                m.load_config(_write_yaml(d, raw))
-            self.assertIn("status_page", str(ctx.exception))
-            self.assertIn("web_ui", str(ctx.exception))
+            # Disabled legacy status_page (matches old config.example.yaml) loads cleanly with warning
+            raw_off = example_config()
+            raw_off["status_page"] = {"enabled": False, "listen": "127.0.0.1:8788"}
+            with self.assertLogs("cdt_switcher", level="WARNING") as logs_off:
+                cfg_off = m.load_config(_write_yaml(d, raw_off))
+            self.assertFalse(cfg_off.web_ui.enabled)
+            joined_off = "\n".join(logs_off.output)
+            self.assertIn("status_page", joined_off)
+            self.assertIn("web_ui", joined_off)
+            self.assertNotIn("未知顶层配置字段", joined_off)
+
+            # Enabled legacy status_page also loads cleanly with urgent migration warning (does not raise)
+            raw_on = example_config()
+            raw_on["status_page"] = {"enabled": True, "listen": "127.0.0.1:8788"}
+            with self.assertLogs("cdt_switcher", level="WARNING") as logs_on:
+                cfg_on = m.load_config(_write_yaml(d, raw_on))
+            self.assertFalse(cfg_on.web_ui.enabled)
+            joined_on = "\n".join(logs_on.output)
+            self.assertIn("status_page", joined_on)
+            self.assertIn("已启用", joined_on)
+            self.assertIn("web_ui", joined_on)
+            self.assertNotIn("未知顶层配置字段", joined_on)
 
     def test_password_security_guard_rules_and_env_override(self):
         with tempfile.TemporaryDirectory() as d:
@@ -173,6 +192,27 @@ class WebUIConfigValidationTests(unittest.TestCase):
                 os.environ.pop("WEB_UI_PASSWORD", None)
                 with self.assertRaises(ValueError):
                     m.load_config(_write_yaml(d, raw))
+
+            # Read-only + trust_proxy=True + empty password -> requires password
+            raw["web_ui"] = {
+                "enabled": True,
+                "listen": "127.0.0.1:8788",
+                "password": "",
+                "read_only": True,
+                "trust_proxy": True,
+            }
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("WEB_UI_PASSWORD", None)
+                with self.assertRaises(ValueError):
+                    m.load_config(_write_yaml(d, raw))
+
+            # Read-only + trust_proxy=True + non-empty password -> allowed
+            raw["web_ui"]["password"] = "proxy-ro-password"
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("WEB_UI_PASSWORD", None)
+                cfg_proxy_ro = m.load_config(_write_yaml(d, raw))
+            self.assertTrue(cfg_proxy_ro.web_ui.trust_proxy)
+            self.assertTrue(cfg_proxy_ro.web_ui.read_only)
 
             # WEB_UI_PASSWORD env override satisfies guard & records env_overrides
             raw["web_ui"] = {
@@ -279,7 +319,22 @@ class ReverseProxyAndAuthUnitTests(unittest.TestCase):
         self.assertEqual(check_csrf("GET", {}, "127.0.0.1:8788"), (True, ""))
         self.assertFalse(check_csrf("POST", {}, "127.0.0.1:8788")[0])
         self.assertFalse(check_csrf("POST", {"X-Requested-With": "XMLHttpRequest"}, "127.0.0.1:8788")[0])
-        self.assertTrue(check_csrf("POST", {"X-Requested-With": "fetch"}, "127.0.0.1:8788")[0])
+        # Missing BOTH Origin and Referer must be rejected even with X-Requested-With: fetch
+        self.assertFalse(check_csrf("POST", {"X-Requested-With": "fetch"}, "127.0.0.1:8788")[0])
+        self.assertTrue(
+            check_csrf(
+                "POST",
+                {"X-Requested-With": "fetch", "Origin": "http://127.0.0.1:8788"},
+                "127.0.0.1:8788",
+            )[0]
+        )
+        self.assertTrue(
+            check_csrf(
+                "POST",
+                {"X-Requested-With": "fetch", "Referer": "http://127.0.0.1:8788/nodes"},
+                "127.0.0.1:8788",
+            )[0]
+        )
         self.assertTrue(
             check_csrf(
                 "POST",
@@ -387,6 +442,10 @@ class WebUIAuthHTTPTests(unittest.TestCase):
             store.close()
 
         return srv, cleanup
+
+    def _origin(self, srv) -> str:
+        host, port = srv.server_address[:2]
+        return f"http://{host}:{port}"
 
     def _request(self, srv, method: str, path: str, *, headers=None, body=None):
         host, port = srv.server_address[:2]
@@ -525,7 +584,24 @@ class WebUIAuthHTTPTests(unittest.TestCase):
             self.addCleanup(cleanup)
 
             # Missing X-Requested-With -> 403
-            st, _, raw = self._request(srv, "POST", "/api/auth/login", body={"password": "pw123"})
+            st, _, raw = self._request(
+                srv,
+                "POST",
+                "/api/auth/login",
+                headers={"Origin": self._origin(srv)},
+                body={"password": "pw123"},
+            )
+            self.assertEqual(st, 403)
+            self.assertEqual(json.loads(raw.decode("utf-8"))["error"], "csrf_failed")
+
+            # X-Requested-With: fetch but missing BOTH Origin and Referer -> 403
+            st, _, raw = self._request(
+                srv,
+                "POST",
+                "/api/auth/login",
+                headers={"X-Requested-With": "fetch"},
+                body={"password": "pw123"},
+            )
             self.assertEqual(st, 403)
             self.assertEqual(json.loads(raw.decode("utf-8"))["error"], "csrf_failed")
 
@@ -543,17 +619,44 @@ class WebUIAuthHTTPTests(unittest.TestCase):
             self.assertEqual(st, 403)
             self.assertEqual(json.loads(raw.decode("utf-8"))["error"], "csrf_failed")
 
+            # Valid X-Requested-With + matching Referer (without Origin) -> 200
+            st, _, raw = self._request(
+                srv,
+                "POST",
+                "/api/auth/login",
+                headers={
+                    "X-Requested-With": "fetch",
+                    "Referer": f"{self._origin(srv)}/login",
+                },
+                body={"password": "pw123"},
+            )
+            self.assertEqual(st, 200, raw)
+
+            # Valid X-Requested-With + matching Origin -> 200
+            st, _, raw = self._request(
+                srv,
+                "POST",
+                "/api/auth/login",
+                headers={
+                    "X-Requested-With": "fetch",
+                    "Origin": self._origin(srv),
+                },
+                body={"password": "pw123"},
+            )
+            self.assertEqual(st, 200, raw)
+
     def test_sqlite_session_persistence_across_restart_and_logout_single_and_all(self):
         with tempfile.TemporaryDirectory() as d:
             db_path = str(Path(d) / "sessions.db")
 
             # Start server instance #1 and create two sessions (device A & device B)
             srv1, cleanup1 = self._make_server(db_path=db_path, password="session-pass")
+            origin1 = self._origin(srv1)
             st1, h1, _ = self._request(
                 srv1,
                 "POST",
                 "/api/auth/login",
-                headers={"X-Requested-With": "fetch"},
+                headers={"X-Requested-With": "fetch", "Origin": origin1},
                 body={"password": "session-pass"},
             )
             self.assertEqual(st1, 200)
@@ -564,7 +667,7 @@ class WebUIAuthHTTPTests(unittest.TestCase):
                 srv1,
                 "POST",
                 "/api/auth/login",
-                headers={"X-Requested-With": "fetch"},
+                headers={"X-Requested-With": "fetch", "Origin": origin1},
                 body={"password": "session-pass"},
             )
             self.assertEqual(st2, 200)
@@ -574,7 +677,7 @@ class WebUIAuthHTTPTests(unittest.TestCase):
                 srv1,
                 "POST",
                 "/api/auth/login",
-                headers={"X-Requested-With": "fetch"},
+                headers={"X-Requested-With": "fetch", "Origin": origin1},
                 body={"password": "session-pass"},
             )
             self.assertEqual(st3, 200)
@@ -591,6 +694,7 @@ class WebUIAuthHTTPTests(unittest.TestCase):
             cleanup1()
             srv2, cleanup2 = self._make_server(db_path=db_path, password="session-pass")
             self.addCleanup(cleanup2)
+            origin2 = self._origin(srv2)
 
             # Both sessions survive restart
             for ck in (cookie_a, cookie_b, cookie_c):
@@ -605,7 +709,7 @@ class WebUIAuthHTTPTests(unittest.TestCase):
                 srv2,
                 "POST",
                 "/api/auth/logout",
-                headers={"Cookie": cookie_a, "X-Requested-With": "fetch"},
+                headers={"Cookie": cookie_a, "X-Requested-With": "fetch", "Origin": origin2},
             )
             self.assertEqual(st_lo, 200)
             self.assertIn("Max-Age=0", h_lo.get("set-cookie", ""))
@@ -622,7 +726,7 @@ class WebUIAuthHTTPTests(unittest.TestCase):
                 srv2,
                 "POST",
                 "/api/auth/logout?all=1",
-                headers={"Cookie": cookie_a, "X-Requested-With": "fetch"},
+                headers={"Cookie": cookie_a, "X-Requested-With": "fetch", "Origin": origin2},
             )
             self.assertEqual(st_unauth, 401)
 
@@ -631,13 +735,247 @@ class WebUIAuthHTTPTests(unittest.TestCase):
                 srv2,
                 "POST",
                 "/api/auth/logout?all=1",
-                headers={"Cookie": cookie_b, "X-Requested-With": "fetch"},
+                headers={"Cookie": cookie_b, "X-Requested-With": "fetch", "Origin": origin2},
             )
             self.assertEqual(st_all, 200)
 
             for ck in (cookie_b, cookie_c):
                 st_chk, _, _ = self._request(srv2, "GET", "/api/status", headers={"Cookie": ck})
                 self.assertEqual(st_chk, 401)
+
+    def test_password_rotation_revokes_existing_sessions(self):
+        with tempfile.TemporaryDirectory() as d:
+            db_path = str(Path(d) / "rotation.db")
+            pw_a = hash_password("password-A")
+            pw_b = hash_password("password-B")
+
+            # Server 1 with password A -> create session
+            srv1, cleanup1 = self._make_server(db_path=db_path, password=pw_a)
+            st1, h1, raw1 = self._request(
+                srv1,
+                "POST",
+                "/api/auth/login",
+                headers={"X-Requested-With": "fetch", "Origin": self._origin(srv1)},
+                body={"password": "password-A"},
+            )
+            self.assertEqual(st1, 200, raw1)
+            cookie_a = _extract_cookie_pair(h1["set-cookie"])
+            cleanup1()
+
+            # Restart with SAME password A -> session stays valid
+            srv2, cleanup2 = self._make_server(db_path=db_path, password=pw_a)
+            st2, _, raw2 = self._request(srv2, "GET", "/api/auth/me", headers={"Cookie": cookie_a})
+            self.assertEqual(st2, 200)
+            self.assertTrue(json.loads(raw2.decode("utf-8"))["authenticated"])
+            st2_status, _, _ = self._request(srv2, "GET", "/api/status", headers={"Cookie": cookie_a})
+            self.assertEqual(st2_status, 200)
+            cleanup2()
+
+            # Restart with rotated password B -> old session is immediately 401 invalid
+            srv3, cleanup3 = self._make_server(db_path=db_path, password=pw_b)
+            self.addCleanup(cleanup3)
+            st3_status, _, _ = self._request(srv3, "GET", "/api/status", headers={"Cookie": cookie_a})
+            self.assertEqual(st3_status, 401)
+            st3_me, _, raw3_me = self._request(srv3, "GET", "/api/auth/me", headers={"Cookie": cookie_a})
+            self.assertEqual(st3_me, 200)
+            self.assertFalse(json.loads(raw3_me.decode("utf-8"))["authenticated"])
+
+            # Unit-level check: SessionManager rejects mismatched cred_version even if injected directly
+            store = m.StateStore(str(Path(d) / "mgr.db"))
+            self.addCleanup(store.close)
+            mgr_a = SessionManager(store, ttl_hours=1, cred_version=credential_version("pass-A"))
+            tok = mgr_a.create_session(ip="127.0.0.1", ua="unittest")
+            self.assertIsNotNone(mgr_a.verify_session(tok))
+
+            mgr_a_restarted = SessionManager(store, ttl_hours=1, cred_version=credential_version("pass-A"))
+            self.assertIsNotNone(mgr_a_restarted.verify_session(tok))
+
+            mgr_b = SessionManager(store, ttl_hours=1, cred_version=credential_version("pass-B"))
+            self.assertIsNone(mgr_b.verify_session(tok))
+
+    def test_pre_scrypt_reservation_bounds_concurrency_and_blocks_burst_bypass(self):
+        # 1. Unit check on LoginRateLimiter.reserve / finish
+        now = [2000.0]
+        limiter = LoginRateLimiter(
+            ip_max_failures=5,
+            max_concurrent=2,
+            time_fn=lambda: now[0],
+        )
+        ok1, r1 = limiter.reserve("203.0.113.10")
+        ok2, r2 = limiter.reserve("203.0.113.11")
+        ok3, r3 = limiter.reserve("203.0.113.12")
+        self.assertEqual((ok1, r1), (True, 0))
+        self.assertEqual((ok2, r2), (True, 0))
+        self.assertEqual((ok3, r3), (False, 2))
+        limiter.finish("203.0.113.10", success=True)
+        limiter.finish("203.0.113.11", success=True)
+
+        # After 4 failures on one IP, only 1 concurrent slot can be reserved for that IP
+        for _ in range(4):
+            ok, _ = limiter.reserve("203.0.113.20")
+            self.assertTrue(ok)
+            limiter.finish("203.0.113.20", success=False)
+        ok_last, _ = limiter.reserve("203.0.113.20")
+        ok_burst, retry_burst = limiter.reserve("203.0.113.20")
+        self.assertTrue(ok_last)
+        self.assertFalse(ok_burst)
+        self.assertGreater(retry_burst, 0)
+        limiter.finish("203.0.113.20", success=False)
+        self.assertEqual(limiter.check("203.0.113.20"), 600)
+
+        # 2. HTTP concurrent test: verify simultaneous verify_password calls never exceed max_concurrent (2)
+        #    and concurrent burst cannot bypass per-IP 5-failure lockout!
+        with tempfile.TemporaryDirectory() as d:
+            db_path = str(Path(d) / "conc.db")
+            srv, cleanup = self._make_server(
+                db_path=db_path,
+                password="correct-password",
+                trust_proxy=True,
+                trusted_hosts=["cdt.example.com"],
+            )
+            self.addCleanup(cleanup)
+
+            counter_lock = threading.Lock()
+            active = 0
+            max_active = 0
+            total_calls = 0
+            two_entered = threading.Event()
+            release = threading.Event()
+
+            def slow_verify(pw: str, configured: str) -> bool:
+                nonlocal active, max_active, total_calls
+                with counter_lock:
+                    active += 1
+                    total_calls += 1
+                    if active > max_active:
+                        max_active = active
+                    if active >= 2:
+                        two_entered.set()
+                try:
+                    release.wait(timeout=3.0)
+                    return pw == configured
+                finally:
+                    with counter_lock:
+                        active -= 1
+
+            with patch("cdt_switcher.web.server.verify_password", side_effect=slow_verify):
+                # Launch 5 concurrent login attempts across different IPs -> at most 2 enter verify_password
+                statuses_batch1: list[int] = []
+                batch1_lock = threading.Lock()
+                host, port = srv.server_address[:2]
+                conns1 = [http.client.HTTPConnection(host, port, timeout=5) for _ in range(5)]
+                for conn in conns1:
+                    conn.connect()
+                start_barrier = threading.Barrier(5)
+
+                def worker_batch1(idx: int, conn: http.client.HTTPConnection) -> None:
+                    try:
+                        start_barrier.wait(timeout=3.0)
+                        payload = json.dumps({"password": "wrong-password"}).encode("utf-8")
+                        conn.request(
+                            "POST",
+                            "/api/auth/login",
+                            body=payload,
+                            headers={
+                                "Content-Type": "application/json",
+                                "Host": "cdt.example.com",
+                                "Origin": "https://cdt.example.com",
+                                "X-Requested-With": "fetch",
+                                "X-Forwarded-For": f"198.51.100.{idx + 1}",
+                            },
+                        )
+                        resp = conn.getresponse()
+                        resp.read()
+                        with batch1_lock:
+                            statuses_batch1.append(resp.status)
+                    finally:
+                        conn.close()
+
+                threads1 = [threading.Thread(target=worker_batch1, args=(i, c)) for i, c in enumerate(conns1)]
+                for t in threads1:
+                    t.start()
+                self.assertTrue(two_entered.wait(timeout=3.0), "expected 2 concurrent verify_password calls")
+                # Give excess requests time to hit 429 while the 2 slots are occupied
+                time.sleep(0.15)
+                release.set()
+                for t in threads1:
+                    t.join(timeout=5.0)
+
+                self.assertLessEqual(max_active, 2)
+                self.assertEqual(statuses_batch1.count(401), 2)
+                self.assertEqual(statuses_batch1.count(429), 3)
+
+                # Now test per-IP 5-failure lockout cannot be bypassed by a concurrent burst:
+                # 4 sequential failures first (fast)
+                ip_target = "198.51.100.200"
+                ip_headers = {
+                    "Host": "cdt.example.com",
+                    "Origin": "https://cdt.example.com",
+                    "X-Requested-With": "fetch",
+                    "X-Forwarded-For": ip_target,
+                }
+                for _ in range(4):
+                    st, _, _ = self._request(
+                        srv, "POST", "/api/auth/login", headers=ip_headers, body={"password": "wrong"}
+                    )
+                    self.assertEqual(st, 401)
+
+                # Pause inside verify_password and send 4 concurrent requests from ip_target
+                release.clear()
+                one_entered = threading.Event()
+                burst_calls = 0
+
+                def slow_burst_verify(pw: str, configured: str) -> bool:
+                    nonlocal burst_calls
+                    with counter_lock:
+                        burst_calls += 1
+                        one_entered.set()
+                    release.wait(timeout=3.0)
+                    return pw == configured
+
+                with patch("cdt_switcher.web.server.verify_password", side_effect=slow_burst_verify):
+                    statuses_burst: list[int] = []
+                    conns2 = [http.client.HTTPConnection(host, port, timeout=5) for _ in range(4)]
+                    for conn in conns2:
+                        conn.connect()
+                    burst_barrier = threading.Barrier(4)
+
+                    def worker_burst(conn: http.client.HTTPConnection) -> None:
+                        try:
+                            burst_barrier.wait(timeout=3.0)
+                            payload = json.dumps({"password": "wrong"}).encode("utf-8")
+                            conn.request(
+                                "POST",
+                                "/api/auth/login",
+                                body=payload,
+                                headers={"Content-Type": "application/json", **ip_headers},
+                            )
+                            resp = conn.getresponse()
+                            resp.read()
+                            with batch1_lock:
+                                statuses_burst.append(resp.status)
+                        finally:
+                            conn.close()
+
+                    threads2 = [threading.Thread(target=worker_burst, args=(c,)) for c in conns2]
+                    for t in threads2:
+                        t.start()
+                    self.assertTrue(one_entered.wait(timeout=3.0))
+                    time.sleep(0.15)
+                    release.set()
+                    for t in threads2:
+                        t.join(timeout=5.0)
+
+                self.assertEqual(burst_calls, 1)
+                self.assertEqual(statuses_burst.count(401), 1)
+                self.assertEqual(statuses_burst.count(429), 3)
+
+                # Immediately locked out even with the correct password
+                st_after, _, raw_after = self._request(
+                    srv, "POST", "/api/auth/login", headers=ip_headers, body={"password": "correct-password"}
+                )
+                self.assertEqual(st_after, 429)
+                self.assertEqual(json.loads(raw_after.decode("utf-8"))["error"], "rate_limited")
 
     def test_expired_session_rejected_and_cleaned_up(self):
         with tempfile.TemporaryDirectory() as d:
