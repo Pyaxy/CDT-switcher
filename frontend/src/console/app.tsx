@@ -141,7 +141,12 @@ function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stal
 }
 
 const actionText = {
-  switch: { title: '确认节点轮换', description: '接替节点通过 TCP 探测后，才会停止原节点。', button: '确认轮换' },
+  switch: {
+    title: '确认节点轮换',
+    description: '接替节点通过 TCP 探测后才会停止原节点；若预计节点无库存，系统会自动改选其他可用备用节点。',
+    explicitDescription: '接替节点通过 TCP 探测后，才会停止原节点。',
+    button: '确认轮换',
+  },
   resume: { title: '恢复自动调度', description: '解除保护停机或空转状态，尝试启动符合资格的节点并恢复转发。', button: '确认恢复' },
   breaker: { title: '全局保护停机', description: '所有受管实例将进入节省停机，转发服务会中断。', button: '立即停机' },
 }
@@ -180,13 +185,17 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
   const node = snapshot?.accounts.find(account => account.key === nodeKey)
   const duty = snapshot?.accounts.find(item => item.key === snapshot.duty)
   const moving = snapshot?.state === 'TRANSITION' || Boolean(snapshot?.transition?.step)
+  const breaking = Boolean(snapshot?.transition?.breaker)
   const locked = Boolean(auth.read_only || stale || error || !snapshot || moving || busy || settling)
+  // Emergency breaker can preempt any non-breaker transition (rotator.submit_intent('BREAKER'))
+  const breakerLocked = Boolean(auth.read_only || stale || error || !snapshot || busy || settling || snapshot.state === 'BREAKER' || breaking)
   const candidate = snapshot && nextCandidates(snapshot)[0]
   const target = operation?.target ? snapshot?.accounts.find(account => account.key === operation.target) : candidate
   const display = useLastPresent(operation ? { request: operation, target, duty, token } : undefined)
   const confirm = display && actionText[display.request.kind]
-  const cannotSubmit = !operation || locked || (operation?.kind === 'breaker' && token !== 'CONFIRM') ||
-    (operation?.kind === 'switch' && (!target || target.eligibility_reasons.length > 0 || snapshot?.state === 'BREAKER'))
+  const opLocked = operation?.kind === 'breaker' ? breakerLocked : locked
+  const cannotSubmit = !operation || opLocked || (operation?.kind === 'breaker' && token !== 'CONFIRM') ||
+    (operation?.kind === 'switch' && (!target || target.key === snapshot?.duty || target.eligibility_reasons.length > 0 || snapshot?.state === 'BREAKER'))
 
   function navigate(screen: ConsoleScreen, account?: string) {
     if (screen !== route.screen || account !== route.account) {
@@ -203,7 +212,8 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
     setNodeKey(key)
   }
   function openOperation(request: OperationRequest) {
-    if (locked) return
+    const isLocked = request.kind === 'breaker' ? breakerLocked : locked
+    if (isLocked) return
     const element = document.activeElement
     actionAnchor.current = element instanceof HTMLElement && element.getAttribute('role') !== 'menuitem' ? element :
       document.querySelector<HTMLButtonElement>('.page-actions button')
@@ -215,6 +225,8 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
     if (!operation || cannotSubmit) return
     setBusy(true)
     try {
+      // Overview auto-switch sends undefined so backend retains NoStock auto-failover;
+      // Nodes/NodeSheet targeted switch sends explicit account.
       const result = operation.kind === 'switch' ? await api.actionSwitch(operation.target)
         : operation.kind === 'resume' ? await api.actionResume() : await api.actionBreaker()
       if (!result.ok) throw new Error(result.error || result.message || '操作失败')
@@ -241,7 +253,7 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
       : active === 'settings' ? <Settings auth={auth} order={order} onAuth={checkAuth} onTelegram={() => navigate('telegram')} />
       : active === 'telegram' ? <TelegramView />
       : !snapshot ? error ? <Empty text={error} retry={() => refresh()} /> : <Pending text="正在获取调度状态…" />
-      : active === 'overview' ? <Overview snapshot={snapshot} auth={auth} locked={locked} stale={stale || Boolean(error)} now={now}
+      : active === 'overview' ? <Overview snapshot={snapshot} auth={auth} locked={locked} breakerLocked={breakerLocked} stale={stale || Boolean(error)} now={now}
         onAction={openOperation} onNode={openNode} onStatus={() => navigate('state')} onNodes={() => navigate('nodes')}
         onUsage={() => navigate('analytics')} onActivity={() => navigate('activity')} />
       : <Nodes snapshot={snapshot} auth={auth} locked={locked} stale={stale || Boolean(error)} onDetail={openNode}
@@ -263,7 +275,11 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
               <div><dt>{display.request.target ? '接替节点' : '预计接替'}</dt><dd>{nodeName(display.target)}</dd></div>
             </dl>}
           <AlertDialogDescription className="operation-description">
-            {display.request.kind === 'switch' && !display.duty ? '调度器将启动符合接管条件的节点并探测 TCP 端口。' : confirm.description}
+            {display.request.kind === 'switch' && !display.duty
+              ? '调度器将启动符合接管条件的节点并探测 TCP 端口。'
+              : display.request.kind === 'switch' && display.request.target
+                ? actionText.switch.explicitDescription
+                : confirm.description}
           </AlertDialogDescription>
           {display.request.kind === 'breaker' && <div className="confirm-field"><Label htmlFor="breaker-token">输入 <code>CONFIRM</code> 确认操作</Label><Input id="breaker-token" className="mono-meta" placeholder="CONFIRM" autoComplete="off" value={display.token}
             onChange={event => setToken(event.target.value)} onKeyDown={confirmOnEnter} /></div>}

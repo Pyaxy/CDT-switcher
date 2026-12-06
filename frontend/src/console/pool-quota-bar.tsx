@@ -186,23 +186,61 @@ export function PoolQuotaBar({
 
   const metrics = useMemo(() => {
     let totalBudget = 0
+    let sampledBudget = 0
     let totalUsed = 0
     let totalRemain = 0
+    let sampledCount = 0
+    let staleOnlyCount = 0
+    let missingOnlyCount = 0
+    let anyRealtimeDominates = false
     let latestSample: string | null = null
+
     const items = fleet.map((node, idx) => {
       const cap = slotCapOf(node)
       const threshold = node.traffic_threshold_gb > 0 ? node.traffic_threshold_gb : 190
-      const used = node.traffic_current_month === false || node.traffic_gb == null ? 0 : Math.max(0, node.traffic_gb)
-      const remain = Math.max(0, threshold - used)
+      // Preserve historical current-month CDT reading for traceability,
+      // but exclude stale CDT snapshots from trusted protection usage & remaining totals.
+      const rawCdtUsed = node.traffic_current_month === false || node.traffic_gb == null
+        ? null
+        : Math.max(0, node.traffic_gb)
+      const cdtStale = rawCdtUsed != null && Boolean(node.traffic_stale)
+      const freshCdtUsed = rawCdtUsed != null && !node.traffic_stale ? rawCdtUsed : null
+      const rt = node.realtime_traffic
+      // Match scheduler: fresh realtime sample counts toward effective usage;
+      // a breached realtime reading also triggers protection regardless of staleness.
+      const rtUsed = rt?.gb != null && (!rt.stale || rt.gb >= threshold)
+        ? Math.max(0, rt.gb)
+        : null
+      const used: number | null = freshCdtUsed != null && rtUsed != null
+        ? Math.max(freshCdtUsed, rtUsed)
+        : (freshCdtUsed ?? rtUsed)
+      const sampled = used != null
+      const staleOnly = !sampled && cdtStale
+      const realtimeDominates = rtUsed != null && (freshCdtUsed == null || rtUsed > freshCdtUsed)
+      const remain: number | null = used != null ? Math.max(0, threshold - used) : null
+
       totalBudget += threshold
-      totalUsed += used
-      totalRemain += remain
-      if (node.traffic_updated_at && (!latestSample || node.traffic_updated_at > latestSample)) {
-        latestSample = node.traffic_updated_at
+      if (sampled) {
+        sampledCount += 1
+        sampledBudget += threshold
+        totalUsed += used
+        totalRemain += remain!
+        const nodeSampleStamp = realtimeDominates
+          ? (rt?.updated_at || node.traffic_updated_at)
+          : (node.traffic_updated_at || rt?.updated_at)
+        if (nodeSampleStamp && (!latestSample || nodeSampleStamp > latestSample)) {
+          latestSample = nodeSampleStamp
+        }
+      } else if (staleOnly) {
+        staleOnlyCount += 1
+      } else {
+        missingOnlyCount += 1
       }
+      if (realtimeDominates) anyRealtimeDominates = true
+
       const isDuty = !stale && snapshot.duty === node.key
-      const breached = used >= threshold
-      const restricted = !isDuty && !breached && node.eligibility_reasons.length > 0
+      const breached = used != null && used >= threshold
+      const restricted = !isDuty && !breached && (staleOnly || node.eligibility_reasons.length > 0)
       const protectPct = Math.min(97, (threshold / cap) * 100)
       const warnPct = Math.max(10, Math.min(protectPct - 10, (threshold * 0.85 / cap) * 100))
       const tier = isDuty ? 'duty' : breached ? 'capped' : idx % 2 === 1 ? 'standby-a' : 'standby-b'
@@ -215,11 +253,30 @@ export function PoolQuotaBar({
             : idx % 2 === 1
               ? 'color-mix(in srgb, var(--foreground) 52%, var(--background))'
               : 'color-mix(in srgb, var(--foreground) 38%, var(--background))'
-      return { node, cap, threshold, used, remain, isDuty, breached, protectPct, warnPct, tier, swatch }
+      return {
+        node, cap, threshold, rawCdtUsed, cdtStale, rtUsed, used, remain, sampled, staleOnly, realtimeDominates,
+        isDuty, breached, protectPct, warnPct, tier, swatch,
+      }
     })
-    const displayTotal = mode === 'used' ? totalUsed : totalRemain
-    const displayPct = totalBudget > 0 ? Math.min(100, (displayTotal / totalBudget) * 100) : 0
-    return { items, totalBudget, totalUsed, totalRemain, displayTotal, displayPct, latestSample }
+
+    const missingCount = Math.max(0, items.length - sampledCount)
+    const incomplete = missingCount > 0
+    const displayBudget = sampledCount > 0 ? sampledBudget : totalBudget
+    const displayTotal: number | null = sampledCount > 0 ? (mode === 'used' ? totalUsed : totalRemain) : null
+    const displayPct: number | null = displayTotal != null && displayBudget > 0
+      ? Math.min(100, (displayTotal / displayBudget) * 100)
+      : null
+    const coverageParts: string[] = []
+    if (staleOnlyCount > 0) coverageParts.push(`${staleOnlyCount} 过期`)
+    if (missingOnlyCount > 0) coverageParts.push(`${missingOnlyCount} 待采样`)
+    const coverageNote = sampledCount === 0
+      ? (staleOnlyCount > 0 && missingOnlyCount === 0 ? '采样均已过期' : '本月暂无有效采样')
+      : `已采样 ${sampledCount}/${items.length} 节点${coverageParts.length ? `（${coverageParts.join(' · ')}）` : ''}`
+    return {
+      items, totalBudget, sampledBudget, displayBudget, totalUsed, totalRemain,
+      sampledCount, missingCount, staleOnlyCount, missingOnlyCount, incomplete, coverageNote, anyRealtimeDominates,
+      displayTotal, displayPct, latestSample,
+    }
   }, [fleet, mode, snapshot.duty, stale])
 
   const hoveredItem = hoveredKey ? metrics.items.find(item => item.node.key === hoveredKey) ?? null : null
@@ -248,20 +305,26 @@ export function PoolQuotaBar({
             <span>{metrics.items.length} 节点</span>
             <span aria-hidden="true">·</span>
             <span>{stale ? `上次 ${candidates.length} 节点可接管` : `${candidates.length} 节点可接管`}</span>
+            {metrics.incomplete && <>
+              <span aria-hidden="true">·</span>
+              <span className="text-warn">{metrics.coverageNote}</span>
+            </>}
           </div>
           <div className="pool-hero-readout">
             <span className="pool-hero-number">
-              {reduced
-                ? formatNumber(metrics.displayTotal, 1)
-                : <NumberFlow
-                    value={Number(metrics.displayTotal.toFixed(1))}
-                    format={{ minimumFractionDigits: 1, maximumFractionDigits: 1 }}
-                    transformTiming={{ duration: 300, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
-                    spinTiming={{ duration: 300, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
-                  />}
+              {metrics.displayTotal == null
+                ? '—'
+                : reduced
+                  ? formatNumber(metrics.displayTotal, 1)
+                  : <NumberFlow
+                      value={Number(metrics.displayTotal.toFixed(1))}
+                      format={{ minimumFractionDigits: 1, maximumFractionDigits: 1 }}
+                      transformTiming={{ duration: 300, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
+                      spinTiming={{ duration: 300, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
+                    />}
             </span>
-            <span className="pool-hero-cap">/ {formatNumber(metrics.totalBudget, 0)} GB</span>
-            <span className="pool-hero-pct">
+            <span className="pool-hero-cap">/ {formatNumber(metrics.displayBudget, 0)} GB</span>
+            {metrics.displayPct != null && <span className="pool-hero-pct">
               · {reduced
                 ? `${metrics.displayPct.toFixed(1)}%`
                 : <NumberFlow
@@ -271,7 +334,7 @@ export function PoolQuotaBar({
                     transformTiming={{ duration: 300, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
                     spinTiming={{ duration: 300, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
                   />}
-            </span>
+            </span>}
           </div>
         </div>
 
@@ -287,12 +350,14 @@ export function PoolQuotaBar({
           <div className="pool-unified-bar" role="group" aria-label="各节点 CDT 流量分布">
             {metrics.items.map((item, idx) => {
               const value = mode === 'used' ? item.used : item.remain
-              const fillFrac = mode === 'used'
-                ? Math.max(0, Math.min(1, item.used / item.cap))
-                : Math.max(0, Math.min(1, item.remain / item.threshold))
+              const fillFrac = !item.sampled
+                ? 0
+                : mode === 'used'
+                  ? Math.max(0, Math.min(1, item.used! / item.cap))
+                  : Math.max(0, Math.min(1, item.remain! / item.threshold))
               const isHovered = hoveredKey === item.node.key
               const isDimmed = hoveredKey != null && !isHovered
-              const overflowPct = mode === 'used' && item.used > item.threshold
+              const overflowPct = mode === 'used' && item.used != null && item.used > item.threshold
                 ? Math.min(100 - item.protectPct, ((item.used - item.threshold) / item.cap) * 100)
                 : 0
               return <button
@@ -305,7 +370,12 @@ export function PoolQuotaBar({
                 className="pool-node-seg"
                 data-hovered={isHovered || undefined}
                 data-dimmed={isDimmed || undefined}
-                aria-label={`${nodeName(item.node)}：${mode === 'used' ? '已用' : '保护余量'} ${formatNumber(value, 1)} / ${formatNumber(item.threshold, 0)} GB`}
+                data-unsampled={!item.sampled || undefined}
+                aria-label={`${nodeName(item.node)}：${item.staleOnly
+                  ? `采样已过期（上次 ${formatNumber(item.rawCdtUsed, 1)} GB）`
+                  : !item.sampled
+                    ? '本月暂无有效采样'
+                    : `${mode === 'used' ? '已用' : '保护余量'} ${formatNumber(value, 1)} / ${formatNumber(item.threshold, 0)} GB`}`}
                 onMouseEnter={() => focusNode(item.node.key)}
                 onFocus={() => focusNode(item.node.key)}
                 onBlur={() => focusNode(null)}
@@ -327,7 +397,7 @@ export function PoolQuotaBar({
                     style={{ left: `${item.protectPct}%`, width: `${overflowPct}%` }}
                   />}
                   <SlotParticles
-                    active={item.isDuty && mode === 'used'}
+                    active={item.isDuty && item.sampled && mode === 'used'}
                     duty={item.isDuty}
                     fillFraction={fillFrac}
                     reduced={reduced}
@@ -376,7 +446,13 @@ export function PoolQuotaBar({
               <span className="pool-legend-swatch" style={{ background: item.swatch }} />
               <span className="pool-legend-name">{nodeName(item.node)}</span>
             </span>
-            <span className="pool-legend-val mono-meta">{formatNumber(val, 1)} GB</span>
+            <span className={item.staleOnly ? 'pool-legend-val mono-meta text-warn' : 'pool-legend-val mono-meta'}>
+              {item.sampled
+                ? `${formatNumber(val, 1)} GB`
+                : item.staleOnly
+                  ? (mode === 'used' ? `${formatNumber(item.rawCdtUsed, 1)} GB 过期` : '采样过期')
+                  : '待采样'}
+            </span>
           </button>
         })}
       </div>
@@ -389,7 +465,14 @@ export function PoolQuotaBar({
             <span><i className="pool-lg-warn" />85% 预警</span>
             <span><i className="pool-lg-pin" />保护阈值</span>
             <span><i className="pool-lg-pin" data-breached="true" />已超限</span>
-          </> : <span>按单机保护阈值计算可用余量</span>}
+            {metrics.anyRealtimeDominates && <span>· 含实时流量保护口径</span>}
+          </> : <span>
+            {metrics.incomplete
+              ? `按有效采样 ${metrics.sampledCount}/${metrics.items.length} 节点保护阈值计算，过期与缺样节点未计入`
+              : metrics.anyRealtimeDominates
+                ? '按单机保护阈值与实时流量较大值计算可用余量'
+                : '按单机保护阈值计算可用余量'}
+          </span>}
         </div>
         <div className="pool-footer-meta mono-meta">
           {billingSummary && <>
@@ -409,7 +492,7 @@ export function PoolQuotaBar({
     {typeof document !== 'undefined' && createPortal(
       <AnimatePresence>
         {hoveredItem && (() => {
-          const { node, threshold, used, remain, isDuty, breached, swatch } = hoveredItem
+          const { node, threshold, rawCdtUsed, cdtStale, rtUsed, used, remain, sampled, staleOnly, isDuty, breached, swatch } = hoveredItem
           const obs = getObsStatusMeta(node.status)
           const probe = isDuty ? probeOf(node, now, snapshot.stale_after_sec || 180, stale) : null
           const reason = node.eligibility_reasons[0]
@@ -445,9 +528,29 @@ export function PoolQuotaBar({
             </div>
             <dl className="pool-hc-grid mono-meta">
               <dt>单机 CDT</dt>
-              <dd>{formatNumber(used, 1)} / {formatNumber(threshold, 0)} GB</dd>
+              <dd className={cdtStale ? 'text-warn' : undefined}>
+                {rawCdtUsed != null
+                  ? `${formatNumber(rawCdtUsed, 1)} / ${formatNumber(threshold, 0)} GB${cdtStale ? '（已过期）' : ''}`
+                  : '本月暂无采样'}
+              </dd>
+              {cdtStale && node.traffic_updated_at && <>
+                <dt>上次采样</dt>
+                <dd className="text-warn">{formatCompactStamp(node.traffic_updated_at)}</dd>
+              </>}
+              {rtUsed != null && <>
+                <dt>实时流量</dt>
+                <dd>{formatNumber(rtUsed, 1)} GB{node.realtime_traffic?.provider ? ` (${node.realtime_traffic.provider})` : ''}</dd>
+              </>}
               <dt>保护余量</dt>
-              <dd>{used < threshold ? `余 ${formatNumber(remain, 1)} GB` : `已超 ${formatNumber(used - threshold, 1)} GB`}</dd>
+              <dd className={!sampled ? 'text-warn' : undefined}>
+                {staleOnly
+                  ? '未知（采样过期）'
+                  : !sampled
+                    ? '未知（待采样）'
+                    : used! < threshold
+                      ? `余 ${formatNumber(remain, 1)} GB`
+                      : `已超 ${formatNumber(used! - threshold, 1)} GB`}
+              </dd>
               <dt>{isDuty ? '服务探测' : '接管资格'}</dt>
               <dd className={eligClass}>{eligText}</dd>
               <dt>运行{billingEnabled ? ' · 账单' : ''}</dt>

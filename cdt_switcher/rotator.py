@@ -2173,9 +2173,13 @@ class Rotator:
                     return
                 if obs is not None:
                     self._last_obs = dict(obs)
-                present = None if obs is None else [a for a in self.cfg.accounts
-                                                     if obs[a].obs != OBS_NOT_FOUND]
-                to = self._select_target(runtimes, accounts=present)
+                present = [a for a in self.cfg.accounts
+                           if obs is None or obs[a].obs != OBS_NOT_FOUND]
+                # 手动自动轮换优先迁离当前当班节点；若无其他可用备用再回退到全集。
+                preferred = [a for a in present if a != from_] if (reason == "manual" and from_) else present
+                to = self._select_target(runtimes, accounts=preferred)
+                if to is None and preferred is not present:
+                    to = self._select_target(runtimes, accounts=present)
                 if to is None:
                     if self._select_target(runtimes, include_cooling=True, accounts=present) is None:
                         self._start_transition(breaker=True, reason="no_eligible")

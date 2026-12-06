@@ -13,11 +13,19 @@ export type Operation = 'switch' | 'resume' | 'breaker'
 export interface OperationRequest { kind: Operation; target?: string }
 
 function DutyMetricsStrip({ node, stale, billingEnabled }: { node: AccountStatus; stale: boolean; billingEnabled: boolean }) {
-  const amount = node.traffic_current_month === false ? null : node.traffic_gb
+  const cdtAmount = node.traffic_current_month === false ? null : node.traffic_gb
   const limit = node.traffic_threshold_gb
-  const fresh = !stale && !node.traffic_stale && amount != null
-  const exceeded = fresh && limit > 0 && amount >= limit
-  const high = !exceeded && fresh && limit > 0 && (amount / limit) * 100 >= 85
+  const rt = node.realtime_traffic
+  const rtAmount = rt?.gb != null && (!rt.stale || (limit > 0 && rt.gb >= limit)) ? Math.max(0, rt.gb) : null
+  const cdtFresh = !stale && !node.traffic_stale && cdtAmount != null
+  const freshCdtAmount = cdtFresh ? Math.max(0, cdtAmount) : null
+  const effectiveAmount = freshCdtAmount != null && rtAmount != null
+    ? Math.max(freshCdtAmount, rtAmount)
+    : (freshCdtAmount ?? rtAmount)
+  const rtDominates = rtAmount != null && (freshCdtAmount == null || rtAmount > freshCdtAmount)
+  const effectiveFresh = !stale && effectiveAmount != null
+  const exceeded = effectiveFresh && limit > 0 && effectiveAmount != null && effectiveAmount >= limit
+  const high = !exceeded && effectiveFresh && limit > 0 && effectiveAmount != null && (effectiveAmount / limit) * 100 >= 85
 
   const rtLimit = node.runtime_limit_hours
   const rtHigh = rtLimit > 0 && node.runtime_hours >= rtLimit
@@ -29,16 +37,24 @@ function DutyMetricsStrip({ node, stale, billingEnabled }: { node: AccountStatus
     : ''
   const billHigh = billLimit != null && bill?.amount != null && bill.amount >= billLimit
 
+  const cdtNote = rtDominates
+    ? <span className={exceeded ? 'text-danger' : 'text-warn'}>
+        {rt?.provider || '实时'} {formatGb(rtAmount, 1)}{cdtAmount == null ? '（CDT 暂无采样）' : ''}
+      </span>
+    : (!stale && node.traffic_current_month === false)
+      ? '本月暂无采样'
+      : node.traffic_stale ? <span className="text-warn">采样已过期</span> : undefined
+
   const items: MetricStripItem[] = [
     {
       key: 'cdt',
       label: '本月 CDT',
-      value: formatNumber(amount, 1),
+      value: formatNumber(cdtAmount, 1),
       suffix: limit > 0 ? '/ ' + formatNumber(limit, Number.isInteger(limit) ? 0 : 1) + ' GB' : 'GB',
-      meta: fresh && limit > 0 ? '· ' + (amount < limit ? '余 ' + formatGb(limit - amount, 1) : '已达阈值') : undefined,
-      note: (!stale && node.traffic_current_month === false)
-        ? '本月暂无采样'
-        : node.traffic_stale ? <span className="text-warn">采样已过期</span> : undefined,
+      meta: effectiveFresh && limit > 0 && effectiveAmount != null
+        ? '· ' + (effectiveAmount < limit ? '余 ' + formatGb(limit - effectiveAmount, 1) : '已达阈值')
+        : undefined,
+      note: cdtNote,
       tone: exceeded ? 'danger' : high ? 'warn' : 'default',
     },
     {
@@ -110,14 +126,15 @@ function Incident({ node, now, reachable, candidates, onNode, onNodes, onUsage }
   </section>
 }
 
-export function Overview({ snapshot, auth, locked, stale, now, onAction, onNode, onStatus, onNodes, onUsage, onActivity }: {
-  snapshot: StatusResponse; auth: AuthMeResponse; locked: boolean; stale: boolean; now: number
+export function Overview({ snapshot, auth, locked, breakerLocked, stale, now, onAction, onNode, onStatus, onNodes, onUsage, onActivity }: {
+  snapshot: StatusResponse; auth: AuthMeResponse; locked: boolean; breakerLocked: boolean; stale: boolean; now: number
   onAction: (request: OperationRequest) => void; onNode: (key: string) => void; onStatus: () => void; onNodes: () => void
   onUsage: () => void; onActivity: () => void
 }) {
   const duty = snapshot.accounts.find(node => node.key === snapshot.duty)
   const candidates = nextCandidates(snapshot)
   const moving = snapshot.state === 'TRANSITION' || Boolean(snapshot.transition?.step)
+  const breaking = Boolean(snapshot.transition?.breaker)
   const breaker = snapshot.state === 'BREAKER'
   const degradedZero = snapshot.state === 'DEGRADED_ZERO'
   const shouldResume = breaker || degradedZero
@@ -130,13 +147,16 @@ export function Overview({ snapshot, auth, locked, stale, now, onAction, onNode,
   const recyclingNodes = snapshot.accounts.filter(node => node.lock_recycling)
   const events = snapshot.events.slice(0, 4)
 
+  const showBreakerBtn = !breaker && !breaking
+  const showPrimaryBtn = !moving && (shouldResume || stale || candidates.length > 0)
+
   return <>
-    <PageHeader title="总览" controls={!moving && <>
-      {!breaker && <Button variant="outline" className="action-danger-fuse" disabled={locked}
+    <PageHeader title="总览" controls={(showBreakerBtn || showPrimaryBtn) && <>
+      {showBreakerBtn && <Button variant="outline" className="action-danger-fuse" disabled={breakerLocked}
         onClick={() => onAction({ kind: 'breaker' })}>
         <ShieldAlert size={14} />保护停机
       </Button>}
-      {(shouldResume || stale || candidates.length > 0) && <Button variant="default" className="action-primary" disabled={locked}
+      {showPrimaryBtn && <Button variant="default" className="action-primary" disabled={locked}
         onClick={() => onAction({ kind: shouldResume ? 'resume' : 'switch' })}>
         {shouldResume ? <Play size={14} /> : <ArrowLeftRight size={14} />}
         {shouldResume ? '恢复服务' : '触发轮换'}

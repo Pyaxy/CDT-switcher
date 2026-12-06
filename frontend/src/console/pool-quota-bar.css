@@ -132,6 +132,16 @@
   opacity: .38;
 }
 
+.pool-node-seg[data-unsampled="true"] .pool-seg-surface {
+  background: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--secondary) 92%, var(--background)) 0px,
+    color-mix(in srgb, var(--secondary) 92%, var(--background)) 6px,
+    color-mix(in srgb, var(--foreground) 4.5%, var(--background)) 6px,
+    color-mix(in srgb, var(--foreground) 4.5%, var(--background)) 10px
+  );
+}
+
 .pool-seg-surface {
   position: absolute;
   inset: 0;
