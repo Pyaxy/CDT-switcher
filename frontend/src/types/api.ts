@@ -52,6 +52,7 @@ export interface TransitionInfo {
   to: string | null
   reason?: string | null
   reason_label?: string | null
+  origin_state?: GlobalState | null
   started_at?: string | null
   breaker?: boolean
   probe_ok?: number | null

@@ -250,11 +250,16 @@ def _display_name(rotator: Any, key: str, ac: Any, instance_names: Mapping[str, 
     return (cleaned or key)[:160]
 
 
+_VALID_ORIGIN_STATES = frozenset({GS_STEADY, GS_ZERO, GS_MULTI, GS_BREAKER})
+
+
 def _build_transition_info(tr: Mapping[str, Any], probe_required: int) -> dict[str, Any]:
     meta = tr.get("meta") if isinstance(tr.get("meta"), Mapping) else {}
     raw_reason = meta.get("reason") if "reason" in meta else tr.get("reason")
     reason = str(raw_reason) if isinstance(raw_reason, str) and raw_reason.strip() else None
     reason_label = _REASON_UI.get(reason, reason) if reason else None
+    raw_origin = meta.get("origin_state") if "origin_state" in meta else tr.get("origin_state")
+    origin_state = str(raw_origin) if isinstance(raw_origin, str) and raw_origin in _VALID_ORIGIN_STATES else None
     try:
         probe_ok = max(0, int(meta.get("t3_success", 0) or 0))
     except (TypeError, ValueError):
@@ -269,6 +274,7 @@ def _build_transition_info(tr: Mapping[str, Any], probe_required: int) -> dict[s
         "to": tr.get("to"),
         "reason": reason,
         "reason_label": reason_label,
+        "origin_state": origin_state,
         "started_at": _format_epoch_or_iso(tr.get("started_at")),
         "breaker": bool(tr.get("breaker", False)),
         "probe_ok": probe_ok,

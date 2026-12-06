@@ -706,7 +706,7 @@ class Rotator:
             self._refresh_traffic()
         to = self._select_target(self.store.get_runtimes())
         if to is not None:
-            self._start_transition(to=to, reason="month_reset")
+            self._start_transition(to=to, reason="month_reset", origin_state=GS_BREAKER)
             self._notify("临时调度", f"本月额度已更新，准备恢复节点：{self._account_label(to)}")
         elif self._select_target(self.store.get_runtimes(), include_cooling=True) is not None:
             self._wait_for_cooled_recovery(st)
@@ -1154,7 +1154,7 @@ class Rotator:
                         "无法恢复服务：当前没有同时满足流量、运行时长、账单保护和账号状态要求的节点。",
                     )
                 else:
-                    self._start_transition(to=to, reason="resume")
+                    self._start_transition(to=to, reason="resume", origin_state=GS_BREAKER)
             else:
                 self._notify(
                     "切换异常",
@@ -1338,10 +1338,10 @@ class Rotator:
                 to = self._select_target(runtimes)
                 if to is None:
                     if self._select_target(runtimes, include_cooling=True) is None:
-                        self._start_transition(breaker=True, reason="no_eligible")
+                        self._start_transition(breaker=True, reason="no_eligible", origin_state=GS_MULTI)
                 else:
                     reason = next(iter(reasons)) if len(reasons) == 1 else "quota_multi"
-                    self._start_transition(to=to, reason=reason, stop_list=running)
+                    self._start_transition(to=to, reason=reason, stop_list=running, origin_state=GS_MULTI)
             else:
                 self._notify_throttled(
                     "multi-quota-unknown", self.cfg.th.alert_repeat_interval_sec, "切换异常",
@@ -1350,7 +1350,7 @@ class Rotator:
             return
         winner = self._pick_candidate(cands, runtimes)
         losers = [a for a in running if a != winner]
-        self._start_transition(from_=winner, to=winner, reason="cleanup_multi", stop_list=losers)
+        self._start_transition(from_=winner, to=winner, reason="cleanup_multi", stop_list=losers, origin_state=GS_MULTI)
 
     def _wait_for_cooled_recovery(self, state: dict) -> bool:
         """保护解除时额度已恢复，所有可用目标仍处于临时冷却。"""
@@ -1387,7 +1387,7 @@ class Rotator:
                 "系统将在稍后继续检查。",
             )
             return
-        self._start_transition(from_=None, to=to, reason="degraded_zero")
+        self._start_transition(from_=None, to=to, reason="degraded_zero", origin_state=GS_ZERO)
 
     # —— 内部：TRANSITION 流水线推进 ——
 
@@ -1979,6 +1979,7 @@ class Rotator:
             # 如果目标也是原节点，它未通过启动检查，回滚后不能继续将其视为在线。
             if to == frm:
                 frm = None
+            prev_origin = tr.get("meta", {}).get("origin_state") if isinstance(tr.get("meta"), dict) else None
             new_tr = {
                 "version": TRANSITION_VERSION,
                 "from": frm, "to": frm, "step": STEP_T4,
@@ -1986,7 +1987,12 @@ class Rotator:
                 "attempts": {}, "breaker": False,
                 "deadline": time.time() + self.cfg.th.stop_timeout_sec,
                 "stop_list": [to],          # 顶层单一事实源（T4 直读；rollback 流水线不过 T1）
-                "meta": {"reason": "rollback", "stop_done": {}, "t4_started_at": time.time()},
+                "meta": {
+                    "reason": "rollback",
+                    "origin_state": prev_origin if prev_origin in (GS_STEADY, GS_ZERO, GS_MULTI, GS_BREAKER) else GS_STEADY,
+                    "stop_done": {},
+                    "t4_started_at": time.time(),
+                },
             }
             ns = self._with_tr(state, new_tr)
             self.sj.save(ns)
@@ -2151,20 +2157,45 @@ class Rotator:
             return f"{seconds // 60} 分钟"
         return f"{seconds} 秒"
 
+    def _resolve_origin_state(self, prev_state: dict, *, origin_state: Optional[str] = None,
+                              reason: str = "") -> str:
+        valid_origins = (GS_STEADY, GS_ZERO, GS_MULTI, GS_BREAKER)
+        if origin_state in valid_origins:
+            return origin_state
+        prev_gs = prev_state.get("global_state")
+        if prev_gs in valid_origins:
+            return prev_gs
+        prev_tr = prev_state.get("transition")
+        if isinstance(prev_tr, dict):
+            prev_meta = prev_tr.get("meta")
+            if isinstance(prev_meta, dict) and prev_meta.get("origin_state") in valid_origins:
+                return prev_meta["origin_state"]
+        if prev_state.get("breaker_latched"):
+            return GS_BREAKER
+        if reason == "degraded_zero":
+            return GS_ZERO
+        if reason in ("resume", "month_reset"):
+            return GS_BREAKER
+        if reason in ("cleanup_multi", "quota_multi"):
+            return GS_MULTI
+        return GS_STEADY
+
     def _start_transition(self, to=None, reason="manual", from_=None,
                           stop_list=None, breaker=False, replace=False, obs=None,
-                          *, automatic=False) -> None:
+                          *, automatic=False, origin_state: Optional[str] = None) -> None:
         # 启动一条流水线（单飞守卫 I5）。breaker=True 走熔断流水线（要求 4）
-        if self.sj.load().get("transition") and not replace:
+        prev_state = self.sj.load()
+        if prev_state.get("transition") and not replace:
             LOGGER.warning("已有流水线在跑，忽略新请求(reason=%s)", reason)
             return
+        resolved_origin = self._resolve_origin_state(prev_state, origin_state=origin_state, reason=reason)
         explicit_target = to is not None
         if breaker:
             stop_list = list(self.cfg.accounts.keys())
             to = None
             from_ = None
         else:
-            if from_ is None and self.sj.load().get("global_state") != GS_ZERO:
+            if from_ is None and prev_state.get("global_state") != GS_ZERO:
                 from_ = self._current_duty()
             if to is None:
                 runtimes = self.store.get_runtimes()
@@ -2182,7 +2213,7 @@ class Rotator:
                     to = self._select_target(runtimes, accounts=present)
                 if to is None:
                     if self._select_target(runtimes, include_cooling=True, accounts=present) is None:
-                        self._start_transition(breaker=True, reason="no_eligible")
+                        self._start_transition(breaker=True, reason="no_eligible", origin_state=resolved_origin)
                     return
             if stop_list is None:
                 # 目标机永不在停机列表：from==to（被回收账号自救拉起 / /switch 当前账号）
@@ -2206,6 +2237,7 @@ class Rotator:
             "deadline": now + (self.cfg.th.stop_timeout_sec if breaker else self.cfg.th.start_timeout_sec),
             "stop_list": stop_list or [],   # 单一事实源在顶层；T4 直读（熔断流水线不过 T1，不可依赖 T1 补丁）
             "meta": {"reason": reason,
+                     "origin_state": resolved_origin,
                      "explicit_manual": reason == "manual" and explicit_target and not automatic,
                      "stop_done": {}, "t3_success": 0, "t2_backoff_idx": 0,
                      "next_retry_at": 0, "t3_last": 0,

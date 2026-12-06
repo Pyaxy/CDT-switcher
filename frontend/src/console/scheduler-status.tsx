@@ -166,6 +166,11 @@ function currentState(snapshot: StatusResponse | null, stale: boolean): NodeSpec
 type HandoverOrigin = 'steady' | 'zero' | 'protected' | 'multi'
 
 function handoverOriginOf(transition: TransitionInfo | null | undefined): HandoverOrigin {
+  const origin = transition?.origin_state
+  if (origin === 'DEGRADED_ZERO') return 'zero'
+  if (origin === 'DEGRADED_MULTI') return 'multi'
+  if (origin === 'BREAKER') return 'protected'
+  if (origin === 'STEADY') return 'steady'
   const reason = transition?.reason
   if (reason === 'degraded_zero') return 'zero'
   if (reason === 'resume' || reason === 'month_reset') return 'protected'
