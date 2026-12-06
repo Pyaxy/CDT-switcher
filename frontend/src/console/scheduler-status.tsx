@@ -79,7 +79,7 @@ type NodeSpec = {
 const NODES: readonly NodeSpec[] = [
   { id: 'steady', tag: 'S1', label: '当班中', hint: '单机承载', title: '单节点当班', desc: '单台 ECS 正常对外承载流量，持续巡检 CDT 配额、实时流量与 TCP 连通性。', flowHint: '触线/手动 → T1 轮换 · 紧急 → P1 熔断', row: 1, col: 1, lane: 'running', icon: Radio },
   { id: 'zero', tag: 'S2', label: '无在线', hint: '等待接管', title: '等待可用节点接管', desc: '当前集群无运行中节点，调度器等待有资格的备用节点就绪并自动拉起。', flowHint: '可用备用就绪 → T1 检查资格', row: 1, col: 2, lane: 'running', icon: WifiOff },
-  { id: 'multi', tag: 'S3', label: '多机在线', hint: '收敛停旧', title: '多节点在线', desc: '检测到多台受管实例同时处于运行状态，调度器按资格与调度策略选出保留节点，并停止其余冗余实例。', flowHint: '自动收敛 → T4 确认停机', row: 1, col: 4, lane: 'running', icon: Layers },
+  { id: 'multi', tag: 'S3', label: '多机在线', hint: '收敛停旧', title: '多节点在线', desc: '检测到多台受管实例同时处于运行状态，调度器按资格与调度策略选出保留节点，并停止其余冗余实例。', flowHint: '自动收敛 → T1 检查资格', row: 1, col: 4, lane: 'running', icon: Layers },
 
   { id: 'qualify', tag: 'T1', label: '检查资格', hint: '校验候选', title: '正在检查资格', desc: '过滤配额、账单、时长上限、回收预警与冷却期，选出最优接替节点。', flowHint: '资格通过 → T2 启动节点', row: 2, col: 1, step: 'T1', lane: 'handover', icon: ShieldCheck },
   { id: 'start', tag: 'T2', label: '启动节点', hint: '拉起实例', title: '正在启动节点', desc: '调用阿里云 ECS 接口启动目标实例；如遇无库存自动退避重试或改选其他备用。', flowHint: '实例运行 → T3 探测服务', row: 2, col: 2, step: 'T2', lane: 'handover', icon: Power },
@@ -169,7 +169,7 @@ function handoverOriginOf(transition: TransitionInfo | null | undefined): Handov
   const reason = transition?.reason
   if (reason === 'degraded_zero') return 'zero'
   if (reason === 'resume' || reason === 'month_reset') return 'protected'
-  if (reason === 'cleanup_multi') return 'multi'
+  if (reason === 'cleanup_multi' || reason === 'quota_multi') return 'multi'
   return 'steady'
 }
 
@@ -183,13 +183,9 @@ function classifyNode(
 
   if (current.lane === 'handover') {
     const origin = handoverOriginOf(transition)
-    const startIdx = origin === 'multi' ? HANDOVER_ORDER.indexOf('stop-previous') : 0
     const idx = HANDOVER_ORDER.indexOf(current.id)
     const nodeIdx = HANDOVER_ORDER.indexOf(node.id)
-    if (nodeIdx >= 0) {
-      if (nodeIdx < startIdx) return 'dim'
-      return nodeIdx < idx ? 'done' : 'upcoming'
-    }
+    if (nodeIdx >= 0) return nodeIdx < idx ? 'done' : 'upcoming'
     if (node.id === origin) return 'origin'
     return 'dim'
   }
@@ -205,7 +201,7 @@ function classifyNode(
 
   if (current.id === 'steady') return node.id === 'qualify' || node.id === 'stop-all' ? 'idle' : 'dim'
   if (current.id === 'zero') return node.id === 'qualify' ? 'idle' : 'dim'
-  if (current.id === 'multi') return node.id === 'stop-previous' ? 'idle' : 'dim'
+  if (current.id === 'multi') return node.id === 'qualify' ? 'idle' : 'dim'
   return 'dim'
 }
 
@@ -537,11 +533,10 @@ function buildFlowElements(
   const r = NODE_RECTS
   const handoverIdx = current?.lane === 'handover' ? HANDOVER_ORDER.indexOf(current.id) : -1
   const handoverOrigin = handoverIdx >= 0 ? handoverOriginOf(transition) : null
-  const handoverStartIdx = handoverOrigin === 'multi' ? HANDOVER_ORDER.indexOf('stop-previous') : 0
   const protIdx = current?.lane === 'protection' ? PROTECTION_ORDER.indexOf(current.id) : -1
 
   const seqHandoverState = (idx: number): EdgeVisual => {
-    if (handoverIdx < 0 || idx < handoverStartIdx) return 'dim'
+    if (handoverIdx < 0) return 'dim'
     if (idx + 1 < handoverIdx) return 'done'
     if (idx + 1 === handoverIdx) return 'active'
     return 'upcoming'
@@ -636,8 +631,8 @@ function buildFlowElements(
     { branch: true, label: '轮换', labelAt: { x: r.steady.cx, y: MID_12_Y } },
   ))
 
-  // S2 -> T1 (恢复): crisp orthogonal step entering right-side top port of T1
-  const zTargetX = r.qualify.left + 114
+  // S2 -> T1 (恢复): crisp orthogonal step entering top port of T1
+  const zTargetX = r.qualify.left + 106
   edges.push(makeEdge(
     'zero-qualify',
     'zero',
@@ -656,16 +651,23 @@ function buildFlowElements(
     { branch: true, label: '恢复', labelAt: { x: (r.zero.cx + zTargetX) / 2, y: MID_12_Y } },
   ))
 
-  // S3 -> T4 (收敛): straight vertical drop in Col 4
+  // S3 -> T1 (收敛): zero-crossing lower corridor into right-side top port of T1 (cleanup_multi / quota_multi run full T1..T5)
+  const mTargetX = r.qualify.left + 126
+  const mRailY = MID_12_Y + 20
   edges.push(makeEdge(
-    'multi-stop',
+    'multi-qualify',
     'multi',
-    'stop-previous',
+    'qualify',
     'bottom',
     'top-t',
-    [{ x: r.multi.cx, y: r.multi.bottom }, { x: r['stop-previous'].cx, y: r['stop-previous'].top - END_GAP }],
+    [
+      { x: r.multi.cx, y: r.multi.bottom },
+      { x: r.multi.cx, y: mRailY },
+      { x: mTargetX, y: mRailY },
+      { x: mTargetX, y: r.qualify.top - END_GAP },
+    ],
     handoverOrigin === 'multi'
-      ? (handoverIdx === handoverStartIdx ? 'active' : handoverIdx > handoverStartIdx ? 'done' : 'dim')
+      ? (handoverIdx === 0 ? 'active' : 'done')
       : current?.id === 'multi' ? 'ready' : 'dim',
     { branch: true, label: '收敛', labelAt: { x: r.multi.cx, y: MID_12_Y } },
   ))
@@ -832,28 +834,38 @@ function SchedulerMap({ current, snapshot, stale, probeOk, now }: {
     setHovered({ id, x, anchorTop: rect.top, anchorBottom: rect.bottom, above, cardH: 0 })
   }, [])
 
-  useLayoutEffect(() => {
-    const el = cardRef.current
-    if (!hovered || !el) return
+  const repositionCard = useCallback((el: HTMLDivElement) => {
     const cardH = Math.ceil(el.getBoundingClientRect().height)
     if (!cardH) return
-    const fitsBelow = hovered.anchorBottom + HOVER_CARD_GAP + cardH + HOVER_CARD_PAD <= window.innerHeight
-    const fitsAbove = hovered.anchorTop - HOVER_CARD_GAP - cardH - HOVER_CARD_PAD >= 0
-    const preferAbove = NODES.find(n => n.id === hovered.id)?.row === 3
-    let nextAbove: boolean
-    if (preferAbove) {
-      nextAbove = fitsAbove || !fitsBelow
-    } else if (fitsBelow) {
-      nextAbove = false
-    } else if (fitsAbove) {
-      nextAbove = true
-    } else {
-      nextAbove = hovered.anchorTop > window.innerHeight - hovered.anchorBottom
-    }
-    if (nextAbove !== hovered.above || cardH !== hovered.cardH) {
-      setHovered(prev => prev && prev.id === hovered.id ? { ...prev, above: nextAbove, cardH } : prev)
-    }
-  }, [hovered])
+    setHovered(prev => {
+      if (!prev) return prev
+      const fitsBelow = prev.anchorBottom + HOVER_CARD_GAP + cardH + HOVER_CARD_PAD <= window.innerHeight
+      const fitsAbove = prev.anchorTop - HOVER_CARD_GAP - cardH - HOVER_CARD_PAD >= 0
+      const preferAbove = NODES.find(n => n.id === prev.id)?.row === 3
+      let nextAbove: boolean
+      if (preferAbove) {
+        nextAbove = fitsAbove || !fitsBelow
+      } else if (fitsBelow) {
+        nextAbove = false
+      } else if (fitsAbove) {
+        nextAbove = true
+      } else {
+        nextAbove = prev.anchorTop > window.innerHeight - prev.anchorBottom
+      }
+      if (nextAbove === prev.above && cardH === prev.cardH) return prev
+      return { ...prev, above: nextAbove, cardH }
+    })
+  }, [])
+
+  useLayoutEffect(() => {
+    const el = cardRef.current
+    if (!hovered?.id || !el) return
+    repositionCard(el)
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => repositionCard(el))
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [hovered?.id, hovered?.anchorTop, hovered?.anchorBottom, repositionCard])
 
   const handleLeave = useCallback((id: NodeId) => {
     setHovered(prev => prev?.id === id ? null : prev)
@@ -881,10 +893,9 @@ function SchedulerMap({ current, snapshot, stale, probeOk, now }: {
     : 'active'
 
   const transition = snapshot?.transition
-  const handoverStartIdx = handoverOriginOf(transition) === 'multi' ? HANDOVER_ORDER.indexOf('stop-previous') : 0
   const showDoneLegend = Boolean(
     current && (
-      (current.lane === 'handover' && HANDOVER_ORDER.indexOf(current.id) > handoverStartIdx) ||
+      (current.lane === 'handover' && HANDOVER_ORDER.indexOf(current.id) > 0) ||
       (current.lane === 'protection' && PROTECTION_ORDER.indexOf(current.id) > 0)
     ),
   )
