@@ -20,8 +20,10 @@
 }
 .segments-root [role="tablist"] .selection-marker { top: 3px; bottom: 3px; }
 .segments-root .segmented .selection-marker {
-  --marker-radius: 4px;
-  background: var(--card);
+  --marker-radius: 5px;
+  background: var(--segment-active-bg);
+  border: 1px solid var(--segment-active-border);
+  box-shadow: 0 1px 2px rgb(0 0 0 / .16);
 }
 .segments-root .underlined .selection-marker {
   top: auto;
@@ -55,10 +57,10 @@
   scale: .97;
 }
 @media (hover: hover) and (pointer: fine) {
-  :root[data-input="pointer"] :is(.duty-main h2 button, .reserve-link, .incident-node) > svg {
+  :root[data-input="pointer"] :is(.duty-main h2 button, .reserve-link, .footer-stat-link, .incident-node, .fleet-node, .fleet-mini-row) > svg:last-child {
     transition: transform 125ms var(--overlay-ease);
   }
-  :root[data-input="pointer"] :is(.duty-main h2 button, .reserve-link, .incident-node):hover > svg {
+  :root[data-input="pointer"] :is(.duty-main h2 button, .reserve-link, .footer-stat-link, .incident-node, .fleet-node, .fleet-mini-row):hover > svg:last-child {
     transform: translateX(2px);
   }
 }

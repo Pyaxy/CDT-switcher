@@ -7,9 +7,9 @@ import './choice-menu.css'
 
 type Choice<T extends string> = { value: T; label: string; icon?: ReactNode }
 
-export function ChoiceMenu<T extends string>({ label, value, choices, onChange, align = 'start', iconOnly = false, className }: {
+export function ChoiceMenu<T extends string>({ label, value, choices, onChange, align = 'start', iconOnly = false, triggerIcon, className }: {
   label: string; value: T; choices: readonly Choice<T>[]; onChange: (value: T) => void
-  align?: 'start' | 'end'; iconOnly?: boolean; className?: string
+  align?: 'start' | 'end'; iconOnly?: boolean; triggerIcon?: ReactNode; className?: string
 }) {
   const labelId = useId()
   const selected = choices.find(choice => choice.value === value)
@@ -17,7 +17,7 @@ export function ChoiceMenu<T extends string>({ label, value, choices, onChange, 
     <DropdownMenuTrigger asChild>
       <Button variant={iconOnly ? 'ghost' : 'outline'} size={iconOnly ? 'icon' : 'default'}
         className={cn('choice-trigger', className)} aria-label={label} aria-describedby={labelId} title={iconOnly ? label : undefined}>
-        {selected?.icon}
+        {triggerIcon ?? selected?.icon}
         <span id={labelId} className={iconOnly ? 'sr-only' : 'choice-selection'}>{selected?.label ?? value}</span>
         {!iconOnly && <ChevronDown className="choice-chevron" size={14} aria-hidden="true" />}
       </Button>

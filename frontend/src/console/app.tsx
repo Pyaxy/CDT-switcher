@@ -28,13 +28,14 @@ const navigation = [
   { id: 'overview', label: '总览' },
   { id: 'state', label: '状态' },
   { id: 'nodes', label: '节点' },
+  { id: 'analytics', label: '用量' },
   { id: 'activity', label: '活动' },
 ] as const
 
 const themes = [
-  { value: 'light', label: '浅色', icon: <Sun size={16} aria-hidden="true" /> },
-  { value: 'dark', label: '深色', icon: <Moon size={16} aria-hidden="true" /> },
-  { value: 'system', label: '跟随系统', icon: <Monitor size={16} aria-hidden="true" /> },
+  { value: 'light', label: '浅色', icon: <Sun size={15} strokeWidth={1.5} aria-hidden="true" /> },
+  { value: 'dark', label: '深色', icon: <Moon size={15} strokeWidth={1.5} aria-hidden="true" /> },
+  { value: 'system', label: '跟随系统', icon: <Monitor size={15} strokeWidth={1.5} aria-hidden="true" /> },
 ] as const
 
 function Login({ checkAuth, theme }: { checkAuth: () => Promise<void>; theme: ReactNode }) {
@@ -123,14 +124,14 @@ function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stal
             navigate(entry.id)
           }}>{entry.label}</a>)}</nav>
         <div className="console-tools">
-          <Button variant="ghost" size="icon" onClick={refresh} aria-label="刷新状态快照" aria-busy={refreshing || undefined}
-            title={snapshotTime ? '快照更新于 ' + formatDateTime(snapshotTime) : '刷新状态快照'}><RefreshCw className="snapshot-refresh-icon" size={16} /></Button>
+          <Button variant="ghost" size="icon" className="tool-icon-btn" onClick={refresh} aria-label="刷新状态快照" aria-busy={refreshing || undefined}
+            title={snapshotTime ? '快照更新于 ' + formatDateTime(snapshotTime) : '刷新状态快照'}><RefreshCw className="snapshot-refresh-icon" size={15} strokeWidth={1.5} /></Button>
           {themeNode}
           <DropdownMenu>
-            <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" aria-label="系统菜单" title="系统菜单"><Settings2 size={17} /></Button></DropdownMenuTrigger>
+            <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="tool-icon-btn" aria-label="系统菜单" title="系统菜单"><Settings2 size={15} strokeWidth={1.5} /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={() => navigate('settings')}><Settings2 size={16} />系统</DropdownMenuItem>
-              {auth.telegram_enabled && <DropdownMenuItem onSelect={() => navigate('telegram')}><SquareTerminal size={16} />Telegram 发件箱</DropdownMenuItem>}
+              <DropdownMenuItem onSelect={() => navigate('settings')}><Settings2 size={15} />系统配置</DropdownMenuItem>
+              {auth.telegram_enabled && <DropdownMenuItem onSelect={() => navigate('telegram')}><SquareTerminal size={15} />Telegram 发件箱</DropdownMenuItem>}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
@@ -147,8 +148,8 @@ function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stal
 
 const actionText = {
   switch: { title: '确认节点轮换', description: '接替节点通过 TCP 探测后，才会停止原节点。', button: '确认轮换' },
-  resume: { title: '恢复自动调度', description: '解除保护停机，尝试启动符合资格的节点并恢复转发。', button: '确认恢复' },
-  breaker: { title: '全局保护停机', description: '所有受管实例将进入节省停机，转发服务会中断。', button: '立即全局熔断' },
+  resume: { title: '恢复自动调度', description: '解除保护停机或空转状态，尝试启动符合资格的节点并恢复转发。', button: '确认恢复' },
+  breaker: { title: '全局保护停机', description: '所有受管实例将进入节省停机，转发服务会中断。', button: '立即停机' },
 }
 
 function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; checkAuth: () => Promise<void>; themeNode: ReactNode }) {
@@ -211,7 +212,7 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
     if (locked) return
     const element = document.activeElement
     actionAnchor.current = element instanceof HTMLElement && element.getAttribute('role') !== 'menuitem' ? element :
-      document.querySelector<HTMLButtonElement>('.page-actions [aria-haspopup="menu"]')
+      document.querySelector<HTMLButtonElement>('.page-actions button')
     setToken('')
     setOperation(request)
   }
@@ -240,15 +241,17 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
   return <Shell auth={auth} active={active} navigate={navigate} themeNode={themeNode} snapshotTime={snapshot?.generated_at}
     stale={stale} error={error} refresh={() => refresh(false, true)} refreshing={refreshing}>
     <div key={active} className="console-view" data-route-enter={route.animate || undefined}>{active === 'analytics' ? <Analytics key={route.account ?? 'usage-default'} order={order} billing={auth.billing_enabled}
-        snapshot={snapshot} initialAccount={route.account} locked={locked} onRefresh={() => refresh(true)} onBack={route.account ? () => navigate('nodes') : () => navigate('overview')} backLabel={route.account ? '节点' : '总览'} />
+        snapshot={snapshot} initialAccount={route.account} locked={Boolean(auth.read_only || stale || error || moving || busy || settling)} onRefresh={() => refresh(true)} />
       : active === 'state' ? <SchedulerStatus snapshot={snapshot} stale={stale} now={now} error={error} retry={() => refresh()} />
       : active === 'activity' ? <ActivityView />
       : active === 'settings' ? <Settings auth={auth} order={order} onAuth={checkAuth} onTelegram={() => navigate('telegram')} />
       : active === 'telegram' ? <TelegramView />
       : !snapshot ? error ? <Empty text={error} retry={() => refresh()} /> : <Pending text="正在获取调度状态…" />
-      : active === 'overview' ? <Overview snapshot={snapshot} locked={locked} stale={stale || Boolean(error)} now={now}
-        onAction={openOperation} onNode={openNode} onStatus={() => navigate('state')} onNodes={() => navigate('nodes')} onUsage={() => navigate('analytics')} onActivity={() => navigate('activity')} />
-      : <Nodes snapshot={snapshot} stale={stale || Boolean(error)} onDetail={openNode} />}</div>
+      : active === 'overview' ? <Overview snapshot={snapshot} auth={auth} locked={locked} stale={stale || Boolean(error)} now={now}
+        onAction={openOperation} onNode={openNode} onStatus={() => navigate('state')} onNodes={() => navigate('nodes')}
+        onUsage={() => navigate('analytics')} onActivity={() => navigate('activity')} />
+      : <Nodes snapshot={snapshot} auth={auth} locked={locked} stale={stale || Boolean(error)} onDetail={openNode}
+          onSwitch={target => openOperation({ kind: 'switch', target })} />}</div>
     <NodeSheet node={node} current={node?.key === snapshot?.duty && !stale && !error} auth={auth} locked={locked}
       breaker={snapshot?.state === 'BREAKER'} stale={stale || Boolean(error)} maxAge={snapshot?.stale_after_sec || 180}
       now={now} refresh={() => refresh(true)} onSwitch={target => openOperation({ kind: 'switch', target })}
@@ -283,7 +286,10 @@ export function App() {
   useMotionInput()
   const session = useSession()
   const { theme, setTheme } = useTheme()
-  const themeNode = <ChoiceMenu label="切换外观" value={theme} onChange={setTheme} choices={themes} align="end" iconOnly />
+  const isLight = theme === 'light'
+  const themeNode = <ChoiceMenu label="切换外观" value={theme} onChange={setTheme} choices={themes} align="end" iconOnly
+    triggerIcon={isLight ? <Moon size={15} strokeWidth={1.5} aria-hidden="true" /> : <Sun size={15} strokeWidth={1.5} aria-hidden="true" />}
+    className="tool-icon-btn" />
   return <>
     {session.checking ? <div className="boot-screen"><Brand /><Pending text="正在连接管理服务…" /></div>
       : session.authError ? <div className="boot-screen"><Brand /><Empty text={session.authError} retry={session.checkAuth} /></div>

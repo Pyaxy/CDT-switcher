@@ -10,7 +10,7 @@
   text-align: left;
 }
 .choice-selection { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.choice-trigger > svg { color: var(--muted-foreground); }
+.choice-trigger:not(.tool-icon-btn) > svg { color: var(--muted-foreground); }
 .choice-chevron { transition: transform 150ms var(--overlay-ease); }
 :root[data-input="pointer"] .choice-trigger[aria-expanded="true"] .choice-chevron { transform: rotate(180deg); }
 

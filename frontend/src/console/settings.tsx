@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react'
-import { ArrowRight, LogOut } from 'lucide-react'
+import { ArrowRight, LogOut, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api/client'
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
@@ -22,6 +22,9 @@ const labels: Record<string, [string, string?]> = {
   threshold_usd: ['账单阈值', 'USD'], refresh_interval_min: ['刷新间隔', 'min'], stale_sec: ['过期阈值', 's'],
   provider: ['数据来源'], base_url: ['服务地址'], api_key_configured: ['API 凭据'], interval_sec: ['采样间隔', 's'],
   max_rate_mbps: ['线路速率上限', 'Mbps'], counter_timezone: ['计量时区'],
+  password_configured: ['访问密码'], password_hashed: ['密码哈希'], trust_proxy: ['反代信任'],
+  allow_remote: ['非回环监听'], read_only: ['只读模式'], session_ttl_hours: ['会话有效期', 'h'],
+  trusted_hosts: ['信任域名'],
 }
 
 function valueText(value: unknown): string {
@@ -36,7 +39,7 @@ function Facts({ fields, scope, overrides }: { fields: Record<string, unknown>; 
   return <dl className="config-facts">{Object.entries(fields).map(([key, value]) => {
     const [name, unit] = labels[key] || [key]
     const override = overrides?.[scope + '.' + key]
-    return <div key={key}><dt>{name}{override && <small title="由环境变量覆盖">{override}</small>}</dt><dd>{valueText(value)}{value != null && unit ? ' ' + unit : ''}</dd></div>
+    return <div key={key}><dt>{name}{override && <small title="由环境变量覆盖">{override}</small>}</dt><dd className="mono-meta">{valueText(value)}{value != null && unit ? ' ' + unit : ''}</dd></div>
   })}</dl>
 }
 
@@ -64,23 +67,23 @@ export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResp
   const accounts = Array.isArray(rawAccounts) ? rawAccounts : Object.entries(rawAccounts || {}).map(([key, value]) => ({ key, ...value } as Record<string, unknown>))
   const strategy = String(data?.scheduling?.strategy || '')
   return <>
-    <PageHeader title="系统" />
+    <PageHeader title="系统" controls={<Button variant="outline" size="sm" disabled={config.busy} onClick={config.reload}><RefreshCw size={14} />刷新</Button>} />
     <div className="view-stack">
       <Panel><PanelHead title="运行环境" />
         <div className="system-facts">
-          <div><span>服务版本</span><strong>{auth.version || '—'}</strong></div>
+          <div><span>服务版本</span><strong className="mono-meta">{auth.version || '—'}</strong></div>
           <div><span>管理权限</span><StatusBadge tone={auth.read_only ? 'amber' : 'emerald'}>{auth.read_only ? '只读' : '可操作'}</StatusBadge></div>
-          <div><span>进程托管</span><strong>{auth.managed_by_systemd ? 'systemd' : '独立运行'}</strong></div>
-          <div><span>访问认证</span><strong>{auth.auth_required ? '密码认证' : '未启用密码认证'}</strong></div>
+          <div><span>进程托管</span><strong className="mono-meta">{auth.managed_by_systemd ? 'systemd' : '独立运行'}</strong></div>
+          <div><span>访问认证</span><strong>{auth.auth_required ? '密码认证' : '免密'}</strong></div>
         </div>
       </Panel>
       {auth.auth_required && <Panel><PanelHead title="登录会话" /><div className="settings-session">
         <Button variant="outline" disabled={busy} onClick={() => logout()}><LogOut size={15} />退出当前设备</Button>
-        <Button ref={trigger} variant="destructive" disabled={busy} onClick={() => setConfirm(true)}>注销所有设备</Button>
+        <Button ref={trigger} variant="outline" className="danger-outline" disabled={busy} onClick={() => setConfirm(true)}>注销所有设备</Button>
       </div></Panel>}
       <div className="system-section-heading">
         <h2>生效配置</h2>
-        {auth.telegram_enabled && <Button variant="ghost" size="sm" onClick={onTelegram}>Telegram 发件箱 <ArrowRight size={15} /></Button>}
+        {auth.telegram_enabled && <Button variant="ghost" size="sm" onClick={onTelegram}>Telegram 发件箱 <ArrowRight size={14} /></Button>}
       </div>
       {config.error ? <Panel><Empty text={config.error} retry={config.reload} /></Panel> : !data ? <Panel><Pending /></Panel> : <>
         <Panel><PanelHead title="调度策略与运行阈值"><StatusBadge dot={false}>{STRATEGY_LABELS[strategy] || strategy || '策略未知'}</StatusBadge></PanelHead>
@@ -91,8 +94,8 @@ export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResp
             <TableBody>{accounts.map((node, index) => {
               const key = String(node.key ?? index)
               return <TableRow key={key}><TableCell><NodeMark color={colorFor(key, order)}>{String(node.instance_name || node.name || key)}</NodeMark></TableCell>
-                <TableCell>{valueText(node.instance_id)}</TableCell><TableCell>{valueText(node.region_id || node.region)}</TableCell>
-                <TableCell>{valueText(node.eip)}</TableCell><TableCell>{valueText(node.priority)}</TableCell></TableRow>
+                <TableCell className="mono-meta">{valueText(node.instance_id)}</TableCell><TableCell className="mono-meta">{valueText(node.region_id || node.region)}</TableCell>
+                <TableCell className="mono-meta">{valueText(node.eip)}</TableCell><TableCell className="mono-meta">{valueText(node.priority)}</TableCell></TableRow>
             })}</TableBody>
           </Table>
         </Panel>}
@@ -101,12 +104,15 @@ export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResp
           <Panel><PanelHead title="实时流量" /><Facts fields={data.realtime_traffic || { enabled: auth.realtime_traffic_enabled }} scope="realtime_traffic" overrides={data.env_overrides} /></Panel>
           <Panel><PanelHead title="Telegram 通知" /><Facts fields={data.telegram || { enabled: auth.telegram_enabled }} scope="telegram" overrides={data.env_overrides} /></Panel>
         </div>
+        {data.web_ui && <Panel><PanelHead title="Web 控制台安全" />
+          <Facts fields={data.web_ui} scope="web_ui" overrides={data.env_overrides} />
+        </Panel>}
       </>}
     </div>
     <AlertDialog open={confirm} onOpenChange={open => { if (!busy) setConfirm(open) }}>
       <AlertDialogContent onCloseAutoFocus={event => { event.preventDefault(); trigger.current?.focus() }}>
         <AlertDialogHeader><AlertDialogTitle>注销所有设备</AlertDialogTitle><AlertDialogDescription>包括当前设备在内，所有会话均需重新登录。</AlertDialogDescription></AlertDialogHeader>
-        <AlertDialogFooter><AlertDialogCancel disabled={busy}>取消</AlertDialogCancel><Button variant="destructive" disabled={busy} onClick={() => logout(true)}>{busy ? '正在注销…' : '确认注销'}</Button></AlertDialogFooter>
+        <AlertDialogFooter><AlertDialogCancel disabled={busy}>取消</AlertDialogCancel><Button className="danger-solid" disabled={busy} onClick={() => logout(true)}>{busy ? '正在注销…' : '确认注销'}</Button></AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>
   </>

@@ -1,102 +1,257 @@
 import { useEffect, useRef, useState } from 'react'
-import { ArrowDownUp, ArrowRight, ArrowUpRight, RefreshCw, Search } from 'lucide-react'
+import { ArrowLeftRight, ArrowRight, RefreshCw, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { AccountStatus, AuthMeResponse, StatusResponse } from '@/types/api'
-import { formatDateTime, formatGb, formatHours, formatNumber, formatUsd, getObsStatusMeta } from '@/utils/format'
-import { Empty, Notice, PageHeader } from './shared'
+import { formatGb, formatHours, formatNumber, formatUsd, getObsStatusMeta } from '@/utils/format'
+import { Empty, formatCompactStamp, NodeCdtMeter, Notice, PageHeader, Panel, Segmented } from './shared'
 import { eligibilityReason, messageOf, nodeName, probeOf } from './state'
 import { useLastPresent } from './motion'
 import { QuotaDeadline } from './overview'
 
 function NodeState({ node, current }: { node: AccountStatus; current: boolean }) {
   const state = getObsStatusMeta(node.status)
-  return <span className="node-state" data-tone={state.tone}>
+  const isStandby = node.status === 'STOPPED_SC'
+  return <span className="node-state" data-tone={state.tone} data-standby={isStandby || undefined}>
     <i className="signal-dot" aria-hidden="true" />{current && node.status === 'RUNNING' ? '当班' : state.label}
-  </span>
-}
-
-function Reading({ value, limit, unit }: { value: number | null; limit: number; unit: string }) {
-  return <span className="table-reading">
-    <strong>{formatNumber(value, 1)}</strong> <span>{limit > 0 ? '/ ' + formatNumber(limit, Number.isInteger(limit) ? 0 : 1) + ' ' : ''}{unit}</span>
   </span>
 }
 
 function Eligibility({ node, stale, duty }: { node: AccountStatus; stale: boolean; duty: boolean }) {
   const reason = node.eligibility_reasons[0]
   if (stale) return <span className="quiet">待确认</span>
-  if (duty) return <span className="quiet" aria-label="当前当班，接管资格不适用">—</span>
-  return reason ? <span className="node-restriction">{eligibilityReason(node, reason)}</span> : <span className="eligible"><span className="signal-dot" aria-hidden="true" />可接管</span>
+  if (duty) return <span className="quiet" aria-label="当前当班">—</span>
+  if (!reason) return <span className="eligible">可接管</span>
+  const label = reason === '本月流量已达阈值' ? '已达阈值' : eligibilityReason(node, reason)
+  const isCapped = /阈值|超限|账单|欠费|停机/.test(reason)
+  return <span className={isCapped ? 'node-capped' : 'node-restriction'}>{label}</span>
 }
 
-export function Nodes({ snapshot, stale, onDetail }: {
-  snapshot: StatusResponse; stale: boolean; onDetail: (key: string, anchor: HTMLButtonElement) => void
+export function Nodes({ snapshot, auth, locked, stale, onDetail, onSwitch }: {
+  snapshot: StatusResponse; auth: AuthMeResponse; locked: boolean; stale: boolean
+  onDetail: (key: string, anchor: HTMLButtonElement) => void
+  onSwitch: (key: string) => void
 }) {
-  const [eligibleOnly, setEligibleOnly] = useState(false)
+  const [filter, setFilter] = useState<'all' | 'eligible'>('all')
   const [search, setSearch] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const searchInput = useRef<HTMLInputElement>(null)
   const searchButton = useRef<HTMLButtonElement>(null)
   useEffect(() => { if (searchOpen) searchInput.current?.focus() }, [searchOpen])
+
   const needle = search.trim().toLowerCase()
   const multiple = snapshot.accounts.length > 1
+  const showSearch = snapshot.accounts.length > 6
+  const eligibleCount = snapshot.accounts.filter(node => !stale && node.key !== snapshot.duty && !node.eligibility_reasons.length).length
+  const filterOptions = [
+    ['all', `全部 ${snapshot.accounts.length}`],
+    ['eligible', `可接管 ${eligibleCount}`],
+  ] as const
+  const breaker = snapshot.state === 'BREAKER'
+  const showBilling = auth.billing_enabled
+  const showActions = !auth.read_only
+  const stoppedKmNodes = snapshot.accounts.filter(node => node.status === 'STOPPED_KM')
+
   const rows = [...snapshot.accounts].sort((a, b) =>
     Number(b.key === snapshot.duty) - Number(a.key === snapshot.duty) || (a.priority ?? 100) - (b.priority ?? 100)).filter(node => {
-    if (multiple && eligibleOnly && (stale || node.key === snapshot.duty || node.eligibility_reasons.length)) return false
+    if (multiple && filter === 'eligible' && (stale || node.key === snapshot.duty || node.eligibility_reasons.length)) return false
     return !needle || [node.key, node.name, node.region, node.eip, node.instance_id].some(value => value?.toLowerCase().includes(needle))
   })
+
+  const showFooter = filter === 'all' && !needle && rows.length > 0
+  const totalTraffic = rows.reduce((sum, node) => sum + (node.traffic_current_month === false || node.traffic_gb == null ? 0 : node.traffic_gb), 0)
+  const totalTrafficLimit = rows.reduce((sum, node) => sum + (node.traffic_threshold_gb > 0 ? node.traffic_threshold_gb : 0), 0)
+  const totalRuntime = rows.reduce((sum, node) => sum + (typeof node.runtime_hours === 'number' ? node.runtime_hours : 0), 0)
+  const totalRuntimeLimit = rows.every(node => node.runtime_limit_hours > 0)
+    ? rows.reduce((sum, node) => sum + node.runtime_limit_hours, 0)
+    : 0
+  const billAmounts = rows.map(node => node.billing?.amount).filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+  const totalBill = billAmounts.length ? billAmounts.reduce((a, b) => a + b, 0) : null
+  const billLimits = rows.map(node => node.billing?.threshold_usd).filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+  const totalBillLimit = billLimits.length === rows.length && rows.length > 0 ? billLimits.reduce((a, b) => a + b, 0) : null
+
   return <>
-    <PageHeader title="节点" controls={multiple && <div className="node-tools">
-      <label className="inline-check"><input type="checkbox" checked={eligibleOnly} onChange={event => setEligibleOnly(event.target.checked)} />仅可接管</label>
-      {snapshot.accounts.length > 6 || searchOpen ? <label className="search-control"><Search size={16} aria-hidden="true" />
-        <Input ref={searchInput} aria-label="搜索节点" placeholder="搜索节点" value={search} onChange={event => setSearch(event.target.value)}
-          onKeyDown={event => {
-            if (event.key !== 'Escape') return
-            setSearch('')
-            setSearchOpen(false)
-            requestAnimationFrame(() => searchButton.current?.focus())
-          }} />
-      </label> : <Button ref={searchButton} variant="ghost" size="icon" aria-label="搜索节点" title="搜索节点" onClick={() => setSearchOpen(true)}><Search size={17} /></Button>}
-    </div>} />
-    <div className="fleet-table">
-      <Table role="table" aria-label="节点">
-        <colgroup><col className="fleet-col-name" /><col className="fleet-col-eligible" /><col className="fleet-col-state" /><col className="fleet-col-usage" /><col className="fleet-col-usage" /></colgroup>
+    <PageHeader title="节点" />
+
+    {stoppedKmNodes.length > 0 && <div className="section-banner"><Notice tone="rose">
+      <strong>常规停机计费风险</strong> · {stoppedKmNodes.map(n => nodeName(n)).join('、')} 处于常规停机（KeepCharging），请立即核查
+    </Notice></div>}
+
+    <Panel className="fleet-table">
+      {multiple && <div className="table-tools">
+        <Segmented value={filter} label="节点筛选" options={filterOptions} onChange={setFilter} />
+        {showSearch && (searchOpen ? <label className="search-control"><Search size={15} aria-hidden="true" />
+          <Input ref={searchInput} aria-label="搜索节点" placeholder="搜索节点或区域" value={search} onChange={event => setSearch(event.target.value)}
+            onKeyDown={event => {
+              if (event.key !== 'Escape') return
+              setSearch('')
+              setSearchOpen(false)
+              requestAnimationFrame(() => searchButton.current?.focus())
+            }} />
+        </label> : <Button ref={searchButton} variant="outline" size="icon" className="nodes-search-btn" aria-label="搜索节点" title="搜索节点" onClick={() => setSearchOpen(true)}><Search size={15} /></Button>)}
+      </div>}
+      <Table role="table" aria-label="节点" className="nodes-grid-table">
+        <colgroup>
+          <col style={{ width: showBilling ? '23%' : '26%' }} />
+          <col style={{ width: showBilling ? '12%' : '13%' }} />
+          <col style={{ width: showBilling ? '13%' : '15%' }} />
+          <col style={{ width: showBilling ? '19%' : '22%' }} />
+          <col style={{ width: showBilling ? '13%' : '15%' }} />
+          {showBilling && <col style={{ width: '12%' }} />}
+          {showActions && <col style={{ width: showBilling ? '8%' : '9%' }} />}
+        </colgroup>
         <TableHeader role="rowgroup"><TableRow role="row">
-          <TableHead role="columnheader">节点</TableHead><TableHead role="columnheader">接管资格</TableHead><TableHead role="columnheader">实例状态</TableHead>
-          <TableHead role="columnheader" className="text-right">本月 CDT</TableHead><TableHead role="columnheader" className="text-right">本月运行</TableHead>
+          <TableHead role="columnheader">节点</TableHead>
+          <TableHead role="columnheader">实例状态</TableHead>
+          <TableHead role="columnheader">接管资格</TableHead>
+          <TableHead role="columnheader" className="col-num">本月 CDT</TableHead>
+          <TableHead role="columnheader" className="col-num">本月运行</TableHead>
+          {showBilling && <TableHead role="columnheader" className="col-num">本月账单</TableHead>}
+          {showActions && <TableHead role="columnheader" className="col-num">操作</TableHead>}
         </TableRow></TableHeader>
-        <TableBody role="rowgroup">{rows.map(node => <TableRow key={node.key} role="row">
-          <TableCell role="cell" data-field="name"><button type="button" className="fleet-node" onClick={event => onDetail(node.key, event.currentTarget)}>
-            <span>{nodeName(node)}</span><ArrowUpRight size={15} aria-hidden="true" />
-          </button>{node.region && <small>{node.region}</small>}</TableCell>
-          <TableCell role="cell" data-field="eligible"><span className="mobile-cell-label" aria-hidden="true">接管资格</span><Eligibility node={node} stale={stale} duty={snapshot.duty === node.key} /></TableCell>
-          <TableCell role="cell" data-field="state"><NodeState node={node} current={!stale && snapshot.duty === node.key} /></TableCell>
-          <TableCell role="cell" data-field="traffic" className="text-right"><span className="mobile-cell-label" aria-hidden="true">CDT 流量</span>
-            <Reading value={node.traffic_current_month === false ? null : node.traffic_gb} limit={node.traffic_threshold_gb} unit="GB" />
-            {node.traffic_current_month === false ? <small>本月暂无采样</small> : node.traffic_stale && <small className="text-warn">采样已过期</small>}
-          </TableCell>
-          <TableCell role="cell" data-field="runtime" className="text-right"><span className="mobile-cell-label" aria-hidden="true">运行时长</span>
-            <Reading value={node.runtime_hours} limit={node.runtime_limit_hours} unit="h" /></TableCell>
-        </TableRow>)}</TableBody>
+        <TableBody role="rowgroup">{rows.map(node => {
+          const isDuty = !stale && snapshot.duty === node.key
+          const isStandby = node.status === 'STOPPED_SC'
+          const canSwitch = !locked && !breaker && !isDuty && !stale && node.eligibility_reasons.length === 0
+          const realtimeHint = auth.realtime_traffic_enabled && node.realtime_traffic?.gb != null
+            ? `${node.realtime_traffic.provider || '实时'} ${formatGb(node.realtime_traffic.gb, 1)}`
+            : undefined
+          const billThreshold = node.billing?.threshold_usd
+          const billLimitText = billThreshold != null
+            ? ' / ' + formatUsd(billThreshold, node.billing?.currency ?? undefined).replace(/\.00$/, '')
+            : ''
+          const runtimeHigh = node.runtime_limit_hours > 0 && node.runtime_hours >= node.runtime_limit_hours
+          const endpointMeta = [node.region, node.eip ? node.eip + (node.service_port ? ':' + node.service_port : '') : ''].filter(Boolean).join(' · ')
+          return <TableRow key={node.key} role="row" data-duty={isDuty || undefined}>
+            <TableCell role="cell" data-field="name">
+              <button type="button" className="fleet-node" onClick={event => onDetail(node.key, event.currentTarget)}>
+                <span>{nodeName(node)}</span>
+              </button>
+              {endpointMeta && <small className="mono-meta">{endpointMeta}</small>}
+            </TableCell>
+            <TableCell role="cell" data-field="state">
+              <NodeState node={node} current={isDuty} />
+              {node.lock_recycling && <small className="text-warn">回收预警</small>}
+            </TableCell>
+            <TableCell role="cell" data-field="eligible">
+              <span className="mobile-cell-label" aria-hidden="true">接管资格</span>
+              <Eligibility node={node} stale={stale} duty={snapshot.duty === node.key} />
+            </TableCell>
+            <TableCell role="cell" data-field="traffic" className="col-num">
+              <span className="mobile-cell-label" aria-hidden="true">CDT 流量</span>
+              <NodeCdtMeter value={node.traffic_current_month === false ? null : node.traffic_gb} limit={node.traffic_threshold_gb} standby={isStandby} title={realtimeHint} />
+              {node.traffic_current_month === false ? <small>本月暂无采样</small>
+                : node.traffic_stale ? <small className="text-warn">采样已过期</small> : null}
+            </TableCell>
+            <TableCell role="cell" data-field="runtime" className="col-num">
+              <span className="mobile-cell-label" aria-hidden="true">运行时长</span>
+              <span className="table-reading">
+                <strong className={runtimeHigh ? 'text-danger' : undefined}>{formatNumber(node.runtime_hours, 1)}</strong>
+                <span> {node.runtime_limit_hours > 0 ? '/ ' + formatNumber(node.runtime_limit_hours, 0) + ' ' : ''}h</span>
+              </span>
+            </TableCell>
+            {showBilling && <TableCell role="cell" data-field="billing" className="col-num">
+              <span className="mobile-cell-label" aria-hidden="true">本月账单</span>
+              <span className="table-reading">
+                <strong>{formatUsd(node.billing?.amount, node.billing?.currency ?? undefined)}</strong>
+                {billLimitText && <span>{billLimitText}</span>}
+              </span>
+            </TableCell>}
+            {showActions && <TableCell role="cell" data-field="action" className="col-num">
+              {canSwitch ? <Button variant="outline" size="sm" className="action-row-inline" onClick={() => onSwitch(node.key)}>切换</Button>
+                : <span className="quiet" aria-label={isDuty ? '当前当班' : '不可切换'}>—</span>}
+            </TableCell>}
+          </TableRow>
+        })}</TableBody>
+        {showFooter && <TableFooter className="fleet-summary-footer">
+          <TableRow role="row">
+            <TableCell role="cell">
+              <span className="fleet-summary-label">集群合计</span>
+              <span className="fleet-summary-count mono-meta">· {rows.length} 节点</span>
+            </TableCell>
+            <TableCell role="cell" />
+            <TableCell role="cell">
+              <span className={eligibleCount > 0 && !stale ? 'eligible' : 'quiet'}>
+                {stale ? '待确认' : `${eligibleCount} 节点可接管`}
+              </span>
+            </TableCell>
+            <TableCell role="cell" className="col-num">
+              <span className="table-reading">
+                <strong>{formatNumber(totalTraffic, 1)}</strong>
+                {totalTrafficLimit > 0 && <span> / {formatNumber(totalTrafficLimit, 0)} GB</span>}
+              </span>
+            </TableCell>
+            <TableCell role="cell" className="col-num">
+              <span className="table-reading">
+                <strong>{formatNumber(totalRuntime, 1)}</strong>
+                <span>{totalRuntimeLimit > 0 ? ' / ' + formatNumber(totalRuntimeLimit, 0) + ' h' : ' h'}</span>
+              </span>
+            </TableCell>
+            {showBilling && <TableCell role="cell" className="col-num">
+              <span className="table-reading">
+                <strong>{formatUsd(totalBill)}</strong>
+                {totalBillLimit != null && <span>{' / ' + formatUsd(totalBillLimit).replace(/\.00$/, '')}</span>}
+              </span>
+            </TableCell>}
+            {showActions && <TableCell role="cell" className="col-num" />}
+          </TableRow>
+        </TableFooter>}
       </Table>
       {!rows.length && <Empty text={snapshot.accounts.length ? '没有符合条件的节点' : '暂无节点'} />}
-    </div>
+    </Panel>
   </>
 }
 
-function BillingProducts({ products }: { products: NonNullable<AccountStatus['billing']>['products'] }) {
-  if (!products) return null
-  if (typeof products === 'string') return <pre className="bill-products">{products}</pre>
-  const entries = (Array.isArray(products) ? products : [products]).flatMap(row => Object.entries(row))
-  return <dl className="bill-products">{entries.map(([name, value], index) => <div key={name + index}><dt>{name}</dt><dd>{typeof value === 'object' && value != null ? JSON.stringify(value) : String(value ?? '—')}</dd></div>)}</dl>
+function normalizeProducts(raw: NonNullable<AccountStatus['billing']>['products']): { rows: Array<{ label: string; value: string }>; rawText?: string } {
+  if (!raw) return { rows: [] }
+  let parsed: unknown = raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return { rows: [] }
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try { parsed = JSON.parse(trimmed) } catch { return { rows: [], rawText: trimmed } }
+    } else {
+      return { rows: [], rawText: trimmed }
+    }
+  }
+  if (Array.isArray(parsed)) {
+    return {
+      rows: parsed.map((item, idx) => {
+        if (item && typeof item === 'object') {
+          const rec = item as Record<string, unknown>
+          const label = String(rec.product ?? rec.ProductName ?? rec.name ?? rec.code ?? `项目 #${idx + 1}`)
+          const amt = rec.amount ?? rec.PretaxAmount ?? rec.cost ?? rec.usd ?? rec.value
+          const value = amt != null ? (typeof amt === 'number' ? formatUsd(amt) : String(amt)) : JSON.stringify(rec)
+          return { label, value }
+        }
+        return { label: `项目 #${idx + 1}`, value: String(item) }
+      }),
+    }
+  }
+  if (parsed && typeof parsed === 'object') {
+    return {
+      rows: Object.entries(parsed as Record<string, unknown>).map(([label, val]) => ({
+        label,
+        value: typeof val === 'number' ? formatUsd(val) : String(val ?? '—'),
+      })),
+    }
+  }
+  return { rows: [], rawText: String(parsed) }
 }
 
-function Fact({ name, value }: { name: string; value: string | number | null | undefined }) {
-  return <div><dt>{name}</dt><dd>{value ?? '—'}</dd></div>
+function BillingProducts({ products }: { products: NonNullable<AccountStatus['billing']>['products'] }) {
+  const { rows, rawText } = normalizeProducts(products)
+  if (!rows.length && !rawText) return null
+  if (rawText) return <pre className="bill-products">{rawText}</pre>
+  return <dl className="bill-products">{rows.map((row, index) => <div key={row.label + index}><dt>{row.label}</dt><dd className="mono-meta">{row.value}</dd></div>)}</dl>
+}
+
+function Fact({ name, value, mono = false }: { name: string; value: string | number | null | undefined; mono?: boolean }) {
+  return <div><dt>{name}</dt><dd className={mono ? 'mono-meta' : undefined}>{value ?? '—'}</dd></div>
 }
 
 function NodeDetails({ node, current, auth, locked, breaker, stale, maxAge, now, refresh, onSwitch, onUsage }: {
@@ -121,28 +276,33 @@ function NodeDetails({ node, current, auth, locked, breaker, stale, maxAge, now,
   }
 
   return <div className="detail-content node-inspector">
-    {node.quota_grace_until && <section className="inspector-deadline"><QuotaDeadline node={node} now={now} stale={stale} /></section>}
+    {(node.quota_grace_until || node.status === 'STOPPED_KM' || node.lock_recycling) && <section className="inspector-deadline">
+      {node.status === 'STOPPED_KM' && <Notice tone="rose"><strong>常规停机计费风险</strong> · 实例未进入节省停机，可能持续产生计算费用</Notice>}
+      {node.lock_recycling && <Notice tone="amber"><strong>抢占式回收预警</strong> · 已收到阿里云 LockReason=Recycling 通知</Notice>}
+      {node.quota_grace_until && <QuotaDeadline node={node} now={now} stale={stale} />}
+    </section>}
     <section>
       <h3>连接与接管</h3>
       <dl className="detail-facts">
-        <Fact name="实例观测" value={formatDateTime(node.observed_at)} />
-        <Fact name="TCP 探测" value={probe ? (probe.ok ? '端口可达' : '端口不可达') + ' · ' + formatDateTime(probe.checked_at) : '未知'} />
-        {node.eip && <Fact name="公网地址" value={node.eip + (node.service_port ? ':' + node.service_port : '')} />}
+        <Fact name="实例观测" value={formatCompactStamp(node.observed_at)} mono />
+        <Fact name="TCP 探测" value={probe ? (probe.ok ? '端口可达' : '端口不可达') + ' · ' + formatCompactStamp(probe.checked_at, true) : '未知'} mono />
+        {node.eip && <Fact name="公网地址" value={node.eip + (node.service_port ? ':' + node.service_port : '')} mono />}
         {node.eip_bound != null && <Fact name="公网 IP" value={node.eip_bound ? '已绑定' : '未绑定'} />}
+        {node.duty_on != null && <Fact name="ECS 当班标签" value={node.duty_on ? 'duty=on' : '未标记'} mono />}
         <Fact name="接管资格" value={stale ? '待确认' : current ? '当班' : reasons.length ? '不可接管' : '可接管'} />
       </dl>
       {!!reasons.length && <ul className="reason-list">{reasons.map(reason => <li key={reason}>{eligibilityReason(node, reason)}</li>)}</ul>}
     </section>
     <section>
-      <div className="detail-section-head"><h3>本月用量</h3><Button variant="ghost" size="sm" onClick={() => onUsage(node.key)}>用量曲线 <ArrowRight size={15} /></Button></div>
+      <div className="detail-section-head"><h3>本月用量</h3><Button variant="ghost" size="sm" onClick={() => onUsage(node.key)}>用量曲线 <ArrowRight size={14} /></Button></div>
       <dl className="detail-facts">
         <Fact name="CDT 流量" value={(node.traffic_current_month === false ? '本月暂无采样' : formatGb(node.traffic_gb, 1)) +
-          (node.traffic_threshold_gb > 0 ? ' / ' + formatGb(node.traffic_threshold_gb, 0) : '')} />
-        <Fact name="CDT 采样" value={formatDateTime(node.traffic_updated_at) + (node.traffic_stale ? ' · 已过期' : '')} />
-        <Fact name="运行时长" value={formatHours(node.runtime_hours) + (node.runtime_limit_hours > 0 ? ' / ' + formatHours(node.runtime_limit_hours) : '')} />
+          (node.traffic_threshold_gb > 0 ? ' / ' + formatGb(node.traffic_threshold_gb, 0) : '')} mono />
+        <Fact name="CDT 采样" value={formatCompactStamp(node.traffic_updated_at) + (node.traffic_stale ? ' · 已过期' : '')} mono />
+        <Fact name="运行时长" value={formatHours(node.runtime_hours) + (node.runtime_limit_hours > 0 ? ' / ' + formatHours(node.runtime_limit_hours) : '')} mono />
         {auth.realtime_traffic_enabled && <>
-          <Fact name={realtime?.provider || '实时流量'} value={formatGb(realtime?.gb, 1)} />
-          <Fact name="实时流量采样" value={formatDateTime(realtime?.updated_at) + (realtime?.stale ? ' · 已过期' : '')} />
+          <Fact name={realtime?.provider || '实时流量'} value={formatGb(realtime?.gb, 1)} mono />
+          <Fact name="实时流量采样" value={formatCompactStamp(realtime?.updated_at) + (realtime?.stale ? ' · 已过期' : '')} mono />
         </>}
       </dl>
       {node.traffic_error && <Notice tone="amber">{node.traffic_error}</Notice>}
@@ -151,19 +311,20 @@ function NodeDetails({ node, current, auth, locked, breaker, stale, maxAge, now,
     {auth.billing_enabled && <section>
       <div className="detail-section-head"><h3>月度账单</h3><Button variant="outline" size="sm" disabled={locked || refreshing} onClick={billRefresh}><RefreshCw size={14} />刷新账单</Button></div>
       <dl className="detail-facts">
-        <Fact name="账单金额" value={formatUsd(bill?.amount, bill?.currency ?? undefined)} />
-        {bill?.highwater != null && bill.highwater !== bill.amount && <Fact name="已观测峰值" value={formatUsd(bill.highwater, bill.currency ?? undefined)} />}
-        {bill?.threshold_usd != null && <Fact name="账单护栏" value={formatUsd(bill.threshold_usd)} />}
-        <Fact name="最近查询" value={formatDateTime(bill?.queried_at)} />
+        <Fact name="账单金额" value={formatUsd(bill?.amount, bill?.currency ?? undefined)} mono />
+        {bill?.highwater != null && bill.highwater !== bill.amount && <Fact name="已观测峰值" value={formatUsd(bill.highwater, bill.currency ?? undefined)} mono />}
+        {bill?.threshold_usd != null && <Fact name="账单护栏" value={formatUsd(bill.threshold_usd)} mono />}
+        <Fact name="最近查询" value={formatCompactStamp(bill?.queried_at)} mono />
       </dl>
+      {bill?.summary && <p className="bill-summary">{bill.summary}</p>}
       {bill?.error && <Notice tone="amber">{bill.error}</Notice>}
       <BillingProducts products={bill?.products} />
     </section>}
     <section><h3>实例</h3><dl className="detail-facts">
-      <Fact name="实例 ID" value={node.instance_id} /><Fact name="接管优先级" value={node.priority} />
+      <Fact name="实例 ID" value={node.instance_id} mono /><Fact name="接管优先级" value={node.priority} mono />
     </dl></section>
-    {!current && !stale && <div className="detail-footer">
-      <Button disabled={locked || breaker || reasons.length > 0} onClick={() => onSwitch(node.key)}><ArrowDownUp size={16} />切换到此节点</Button>
+    {!current && !stale && !auth.read_only && <div className="detail-footer">
+      <Button disabled={locked || breaker || reasons.length > 0} onClick={() => onSwitch(node.key)}><ArrowLeftRight size={15} />切换到此节点</Button>
       {breaker && <span>全局保护停机中</span>}
     </div>}
   </div>
@@ -179,7 +340,7 @@ export function NodeSheet({ node, current, onClose, focusBack, ...props }: {
     <SheetContent side="right" className="node-sheet" onCloseAutoFocus={event => { event.preventDefault(); focusBack() }}>
       {display && <><SheetHeader className="detail-header">
         <SheetTitle>{nodeName(display.node)}</SheetTitle>
-        <SheetDescription>{[display.node.region, display.node.name !== display.node.key ? display.node.key : ''].filter(Boolean).join(' · ') || '节点详情'}</SheetDescription>
+        <SheetDescription className="mono-meta">{[display.node.region, display.node.name !== display.node.key ? display.node.key : ''].filter(Boolean).join(' · ') || '节点详情'}</SheetDescription>
         <NodeState node={display.node} current={display.current} />
       </SheetHeader><NodeDetails key={display.node.key} node={display.node} current={display.current} {...props} /></>}
     </SheetContent>
