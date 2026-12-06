@@ -1,4 +1,4 @@
-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from 'react'
 import { createPortal } from 'react-dom'
 import { AnimatePresence, domAnimation, LazyMotion, m, useReducedMotion } from 'motion/react'
 import {
@@ -79,7 +79,7 @@ type NodeSpec = {
 const NODES: readonly NodeSpec[] = [
   { id: 'steady', tag: 'S1', label: '当班中', hint: '单机承载', title: '单节点当班', desc: '单台 ECS 正常对外承载流量，持续巡检 CDT 配额、实时流量与 TCP 连通性。', flowHint: '触线/手动 → T1 轮换 · 紧急 → P1 熔断', row: 1, col: 1, lane: 'running', icon: Radio },
   { id: 'zero', tag: 'S2', label: '无在线', hint: '等待接管', title: '等待可用节点接管', desc: '当前集群无运行中节点，调度器等待有资格的备用节点就绪并自动拉起。', flowHint: '可用备用就绪 → T1 检查资格', row: 1, col: 2, lane: 'running', icon: WifiOff },
-  { id: 'multi', tag: 'S3', label: '多机在线', hint: '收敛停旧', title: '多节点在线', desc: '检测到多台受管实例同时处于运行状态，进入收敛流程仅保留当前当班节点。', flowHint: '自动收敛 → T4 确认停机', row: 1, col: 4, lane: 'running', icon: Layers },
+  { id: 'multi', tag: 'S3', label: '多机在线', hint: '收敛停旧', title: '多节点在线', desc: '检测到多台受管实例同时处于运行状态，调度器按资格与调度策略选出保留节点，并停止其余冗余实例。', flowHint: '自动收敛 → T4 确认停机', row: 1, col: 4, lane: 'running', icon: Layers },
 
   { id: 'qualify', tag: 'T1', label: '检查资格', hint: '校验候选', title: '正在检查资格', desc: '过滤配额、账单、时长上限、回收预警与冷却期，选出最优接替节点。', flowHint: '资格通过 → T2 启动节点', row: 2, col: 1, step: 'T1', lane: 'handover', icon: ShieldCheck },
   { id: 'start', tag: 'T2', label: '启动节点', hint: '拉起实例', title: '正在启动节点', desc: '调用阿里云 ECS 接口启动目标实例；如遇无库存自动退避重试或改选其他备用。', flowHint: '实例运行 → T3 探测服务', row: 2, col: 2, step: 'T2', lane: 'handover', icon: Power },
@@ -163,15 +163,34 @@ function currentState(snapshot: StatusResponse | null, stale: boolean): NodeSpec
   return NODES.find(node => node.id === id) ?? null
 }
 
-function classifyNode(node: NodeSpec, current: NodeSpec | null): NodeVisualState {
+type HandoverOrigin = 'steady' | 'zero' | 'protected' | 'multi'
+
+function handoverOriginOf(transition: TransitionInfo | null | undefined): HandoverOrigin {
+  const reason = transition?.reason
+  if (reason === 'degraded_zero') return 'zero'
+  if (reason === 'resume' || reason === 'month_reset') return 'protected'
+  if (reason === 'cleanup_multi') return 'multi'
+  return 'steady'
+}
+
+function classifyNode(
+  node: NodeSpec,
+  current: NodeSpec | null,
+  transition?: TransitionInfo | null,
+): NodeVisualState {
   if (!current) return 'dim'
   if (node.id === current.id) return 'active'
 
   if (current.lane === 'handover') {
+    const origin = handoverOriginOf(transition)
+    const startIdx = origin === 'multi' ? HANDOVER_ORDER.indexOf('stop-previous') : 0
     const idx = HANDOVER_ORDER.indexOf(current.id)
     const nodeIdx = HANDOVER_ORDER.indexOf(node.id)
-    if (nodeIdx >= 0) return nodeIdx < idx ? 'done' : 'upcoming'
-    if (node.id === 'steady') return 'origin'
+    if (nodeIdx >= 0) {
+      if (nodeIdx < startIdx) return 'dim'
+      return nodeIdx < idx ? 'done' : 'upcoming'
+    }
+    if (node.id === origin) return 'origin'
     return 'dim'
   }
 
@@ -476,7 +495,7 @@ function buildFlowElements(
   }
 
   const stateNodes: Node<AvionicsNodeData, 'avionics'>[] = NODES.map(spec => {
-    const visual = classifyNode(spec, current)
+    const visual = classifyNode(spec, current, transition)
     // Universal active focus grammar: steady & handover active frame is always crisp white;
     // health/fault tone lives in semantic badges or protection/degraded states.
     const tone: NodeTone = visual !== 'active' ? undefined
@@ -517,10 +536,12 @@ function buildFlowElements(
 
   const r = NODE_RECTS
   const handoverIdx = current?.lane === 'handover' ? HANDOVER_ORDER.indexOf(current.id) : -1
+  const handoverOrigin = handoverIdx >= 0 ? handoverOriginOf(transition) : null
+  const handoverStartIdx = handoverOrigin === 'multi' ? HANDOVER_ORDER.indexOf('stop-previous') : 0
   const protIdx = current?.lane === 'protection' ? PROTECTION_ORDER.indexOf(current.id) : -1
 
   const seqHandoverState = (idx: number): EdgeVisual => {
-    if (handoverIdx < 0) return 'dim'
+    if (handoverIdx < 0 || idx < handoverStartIdx) return 'dim'
     if (idx + 1 < handoverIdx) return 'done'
     if (idx + 1 === handoverIdx) return 'active'
     return 'upcoming'
@@ -609,7 +630,9 @@ function buildFlowElements(
     'bottom',
     'top-t',
     [{ x: r.steady.cx, y: r.steady.bottom }, { x: r.steady.cx, y: r.qualify.top - END_GAP }],
-    handoverIdx === 0 ? 'active' : handoverIdx > 0 ? 'done' : current?.id === 'steady' ? 'ready' : 'dim',
+    handoverOrigin === 'steady'
+      ? (handoverIdx === 0 ? 'active' : 'done')
+      : current?.id === 'steady' ? 'ready' : 'dim',
     { branch: true, label: '轮换', labelAt: { x: r.steady.cx, y: MID_12_Y } },
   ))
 
@@ -627,7 +650,9 @@ function buildFlowElements(
       { x: zTargetX, y: MID_12_Y },
       { x: zTargetX, y: r.qualify.top - END_GAP },
     ],
-    current?.id === 'zero' ? 'ready' : 'dim',
+    handoverOrigin === 'zero'
+      ? (handoverIdx === 0 ? 'active' : 'done')
+      : current?.id === 'zero' ? 'ready' : 'dim',
     { branch: true, label: '恢复', labelAt: { x: (r.zero.cx + zTargetX) / 2, y: MID_12_Y } },
   ))
 
@@ -639,7 +664,9 @@ function buildFlowElements(
     'bottom',
     'top-t',
     [{ x: r.multi.cx, y: r.multi.bottom }, { x: r['stop-previous'].cx, y: r['stop-previous'].top - END_GAP }],
-    current?.id === 'multi' ? 'ready' : 'dim',
+    handoverOrigin === 'multi'
+      ? (handoverIdx === handoverStartIdx ? 'active' : handoverIdx > handoverStartIdx ? 'done' : 'dim')
+      : current?.id === 'multi' ? 'ready' : 'dim',
     { branch: true, label: '收敛', labelAt: { x: r.multi.cx, y: MID_12_Y } },
   ))
 
@@ -690,7 +717,9 @@ function buildFlowElements(
       { x: r.qualify.cx, y: MID_23_Y },
       { x: r.qualify.cx, y: r.qualify.bottom + END_GAP },
     ],
-    current?.id === 'protected' ? 'ready' : 'dim',
+    handoverOrigin === 'protected'
+      ? (handoverIdx === 0 ? 'active' : 'done')
+      : current?.id === 'protected' ? 'ready' : 'dim',
     { branch: true, label: '解除恢复', labelAt: { x: (r.protected.cx + r.qualify.cx) / 2, y: MID_23_Y } },
   ))
 
@@ -763,15 +792,27 @@ function dutyQuotaReading(node: AccountStatus) {
   const rt = node.realtime_traffic && node.realtime_traffic.gb != null && (!node.realtime_traffic.stale || node.realtime_traffic.gb >= threshold)
     ? node.realtime_traffic
     : null
-  return { threshold, rawCdt, cdtStale, rt }
+  const rtStale = Boolean(rt?.stale)
+  return { threshold, rawCdt, cdtStale, rt, rtStale }
 }
+
+const HOVER_CARD_GAP = 12
+const HOVER_CARD_PAD = 16
 
 function SchedulerMap({ current, snapshot, stale, probeOk, now }: {
   current: NodeSpec | null; snapshot: StatusResponse | null; stale: boolean; probeOk?: boolean; now: number
 }) {
   const wrapRef = useRef<HTMLDivElement>(null)
+  const cardRef = useRef<HTMLDivElement>(null)
   const reduced = Boolean(useReducedMotion())
-  const [hovered, setHovered] = useState<{ id: NodeId; x: number; y: number; above: boolean } | null>(null)
+  const [hovered, setHovered] = useState<{
+    id: NodeId
+    x: number
+    anchorTop: number
+    anchorBottom: number
+    above: boolean
+    cardH: number
+  } | null>(null)
   const { nodes, edges } = useMemo(
     () => buildFlowElements(current, snapshot, stale, probeOk),
     [current, snapshot, stale, probeOk],
@@ -782,15 +823,37 @@ function SchedulerMap({ current, snapshot, stale, probeOk, now }: {
     if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return
     const rect = el.getBoundingClientRect()
     const cardW = 308
-    const pad = 16
     const rawX = rect.left + rect.width / 2 - cardW / 2
-    const x = Math.max(pad, Math.min(Math.max(pad, window.innerWidth - cardW - pad), rawX))
+    const x = Math.max(HOVER_CARD_PAD, Math.min(Math.max(HOVER_CARD_PAD, window.innerWidth - cardW - HOVER_CARD_PAD), rawX))
     const spec = NODES.find(n => n.id === id)
     const spaceBelow = window.innerHeight - rect.bottom
-    const above = spec?.row === 3 || spaceBelow < 220
-    const y = above ? rect.top - 12 : rect.bottom + 12
-    setHovered({ id, x, y, above })
+    const spaceAbove = rect.top
+    const above = spec?.row === 3 ? spaceAbove >= spaceBelow : spaceBelow < 260 && spaceAbove > spaceBelow
+    setHovered({ id, x, anchorTop: rect.top, anchorBottom: rect.bottom, above, cardH: 0 })
   }, [])
+
+  useLayoutEffect(() => {
+    const el = cardRef.current
+    if (!hovered || !el) return
+    const cardH = Math.ceil(el.getBoundingClientRect().height)
+    if (!cardH) return
+    const fitsBelow = hovered.anchorBottom + HOVER_CARD_GAP + cardH + HOVER_CARD_PAD <= window.innerHeight
+    const fitsAbove = hovered.anchorTop - HOVER_CARD_GAP - cardH - HOVER_CARD_PAD >= 0
+    const preferAbove = NODES.find(n => n.id === hovered.id)?.row === 3
+    let nextAbove: boolean
+    if (preferAbove) {
+      nextAbove = fitsAbove || !fitsBelow
+    } else if (fitsBelow) {
+      nextAbove = false
+    } else if (fitsAbove) {
+      nextAbove = true
+    } else {
+      nextAbove = hovered.anchorTop > window.innerHeight - hovered.anchorBottom
+    }
+    if (nextAbove !== hovered.above || cardH !== hovered.cardH) {
+      setHovered(prev => prev && prev.id === hovered.id ? { ...prev, above: nextAbove, cardH } : prev)
+    }
+  }, [hovered])
 
   const handleLeave = useCallback((id: NodeId) => {
     setHovered(prev => prev?.id === id ? null : prev)
@@ -817,17 +880,18 @@ function SchedulerMap({ current, snapshot, stale, probeOk, now }: {
     : current.id === 'zero' || current.id === 'multi' ? 'amber'
     : 'active'
 
+  const transition = snapshot?.transition
+  const handoverStartIdx = handoverOriginOf(transition) === 'multi' ? HANDOVER_ORDER.indexOf('stop-previous') : 0
   const showDoneLegend = Boolean(
     current && (
-      (current.lane === 'handover' && HANDOVER_ORDER.indexOf(current.id) > 0) ||
+      (current.lane === 'handover' && HANDOVER_ORDER.indexOf(current.id) > handoverStartIdx) ||
       (current.lane === 'protection' && PROTECTION_ORDER.indexOf(current.id) > 0)
     ),
   )
 
   const hoveredSpec = hovered ? NODES.find(n => n.id === hovered.id) ?? null : null
-  const hoveredVisual = hoveredSpec ? classifyNode(hoveredSpec, current) : null
+  const hoveredVisual = hoveredSpec ? classifyNode(hoveredSpec, current, transition) : null
   const dutyNode = snapshot?.accounts.find(a => a.key === snapshot.duty)
-  const transition = snapshot?.transition
   const accountNameOf = (key: string | null | undefined) => key ? nodeName(snapshot?.accounts.find(a => a.key === key), key) : '待定'
   const elapsed = transition && !stale ? formatClockElapsed(transition.started_at, now) : null
 
@@ -881,7 +945,7 @@ function SchedulerMap({ current, snapshot, stale, probeOk, now }: {
       {/* Compact mobile fallback */}
       <div className="sm-mobile-list" aria-label="调度状态阶段">
         {NODES.map(spec => {
-          const visual = classifyNode(spec, current)
+          const visual = classifyNode(spec, current, transition)
           const tone: NodeTone = visual !== 'active' ? undefined
             : spec.lane === 'protection' ? 'rose'
             : spec.id === 'zero' || spec.id === 'multi' ? 'amber'
@@ -927,11 +991,24 @@ function SchedulerMap({ current, snapshot, stale, probeOk, now }: {
             ? dutyNode.eip + (dutyNode.service_port ? ':' + dutyNode.service_port : '')
             : null
 
+          const cardH = hovered.cardH
+          const rawTop = hovered.above
+            ? hovered.anchorTop - HOVER_CARD_GAP - cardH
+            : hovered.anchorBottom + HOVER_CARD_GAP
+          const clampedTop = cardH > 0
+            ? Math.max(HOVER_CARD_PAD, Math.min(Math.max(HOVER_CARD_PAD, window.innerHeight - cardH - HOVER_CARD_PAD), rawTop))
+            : null
+
           return <m.div
+            ref={cardRef}
             key="sm-hover-card"
             className="sm-hover-card"
             data-placement={hovered.above ? 'top' : 'bottom'}
-            style={hovered.above ? { bottom: window.innerHeight - hovered.y, left: 0 } : { top: hovered.y, left: 0 }}
+            style={clampedTop != null
+              ? { top: clampedTop, left: 0 }
+              : hovered.above
+                ? { bottom: Math.max(HOVER_CARD_PAD, window.innerHeight - (hovered.anchorTop - HOVER_CARD_GAP)), left: 0 }
+                : { top: Math.max(HOVER_CARD_PAD, hovered.anchorBottom + HOVER_CARD_GAP), left: 0 }}
             initial={reduced ? { opacity: 1, x: hovered.x } : { opacity: 0, y: hovered.above ? 4 : -4, x: hovered.x }}
             animate={{ opacity: 1, y: 0, x: hovered.x }}
             exit={reduced ? { opacity: 0 } : { opacity: 0, y: hovered.above ? 3 : -3 }}
@@ -970,7 +1047,10 @@ function SchedulerMap({ current, snapshot, stale, probeOk, now }: {
                   </dd>
                   {quota.rt != null && <>
                     <dt>实时流量</dt>
-                    <dd>{formatNumber(quota.rt.gb, 1)} GB{quota.rt.provider ? ` (${quota.rt.provider})` : ''}</dd>
+                    <dd className={quota.rtStale ? 'text-warn sm-hc-wrap' : undefined}>
+                      {formatNumber(quota.rt.gb, 1)} GB{quota.rt.provider ? ` (${quota.rt.provider})` : ''}
+                      {quota.rtStale && <span className="sm-hc-subline">采样已过期，仍计入保护</span>}
+                    </dd>
                   </>}
                   <dt>运行时长</dt>
                   <dd>{formatNumber(dutyNode.runtime_hours, 1)} / {formatNumber(dutyNode.runtime_limit_hours, 0)} h</dd>
