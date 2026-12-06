@@ -25,7 +25,7 @@ const labels: Record<string, [string, string?]> = {
   provider: ['数据来源'], base_url: ['服务地址'], api_key_configured: ['API 凭据'], interval_sec: ['采样间隔', 's'],
   max_rate_mbps: ['线路速率上限', 'Mbps'], counter_timezone: ['计量时区'],
   password_configured: ['访问密码'], password_hashed: ['密码哈希'], trust_proxy: ['反代信任'],
-  allow_remote: ['非回环监听'], read_only: ['只读模式'], session_ttl_hours: ['会话有效期', 'h'],
+  allow_remote: ['非回环监听'], read_only: ['只读模式'], public_access: ['公开探针页'], session_ttl_hours: ['会话有效期', 'h'],
   trusted_hosts: ['信任域名'],
 }
 

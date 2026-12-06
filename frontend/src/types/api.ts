@@ -24,6 +24,7 @@ export type NavTab = 'overview' | 'state' | 'nodes' | 'analytics' | 'activity' |
 export interface AuthMeResponse {
   authenticated: boolean
   auth_required: boolean
+  public_access?: boolean
   read_only: boolean
   version: string
   telegram_enabled: boolean

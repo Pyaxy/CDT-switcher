@@ -706,19 +706,20 @@ class WebUIHTTPAPITests(unittest.TestCase):
     def test_all_read_endpoints_auth_filtering_and_redaction(self):
         srv, rotator, store, snap_store, log_buf = self._build_env()
 
-        # Public /api/auth/me before login
+        # Public /api/auth/me before login minimizes internal deployment flags
         st, hdrs, raw = self._req(srv, "GET", "/api/auth/me")
         self.assertEqual(st, 200)
         self._assert_security_headers(hdrs)
         me = json.loads(raw.decode("utf-8"))
         self.assertFalse(me["authenticated"])
         self.assertTrue(me["auth_required"])
-        self.assertFalse(me["read_only"])
-        self.assertTrue(me["telegram_enabled"])
-        self.assertTrue(me["billing_enabled"])
-        self.assertTrue(me["realtime_traffic_enabled"])
-        self.assertIn("version", me)
-        self.assertIn("managed_by_systemd", me)
+        self.assertFalse(me["public_access"])
+        self.assertTrue(me["read_only"])
+        self.assertEqual(me["version"], "")
+        self.assertFalse(me["telegram_enabled"])
+        self.assertFalse(me["billing_enabled"])
+        self.assertFalse(me["realtime_traffic_enabled"])
+        self.assertFalse(me["managed_by_systemd"])
 
         # Protected endpoints require auth
         for path in (
@@ -736,6 +737,18 @@ class WebUIHTTPAPITests(unittest.TestCase):
 
         cookie = self._login(srv, "admin-password")
         auth_hdr = {"Cookie": cookie}
+
+        # Authenticated /api/auth/me exposes full deployment capabilities
+        st_me2, _, raw_me2 = self._req(srv, "GET", "/api/auth/me", headers=auth_hdr)
+        self.assertEqual(st_me2, 200)
+        me2 = json.loads(raw_me2.decode("utf-8"))
+        self.assertTrue(me2["authenticated"])
+        self.assertFalse(me2["read_only"])
+        self.assertTrue(me2["telegram_enabled"])
+        self.assertTrue(me2["billing_enabled"])
+        self.assertTrue(me2["realtime_traffic_enabled"])
+        self.assertTrue(bool(me2["version"]))
+        self.assertIn("managed_by_systemd", me2)
 
         # /api/status
         st, hdrs, raw = self._req(srv, "GET", "/api/status", headers=auth_hdr)

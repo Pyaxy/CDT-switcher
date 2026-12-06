@@ -22,6 +22,7 @@ import { Brand, Empty, Notice, Pending } from './shared'
 import { messageOf, nextCandidates, nodeName, restoreFocus, useSession, useSnapshot, useTheme } from './state'
 
 type ConsoleScreen = NavTab | 'telegram'
+type PublicScreen = 'overview' | 'state' | 'analytics'
 
 const navigation = [
   { id: 'overview', label: '总览' },
@@ -31,6 +32,30 @@ const navigation = [
   { id: 'activity', label: '活动' },
   { id: 'settings', label: '系统' },
 ] as const
+
+const publicNavigation = [
+  { id: 'overview', label: '总览' },
+  { id: 'state', label: '状态' },
+  { id: 'analytics', label: '用量' },
+] as const
+
+const PUBLIC_AUTH: AuthMeResponse = {
+  authenticated: false,
+  auth_required: true,
+  public_access: true,
+  read_only: true,
+  version: '',
+  telegram_enabled: false,
+  billing_enabled: false,
+  billing_guard_enabled: false,
+  realtime_traffic_enabled: false,
+  managed_by_systemd: false,
+}
+
+function isAdminPath() {
+  const path = window.location.pathname.toLowerCase()
+  return path === '/admin' || path === '/admin/'
+}
 
 const themes = [
   { value: 'light', label: '浅色', icon: <Sun size={15} strokeWidth={1.5} aria-hidden="true" /> },
@@ -103,12 +128,30 @@ function currentRoute() {
   return { screen, account: screen === 'analytics' ? new URLSearchParams(query).get('node') ?? undefined : undefined, animate: false }
 }
 
-function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stale, error, refresh, refreshing }: {
-  auth: AuthMeResponse; children: ReactNode; active: ConsoleScreen; navigate: (tab: ConsoleScreen) => void; themeNode: ReactNode;
-  snapshotTime?: string | null; stale: boolean; error: string; refresh: () => void; refreshing: boolean
+function currentPublicRoute() {
+  const [id, query] = window.location.hash.slice(1).split('?')
+  const screens: PublicScreen[] = ['overview', 'state', 'analytics']
+  const screen = screens.find(item => item === id) ?? 'overview'
+  return { screen, account: screen === 'analytics' ? new URLSearchParams(query).get('node') ?? undefined : undefined, animate: false }
+}
+
+function Shell({ auth, items = navigation, publicMode = false, children, active, navigate, themeNode, snapshotTime, stale, error, refresh, refreshing }: {
+  auth: AuthMeResponse
+  items?: ReadonlyArray<{ readonly id: ConsoleScreen; readonly label: string }>
+  publicMode?: boolean
+  children: ReactNode
+  active: ConsoleScreen
+  navigate: (tab: ConsoleScreen) => void
+  themeNode: ReactNode
+  snapshotTime?: string | null
+  stale: boolean
+  error: string
+  refresh: () => void
+  refreshing: boolean
 }) {
   const navActive = active === 'telegram' ? 'settings' : active
   const { track, marker } = useSelectionMarker<HTMLElement>(navActive, 'underline')
+  const showReadOnlyNotice = !publicMode && auth.read_only
   return <div className="console-layout">
     <a className="skip-link" href="#main-content" onClick={event => {
       event.preventDefault()
@@ -117,7 +160,7 @@ function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stal
     <header className="console-top">
       <div className="console-top-inner">
         <a className="brand-home" href="#overview" aria-label="CDT-switcher 总览" onClick={event => { event.preventDefault(); navigate('overview') }}><Brand /></a>
-        <nav ref={track} aria-label="主导航" className="console-nav"><span ref={marker} className="selection-marker" aria-hidden="true" />{navigation.map(entry => <a key={entry.id}
+        <nav ref={track} aria-label="主导航" className="console-nav"><span ref={marker} className="selection-marker" aria-hidden="true" />{items.map(entry => <a key={entry.id}
           href={'#' + entry.id} aria-current={navActive === entry.id ? 'page' : undefined}
           onClick={event => {
             if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
@@ -132,8 +175,8 @@ function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stal
       </div>
     </header>
     <main className="page-frame console-page" data-view={active} id="main-content" tabIndex={-1}>
-      {(stale || (error && snapshotTime) || auth.read_only) && <Notice tone="amber">
-        {[stale ? '状态快照已过期' : error && snapshotTime ? '状态快照暂时无法更新' : '', auth.read_only ? '只读模式' : ''].filter(Boolean).join(' · ')}
+      {(stale || (error && snapshotTime) || showReadOnlyNotice) && <Notice tone="amber">
+        {[stale ? '状态快照已过期' : error && snapshotTime ? '状态快照暂时无法更新' : '', showReadOnlyNotice ? '只读模式' : ''].filter(Boolean).join(' · ')}
       </Notice>}
       {children}
     </main>
@@ -292,17 +335,91 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
   </Shell>
 }
 
+function PublicWorkspace({ themeNode }: { themeNode: ReactNode }) {
+  const [route, setRoute] = useState(currentPublicRoute)
+  const active = route.screen
+  const { snapshot, error, stale, now, refresh, refreshing } = useSnapshot(active === 'state', true)
+  const previousOrder = useRef<string[]>([])
+
+  useEffect(() => {
+    const sync = () => {
+      const [id] = window.location.hash.slice(1).split('?')
+      const next = currentPublicRoute()
+      if (id && id !== next.screen) {
+        window.history.replaceState(null, '', '#overview')
+      }
+      setRoute(next)
+    }
+    sync()
+    window.addEventListener('popstate', sync)
+    window.addEventListener('hashchange', sync)
+    return () => {
+      window.removeEventListener('popstate', sync)
+      window.removeEventListener('hashchange', sync)
+    }
+  }, [])
+
+  const keys = snapshot?.accounts.map(node => node.key).join('\0') ?? ''
+  const order = useMemo(() => {
+    const incoming = keys ? keys.split('\0') : []
+    if (!previousOrder.current.length) previousOrder.current = incoming
+    else previousOrder.current = [...previousOrder.current, ...incoming.filter(key => !previousOrder.current.includes(key))]
+    return previousOrder.current
+  }, [keys])
+
+  function navigate(screen: ConsoleScreen, account?: string) {
+    const target: PublicScreen = screen === 'state' || screen === 'analytics' ? screen : 'overview'
+    if (target !== route.screen || account !== route.account) {
+      setRoute({ screen: target, account, animate: document.documentElement.dataset.input === 'pointer' })
+      const hash = '#' + target + (target === 'analytics' && account ? '?' + new URLSearchParams({ node: account }) : '')
+      window.history.pushState(null, '', hash)
+      window.scrollTo(0, 0)
+      restoreFocus(document.getElementById('main-content'))
+    }
+  }
+
+  const noop = () => {}
+
+  return <Shell auth={PUBLIC_AUTH} items={publicNavigation} publicMode active={active} navigate={navigate} themeNode={themeNode}
+    snapshotTime={snapshot?.generated_at} stale={stale} error={error} refresh={() => refresh(false, true)} refreshing={refreshing}>
+    <div key={active} className="console-view" data-route-enter={route.animate || undefined}>
+      {active === 'analytics'
+        ? <Analytics key={route.account ?? 'usage-default'} publicMode order={order} billing={false}
+            snapshot={snapshot} initialAccount={route.account} locked onRefresh={noop} />
+        : active === 'state'
+          ? <SchedulerStatus snapshot={snapshot} publicMode stale={stale} now={now} error={error} retry={() => refresh()} />
+          : !snapshot
+            ? error ? <Empty text={error} retry={() => refresh()} /> : <Pending text="正在获取调度状态…" />
+            : <Overview snapshot={snapshot} auth={PUBLIC_AUTH} publicMode locked breakerLocked stale={stale || Boolean(error)} now={now}
+                onAction={noop} onNode={key => navigate('analytics', key)} onStatus={() => navigate('state')}
+                onNodes={noop} onUsage={() => navigate('analytics')} onActivity={noop} />}
+    </div>
+  </Shell>
+}
+
 export function App() {
   useMotionInput()
   const session = useSession()
   const { theme, setTheme } = useTheme()
+  const [adminRoute, setAdminRoute] = useState(isAdminPath)
+  useEffect(() => {
+    const syncPath = () => setAdminRoute(isAdminPath())
+    window.addEventListener('popstate', syncPath)
+    return () => window.removeEventListener('popstate', syncPath)
+  }, [])
   const isLight = theme === 'light'
   const themeNode = <ChoiceMenu label="切换外观" value={theme} onChange={setTheme} choices={themes} align="end" iconOnly
     triggerIcon={isLight ? <Moon size={15} strokeWidth={1.5} aria-hidden="true" /> : <Sun size={15} strokeWidth={1.5} aria-hidden="true" />}
     className="tool-icon-btn" />
+  const usePublicProbe = Boolean(session.auth?.public_access && !adminRoute)
+  useEffect(() => {
+    if (!session.auth) return
+    document.title = usePublicProbe ? 'CDT-switcher 状态' : 'CDT-switcher 控制台'
+  }, [session.auth, usePublicProbe])
   return <>
-    {session.checking ? <div className="boot-screen"><Brand /><Pending text="正在连接管理服务…" /></div>
+    {session.checking ? <div className="boot-screen"><Brand /><Pending text="正在连接服务…" /></div>
       : session.authError ? <div className="boot-screen"><Brand /><Empty text={session.authError} retry={session.checkAuth} /></div>
+      : usePublicProbe ? <PublicWorkspace themeNode={themeNode} />
       : !session.ready || !session.auth ? <Login checkAuth={session.checkAuth} theme={themeNode} />
         : <Workspace auth={session.auth} checkAuth={session.checkAuth} themeNode={themeNode} />}
     <Toaster theme={theme} position="bottom-right" />

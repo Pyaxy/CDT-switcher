@@ -35,7 +35,13 @@ from .auth import (
     verify_password,
 )
 from .log_buffer import LogRingBuffer
+from .public import (
+    project_public_monthly,
+    project_public_status,
+    project_public_traffic,
+)
 from .queries import (
+    VALID_TRAFFIC_RANGES,
     build_events_page,
     build_monthly_analytics,
     build_tg_outbox_view,
@@ -56,7 +62,8 @@ _COMMON_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     (
         "Content-Security-Policy",
         "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-        "img-src 'self' data:; connect-src 'self'; font-src 'self' data:; frame-ancestors 'none'",
+        "img-src 'self' data:; connect-src 'self'; font-src 'self' data:; "
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
     ),
 )
 
@@ -84,7 +91,7 @@ code { background: #f3f4f6; padding: .15rem .35rem; border-radius: 4px; }
 </html>
 """
 
-_GET_ONLY_API_PATHS = frozenset({
+_ADMIN_GET_ONLY_API_PATHS = frozenset({
     "/api/auth/me",
     "/api/status",
     "/api/analytics/traffic",
@@ -94,6 +101,16 @@ _GET_ONLY_API_PATHS = frozenset({
     "/api/telegram/outbox",
     "/api/config",
 })
+
+_PUBLIC_GET_API_PATHS = frozenset({
+    "/api/public/status",
+    "/api/public/analytics/traffic",
+    "/api/public/analytics/monthly",
+})
+
+_GET_ONLY_API_PATHS = _ADMIN_GET_ONLY_API_PATHS | _PUBLIC_GET_API_PATHS
+
+_ROBOTS_TXT_BYTES = b"User-agent: *\nDisallow: /admin\nDisallow: /api/\n"
 
 _POST_ONLY_API_PATHS = frozenset({
     "/api/auth/login",
@@ -109,6 +126,31 @@ _POST_ONLY_API_PATHS = frozenset({
 class _WebHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 64
+    max_concurrent_requests = 64
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._conn_sem = threading.BoundedSemaphore(self.max_concurrent_requests)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                self.shutdown_request(request)
+            except Exception:
+                pass
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
 
 class _WebHTTPServerV6(_WebHTTPServer):
@@ -207,6 +249,175 @@ class _HtmlBundle:
     etag: str
 
 
+@dataclass(frozen=True)
+class _CachedJsonBundle:
+    raw: bytes
+    gzipped: bytes
+    etag: str
+    version: int
+    expires_at: float
+
+
+def _encode_json_bundle(payload: Any, *, version: int, expires_at: float) -> _CachedJsonBundle:
+    raw = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    gzipped = gzip.compress(raw, compresslevel=6)
+    etag = f'W/"{hashlib.sha256(raw).hexdigest()[:16]}"'
+    return _CachedJsonBundle(
+        raw=raw,
+        gzipped=gzipped,
+        etag=etag,
+        version=version,
+        expires_at=expires_at,
+    )
+
+
+class _PublicResponseCache:
+    """Thread-safe, single-flight bounded in-memory cache for public read-only JSON endpoints."""
+
+    STATUS_FALLBACK_TTL_SEC = 1.0
+    TRAFFIC_TTL_SEC = 30.0
+    MONTHLY_TTL_SEC = 60.0
+    MAX_PUBLIC_MONTHS = 12
+
+    def __init__(self, ctx: "WebUIContext") -> None:
+        self._ctx = ctx
+        self._lock = threading.Lock()
+        self._status_fill_lock = threading.Lock()
+        self._traffic_fill_lock = threading.Lock()
+        self._monthly_fill_lock = threading.Lock()
+        self._status: Optional[_CachedJsonBundle] = None
+        self._traffic: dict[str, _CachedJsonBundle] = {}
+        self._monthly_base: Optional[tuple[float, dict[str, Any]]] = None
+        self._monthly: dict[int, _CachedJsonBundle] = {}
+
+    def _snapshot_version(self) -> int:
+        ss = self._ctx.snapshot_store
+        if ss is not None and hasattr(ss, "version"):
+            try:
+                return int(ss.version)
+            except Exception:
+                return 0
+        return 0
+
+    def get_status(self) -> _CachedJsonBundle:
+        ss = self._ctx.snapshot_store
+        if ss is not None and callable(getattr(ss, "load_cached", None)):
+            ver = self._snapshot_version()
+            with self._lock:
+                cached = self._status
+                if cached is not None and cached.version == ver:
+                    return cached
+            with self._status_fill_lock:
+                ver = self._snapshot_version()
+                with self._lock:
+                    cached = self._status
+                    if cached is not None and cached.version == ver:
+                        return cached
+                ver, snapshot = ss.load_cached()
+                if not isinstance(snapshot, dict):
+                    raise TypeError("snapshot must be a dict")
+                payload = project_public_status(snapshot, self._ctx.cfg, self._ctx.secrets or ())
+                bundle = _encode_json_bundle(payload, version=ver, expires_at=0.0)
+                with self._lock:
+                    if self._status is None or bundle.version >= self._status.version:
+                        self._status = bundle
+                    return self._status
+
+        now = time.monotonic()
+        with self._lock:
+            cached = self._status
+            if cached is not None and now < cached.expires_at:
+                return cached
+        with self._status_fill_lock:
+            now = time.monotonic()
+            with self._lock:
+                cached = self._status
+                if cached is not None and now < cached.expires_at:
+                    return cached
+            snapshot = self._ctx.load_snapshot()
+            if not isinstance(snapshot, dict):
+                raise TypeError("snapshot must be a dict")
+            payload = project_public_status(snapshot, self._ctx.cfg, self._ctx.secrets or ())
+            bundle = _encode_json_bundle(
+                payload,
+                version=0,
+                expires_at=now + self.STATUS_FALLBACK_TTL_SEC,
+            )
+            with self._lock:
+                self._status = bundle
+            return bundle
+
+    def get_traffic(self, range_key: str) -> _CachedJsonBundle:
+        norm = (range_key or "7d").strip().lower()
+        if norm not in VALID_TRAFFIC_RANGES:
+            raise ValueError("无效的时间范围，仅支持 7d、30d、month")
+        now = time.monotonic()
+        with self._lock:
+            cached = self._traffic.get(norm)
+            if cached is not None and now < cached.expires_at:
+                return cached
+        with self._traffic_fill_lock:
+            now = time.monotonic()
+            with self._lock:
+                cached = self._traffic.get(norm)
+                if cached is not None and now < cached.expires_at:
+                    return cached
+            raw = build_traffic_analytics(self._ctx.store, self._ctx.cfg, range_key=norm)
+            payload = project_public_traffic(raw, self._ctx.cfg, self._ctx.secrets or ())
+            bundle = _encode_json_bundle(
+                payload,
+                version=0,
+                expires_at=now + self.TRAFFIC_TTL_SEC,
+            )
+            with self._lock:
+                self._traffic[norm] = bundle
+            return bundle
+
+    def get_monthly(self, months: int) -> _CachedJsonBundle:
+        count = max(1, min(self.MAX_PUBLIC_MONTHS, int(months)))
+        now = time.monotonic()
+        with self._lock:
+            cached = self._monthly.get(count)
+            if cached is not None and now < cached.expires_at:
+                return cached
+        with self._monthly_fill_lock:
+            now = time.monotonic()
+            with self._lock:
+                cached = self._monthly.get(count)
+                if cached is not None and now < cached.expires_at:
+                    return cached
+                base_entry = self._monthly_base
+            if base_entry is None or now >= base_entry[0]:
+                raw_full = build_monthly_analytics(
+                    self._ctx.store,
+                    self._ctx.cfg,
+                    months=self.MAX_PUBLIC_MONTHS,
+                    include_billing=False,
+                )
+                proj_full = project_public_monthly(raw_full, self._ctx.cfg, self._ctx.secrets or ())
+                expires_at = now + self.MONTHLY_TTL_SEC
+                with self._lock:
+                    self._monthly_base = (expires_at, proj_full)
+                    self._monthly.clear()
+            else:
+                expires_at, proj_full = base_entry
+
+            sliced_months = proj_full["months"][-count:]
+            sliced_payload = {
+                "months": sliced_months,
+                "accounts": proj_full["accounts"],
+                "data": {m: proj_full["data"].get(m, {}) for m in sliced_months},
+            }
+            bundle = _encode_json_bundle(
+                sliced_payload,
+                version=0,
+                expires_at=expires_at,
+            )
+            with self._lock:
+                self._monthly[count] = bundle
+            return bundle
+
+
 def _load_html_bundle(static_path: str = "") -> _HtmlBundle:
     target = (
         Path(static_path).expanduser()
@@ -240,17 +451,22 @@ class WebUIContext:
     secrets: Optional[list[str]] = None
     cred_key: Optional[bytes] = None
     cred_key_path: Optional[str | Path] = None
+    snapshot_store: Any = None
+    public_cache: Optional[_PublicResponseCache] = None
 
     def __post_init__(self) -> None:
+        web_ui_cfg = getattr(self.cfg, "web_ui", None)
+        if bool(getattr(web_ui_cfg, "public_access", False)):
+            if not str(getattr(web_ui_cfg, "password", "") or "").strip():
+                raise ValueError("启用 web_ui.public_access 时必须设置 web_ui.password")
         if not self.version:
             self.version = _get_package_version()
         if self.managed_by_systemd is None:
             self.managed_by_systemd = _detect_systemd()
         if self.session_manager is None and self.store is not None:
-            web_ui_cfg = getattr(self.cfg, "web_ui", None)
             ttl_hours = int(getattr(web_ui_cfg, "session_ttl_hours", 168) or 168)
             configured_pw = str(getattr(web_ui_cfg, "password", "") or "")
-            if configured_pw:
+            if configured_pw.strip():
                 key = self.cred_key
                 if key is None:
                     key_path = self.cred_key_path
@@ -280,6 +496,8 @@ class WebUIContext:
             self.html_bundle = _load_html_bundle(static_path)
         if self.secrets is None:
             self.secrets = collect_secrets(self.cfg)
+        if self.public_cache is None:
+            self.public_cache = _PublicResponseCache(self)
 
 
 def _get_masked_config(cfg: Any) -> dict[str, Any]:
@@ -318,6 +536,10 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
 
     class WebRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 10
+
+        def version_string(self) -> str:
+            return "cdt-switcher"
 
         def _send_security_headers(self, *, cache_control: str) -> None:
             self.send_header("Cache-Control", cache_control)
@@ -383,7 +605,7 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
             )
 
         def _auth_required(self) -> bool:
-            return bool(web_cfg.password)
+            return bool(str(web_cfg.password or "").strip())
 
         def _current_session_token(self) -> Optional[str]:
             return parse_session_cookie(self.headers.get("Cookie"))
@@ -396,16 +618,49 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
             token = self._current_session_token()
             return ctx.session_manager.verify_session(token) is not None
 
-        def _validate_host(self) -> Optional[str]:
+        def _validate_host(self, *, head_only: bool = False) -> Optional[str]:
             hosts = self.headers.get_all("Host") or []
             if len(hosts) != 1:
-                self._send_json(400, {"ok": False, "error": "invalid_host", "message": "无效的 Host 请求头"})
+                self._send_json(
+                    400,
+                    {"ok": False, "error": "invalid_host", "message": "无效的 Host 请求头"},
+                    head_only=head_only,
+                )
                 return None
             host = hosts[0]
             if not is_allowed_host(host, web_cfg.trusted_hosts):
-                self._send_json(403, {"ok": False, "error": "forbidden_host", "message": "拒绝访问未授权的 Host"})
+                self._send_json(
+                    403,
+                    {"ok": False, "error": "forbidden_host", "message": "拒绝访问未授权的 Host"},
+                    head_only=head_only,
+                )
                 return None
             return host
+
+        def _parse_request_target(
+            self,
+            *,
+            head_only: bool = False,
+        ) -> Optional[tuple[str, dict[str, list[str]]]]:
+            raw_line = getattr(self, "requestline", "") or ""
+            parts = raw_line.split()
+            raw = parts[1] if len(parts) >= 2 else (self.path or "")
+            if not raw.startswith("/") or raw.startswith("//"):
+                self._send_json(
+                    400,
+                    {"ok": False, "error": "invalid_path", "message": "无效的请求路径"},
+                    head_only=head_only,
+                )
+                return None
+            parsed = urlsplit(raw)
+            if parsed.scheme or parsed.netloc:
+                self._send_json(
+                    400,
+                    {"ok": False, "error": "invalid_path", "message": "无效的请求路径"},
+                    head_only=head_only,
+                )
+                return None
+            return parsed.path or "/", parse_qs(parsed.query, keep_blank_values=True)
 
         def _validate_csrf(self, host: str) -> bool:
             ok, reason = check_csrf(self.command, self.headers, host)
@@ -495,12 +750,49 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                 return None
             return data
 
-        def _serve_spa(self, *, head_only: bool) -> None:
+        def _send_cached_json(self, bundle: _CachedJsonBundle, *, head_only: bool) -> None:
             inm = self.headers.get("If-None-Match", "")
             common_extra = (
+                ("ETag", bundle.etag),
+                ("Vary", "Accept-Encoding"),
+                ("X-Robots-Tag", "noindex, nofollow"),
+            )
+            if _etag_matches(inm, bundle.etag):
+                self.send_response(304)
+                self._send_security_headers(cache_control="no-cache")
+                for name, value in common_extra:
+                    self.send_header(name, value)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+
+            if _accepts_gzip(self.headers.get("Accept-Encoding", "")):
+                self._send_bytes(
+                    200,
+                    "application/json; charset=utf-8",
+                    bundle.gzipped,
+                    head_only=head_only,
+                    cache_control="no-cache",
+                    extra_headers=common_extra + (("Content-Encoding", "gzip"),),
+                )
+            else:
+                self._send_bytes(
+                    200,
+                    "application/json; charset=utf-8",
+                    bundle.raw,
+                    head_only=head_only,
+                    cache_control="no-cache",
+                    extra_headers=common_extra,
+                )
+
+        def _serve_spa(self, *, head_only: bool, noindex: bool = False) -> None:
+            inm = self.headers.get("If-None-Match", "")
+            common_extra: tuple[tuple[str, str], ...] = (
                 ("ETag", html_bundle.etag),
                 ("Vary", "Accept-Encoding"),
             )
+            if noindex:
+                common_extra = common_extra + (("X-Robots-Tag", "noindex, nofollow"),)
             if _etag_matches(inm, html_bundle.etag):
                 self.send_response(304)
                 self._send_security_headers(cache_control="no-cache")
@@ -531,16 +823,31 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
 
         def _handle_get(self, *, head_only: bool) -> None:
             self.connection.settimeout(10)
-            if self._validate_host() is None:
+            if self._validate_host(head_only=head_only) is None:
                 return
 
-            parsed = urlsplit(self.path)
-            path = parsed.path or "/"
-            query = parse_qs(parsed.query, keep_blank_values=True)
+            target = self._parse_request_target(head_only=head_only)
+            if target is None:
+                return
+            path, query = target
+
+            if path == "/robots.txt":
+                self._send_bytes(
+                    200,
+                    "text/plain; charset=utf-8",
+                    _ROBOTS_TXT_BYTES,
+                    head_only=head_only,
+                    cache_control="public, max-age=3600",
+                )
+                return
+
+            public_enabled = bool(getattr(web_cfg, "public_access", False))
 
             # Non-/api/* paths serve the SPA shell.
             if not path.startswith("/api/") and path != "/api":
-                self._serve_spa(head_only=head_only)
+                norm_path = path.lower()
+                is_admin = norm_path in ("/admin", "/admin/")
+                self._serve_spa(head_only=head_only, noindex=(is_admin or not public_enabled))
                 return
 
             if path in _POST_ONLY_API_PATHS:
@@ -553,6 +860,26 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                 return
 
             if path == "/api/auth/me":
+                is_auth = self._is_authenticated()
+                auth_req = self._auth_required()
+                if auth_req and not is_auth:
+                    self._send_json(
+                        200,
+                        {
+                            "authenticated": False,
+                            "auth_required": True,
+                            "public_access": public_enabled,
+                            "read_only": True,
+                            "version": "",
+                            "telegram_enabled": False,
+                            "billing_enabled": False,
+                            "billing_guard_enabled": False,
+                            "realtime_traffic_enabled": False,
+                            "managed_by_systemd": False,
+                        },
+                        head_only=head_only,
+                    )
+                    return
                 tg_cfg = getattr(ctx.cfg, "tg", None)
                 billing_cfg = getattr(ctx.cfg, "billing", None)
                 rt_cfg = getattr(ctx.cfg, "realtime_traffic", None)
@@ -563,8 +890,9 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                 self._send_json(
                     200,
                     {
-                        "authenticated": self._is_authenticated(),
-                        "auth_required": self._auth_required(),
+                        "authenticated": is_auth,
+                        "auth_required": auth_req,
+                        "public_access": public_enabled,
                         "read_only": bool(web_cfg.read_only),
                         "version": ctx.version,
                         "telegram_enabled": bool(tg_cfg is not None and getattr(tg_cfg, "enabled", False)),
@@ -576,6 +904,72 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                     head_only=head_only,
                 )
                 return
+
+            if path in _PUBLIC_GET_API_PATHS:
+                if not public_enabled:
+                    self._send_json(
+                        404,
+                        {"ok": False, "error": "not_found", "message": "接口不存在"},
+                        head_only=head_only,
+                    )
+                    return
+                assert ctx.public_cache is not None
+                if path == "/api/public/status":
+                    try:
+                        bundle = ctx.public_cache.get_status()
+                    except Exception as exc:
+                        LOGGER.error("生成公开状态快照失败 (%s)", type(exc).__name__)
+                        self._send_json(
+                            500,
+                            {"ok": False, "error": "snapshot_unavailable", "message": "状态快照暂不可用"},
+                            head_only=head_only,
+                        )
+                        return
+                    self._send_cached_json(bundle, head_only=head_only)
+                    return
+                if path == "/api/public/analytics/traffic":
+                    range_key = (query.get("range") or ["7d"])[0]
+                    try:
+                        bundle = ctx.public_cache.get_traffic(range_key)
+                    except ValueError as exc:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_param", "message": str(exc)},
+                            head_only=head_only,
+                        )
+                        return
+                    except Exception as exc:
+                        LOGGER.error("生成公开流量趋势失败 (%s)", type(exc).__name__)
+                        self._send_json(
+                            500,
+                            {"ok": False, "error": "analytics_unavailable", "message": "统计数据暂不可用"},
+                            head_only=head_only,
+                        )
+                        return
+                    self._send_cached_json(bundle, head_only=head_only)
+                    return
+                if path == "/api/public/analytics/monthly":
+                    try:
+                        months = _parse_int_param(query, "months", 6, min_val=1, max_val=12)
+                    except ValueError as exc:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": "invalid_param", "message": str(exc)},
+                            head_only=head_only,
+                        )
+                        return
+                    try:
+                        bundle = ctx.public_cache.get_monthly(months)
+                    except Exception as exc:
+                        LOGGER.error("生成公开月度统计失败 (%s)", type(exc).__name__)
+                        self._send_json(
+                            500,
+                            {"ok": False, "error": "analytics_unavailable", "message": "统计数据暂不可用"},
+                            head_only=head_only,
+                        )
+                        return
+                    self._send_cached_json(bundle, head_only=head_only)
+                    return
 
             if path not in _GET_ONLY_API_PATHS:
                 self._send_json(
@@ -729,11 +1123,13 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
             if not self._validate_csrf(host):
                 return
 
-            parsed = urlsplit(self.path)
-            path = parsed.path or "/"
-            query = parse_qs(parsed.query, keep_blank_values=True)
+            target = self._parse_request_target()
+            if target is None:
+                return
+            path, query = target
 
-            if path in _GET_ONLY_API_PATHS:
+            public_enabled = bool(getattr(web_cfg, "public_access", False))
+            if path in _ADMIN_GET_ONLY_API_PATHS or (public_enabled and path in _PUBLIC_GET_API_PATHS):
                 self._send_json(
                     405,
                     {"ok": False, "error": "method_not_allowed", "message": "仅支持 GET 请求"},
@@ -1008,9 +1404,12 @@ def start_web_server(
             log_buffer=log_buffer,
             cred_key=cred_key,
             cred_key_path=cred_key_path,
+            snapshot_store=snapshot_store if not callable(snapshot_store) else None,
         )
 
     web_cfg = ctx.cfg.web_ui
+    if bool(getattr(web_cfg, "public_access", False)) and not str(getattr(web_cfg, "password", "") or "").strip():
+        raise ValueError("启用 web_ui.public_access 时必须设置 web_ui.password")
     host, port = _parse_listen_address(web_cfg.listen, allow_remote=bool(web_cfg.allow_remote))
     server_cls = _WebHTTPServerV6 if ":" in host else _WebHTTPServer
     server = server_cls((host, port), _make_web_handler(ctx))

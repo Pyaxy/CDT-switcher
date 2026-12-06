@@ -37,7 +37,9 @@ type StationSpec = {
   label: string
   title: string
   desc: string
+  publicDesc?: string
   flowHint: string
+  publicFlowHint?: string
   row: 1 | 2 | 3
   x: number
   y: number
@@ -48,11 +50,23 @@ type StationSpec = {
 
 // Frameless Swiss Metro coordinate system (952 x 326, uniform 188px column pitch, 0 crossings, balanced right margin)
 const STATIONS: readonly StationSpec[] = [
-  { id: 'steady', tag: 'S1', label: '当班中', title: '单节点当班', desc: '单台 ECS 正常对外承载流量，持续巡检 CDT 配额、实时流量与 TCP 连通性。', flowHint: '触线/手动 → T1 轮换 · 紧急 → P1 熔断', row: 1, x: 168, y: 68, labelPos: 'right', lane: 'running' },
+  {
+    id: 'steady', tag: 'S1', label: '当班中', title: '单节点当班',
+    desc: '单台 ECS 正常对外承载流量，持续巡检 CDT 配额、实时流量与 TCP 连通性。',
+    flowHint: '触线/手动 → T1 轮换 · 紧急 → P1 熔断',
+    publicFlowHint: '触线轮换 → T1 检查资格 · 保护 → P1 熔断',
+    row: 1, x: 168, y: 68, labelPos: 'right', lane: 'running',
+  },
   { id: 'zero', tag: 'S2', label: '无在线', title: '等待可用节点接管', desc: '当前集群无运行中节点，调度器等待有资格的备用节点就绪并自动拉起。', flowHint: '可用备用就绪 → T1 检查资格', row: 1, x: 356, y: 68, labelPos: 'right', lane: 'running' },
   { id: 'multi', tag: 'S3', label: '多机在线', title: '多节点在线', desc: '检测到多台受管实例同时处于运行状态，调度器按资格与调度策略选出保留节点，并停止其余冗余实例。', flowHint: '自动收敛 → T1 检查资格', row: 1, x: 544, y: 68, labelPos: 'right', lane: 'running' },
 
-  { id: 'qualify', tag: 'T1', label: '检查资格', title: '正在检查资格', desc: '过滤配额、账单、时长上限、回收预警与冷却期，选出最优接替节点。', flowHint: '资格通过 → T2 启动节点', row: 2, x: 168, y: 158, labelPos: 'bottom', step: 'T1', lane: 'handover' },
+  {
+    id: 'qualify', tag: 'T1', label: '检查资格', title: '正在检查资格',
+    desc: '过滤配额、账单、时长上限、回收预警与冷却期，选出最优接替节点。',
+    publicDesc: '过滤配额、时长上限与冷却期，选出最优接替节点。',
+    flowHint: '资格通过 → T2 启动节点',
+    row: 2, x: 168, y: 158, labelPos: 'bottom', step: 'T1', lane: 'handover',
+  },
   { id: 'start', tag: 'T2', label: '启动节点', title: '正在启动节点', desc: '调用阿里云 ECS 接口启动目标实例；如遇无库存自动退避重试或改选其他备用。', flowHint: '实例运行 → T3 探测服务', row: 2, x: 356, y: 158, labelPos: 'bottom', step: 'T2', lane: 'handover' },
   { id: 'probe', tag: 'T3', label: '探测服务', title: '正在探测服务', desc: '连续多次探测目标节点服务端口连通，确认新节点可用后才停止旧节点。', flowHint: '连续可达 → T4 确认停机', row: 2, x: 544, y: 158, labelPos: 'bottom', step: 'T3', lane: 'handover' },
   { id: 'stop-previous', tag: 'T4', label: '确认停机', title: '正在确认停机', desc: '向原当班或多余实例发送节省停机指令，并等待云端确认停止计费。', flowHint: '停机确认 → T5 确认交接', row: 2, x: 732, y: 158, labelPos: 'bottom', step: 'T4', lane: 'handover' },
@@ -60,7 +74,14 @@ const STATIONS: readonly StationSpec[] = [
 
   { id: 'stop-all', tag: 'P1', label: '停止全部', title: '正在确认各节点停机', desc: '触发全局保护停机，向所有运行中受管实例下发节省停机指令。', flowHint: '全部停机 → P2 确认保护', row: 3, x: 168, y: 268, labelPos: 'bottom', step: 'T4', lane: 'protection' },
   { id: 'verify-protection', tag: 'P2', label: '确认保护', title: '正在确认保护状态', desc: '复核所有受管实例已完全停止计费并将熔断保护状态安全落盘。', flowHint: '复核完成 → P3 保护停机', row: 3, x: 356, y: 268, labelPos: 'bottom', step: 'T5', lane: 'protection' },
-  { id: 'protected', tag: 'P3', label: '保护停机', title: '全局保护停机', desc: '集群处于锁存熔断状态，不会自动拉起实例，需确认配额/账单后手动恢复或等待月初重置。', flowHint: '恢复服务 / 月初重置 → T1 检查资格', row: 3, x: 544, y: 268, labelPos: 'bottom', lane: 'protection' },
+  {
+    id: 'protected', tag: 'P3', label: '保护停机', title: '全局保护停机',
+    desc: '集群处于锁存熔断状态，不会自动拉起实例，需确认配额/账单后手动恢复或等待月初重置。',
+    publicDesc: '集群处于锁存熔断状态，不会自动拉起实例，等待管理员恢复或月初重置。',
+    flowHint: '恢复服务 / 月初重置 → T1 检查资格',
+    publicFlowHint: '恢复服务 / 月初重置 → T1 检查资格',
+    row: 3, x: 544, y: 268, labelPos: 'bottom', lane: 'protection',
+  },
 ]
 
 const STATION_BY_ID = Object.fromEntries(STATIONS.map(s => [s.id, s])) as Record<NodeId, StationSpec>
@@ -436,6 +457,7 @@ function activeAccentOf(spec: StationSpec, probeOk: boolean | undefined): { tone
 function StationDetailContent({
   spec,
   visual,
+  publicMode = false,
   stale,
   dutyNode,
   probeOk,
@@ -445,6 +467,7 @@ function StationDetailContent({
 }: {
   spec: StationSpec
   visual: NodeVisualState
+  publicMode?: boolean
   stale: boolean
   dutyNode: AccountStatus | undefined
   probeOk: boolean | undefined
@@ -456,8 +479,10 @@ function StationDetailContent({
   const isActiveTransition = Boolean(!stale && transition && visual === 'active' && (spec.lane === 'handover' || spec.lane === 'protection'))
   const quota = isSteadyDuty && dutyNode ? dutyQuotaReading(dutyNode) : null
   const endpoint = isSteadyDuty && dutyNode?.eip
-    ? dutyNode.eip + (dutyNode.service_port ? ':' + dutyNode.service_port : '')
+    ? dutyNode.eip + (!publicMode && dutyNode.service_port ? ':' + dutyNode.service_port : '')
     : null
+  const descText = publicMode && spec.publicDesc ? spec.publicDesc : spec.desc
+  const flowHintText = publicMode && spec.publicFlowHint ? spec.publicFlowHint : spec.flowHint
 
   if (isSteadyDuty && dutyNode && quota) {
     return <>
@@ -484,7 +509,7 @@ function StationDetailContent({
         {quota.rt != null && <>
           <dt>实时流量</dt>
           <dd className={quota.rtStale ? 'mono-meta text-warn sm-hc-wrap' : 'mono-meta'}>
-            {formatNumber(quota.rt.gb, 1)} GB{quota.rt.provider ? ` (${quota.rt.provider})` : ''}
+            {formatNumber(quota.rt.gb, 1)} GB{!publicMode && quota.rt.provider ? ` (${quota.rt.provider})` : ''}
             {quota.rtStale && <span className="sm-hc-subline">采样已过期，仍计入保护</span>}
           </dd>
         </>}
@@ -496,7 +521,7 @@ function StationDetailContent({
 
   if (isActiveTransition && transition) {
     return <>
-      <p className="sm-hc-desc">{spec.desc}</p>
+      <p className="sm-hc-desc">{descText}</p>
       <dl className="sm-hc-grid">
         <dt>执行路径</dt>
         <dd className="sm-hc-route">
@@ -537,8 +562,8 @@ function StationDetailContent({
   }
 
   return <>
-    <p className="sm-hc-desc">{spec.desc}</p>
-    <div className="sm-hc-flow mono-meta">{spec.flowHint}</div>
+    <p className="sm-hc-desc">{descText}</p>
+    <div className="sm-hc-flow mono-meta">{flowHintText}</div>
   </>
 }
 
@@ -548,8 +573,8 @@ function isTrackLinked(track: TrackDef, hoveredId: NodeId | null | undefined): b
   return track.from === hoveredId || track.to === hoveredId
 }
 
-function SchedulerMetro({ current, snapshot, stale, probeOk, now }: {
-  current: StationSpec | null; snapshot: StatusResponse | null; stale: boolean; probeOk?: boolean; now: number
+function SchedulerMetro({ current, snapshot, publicMode = false, stale, probeOk, now }: {
+  current: StationSpec | null; snapshot: StatusResponse | null; publicMode?: boolean; stale: boolean; probeOk?: boolean; now: number
 }) {
   const stageRef = useRef<HTMLDivElement>(null)
   const cardRef = useRef<HTMLDivElement>(null)
@@ -1082,6 +1107,7 @@ function SchedulerMetro({ current, snapshot, stale, probeOk, now }: {
                       <StationDetailContent
                         spec={spec}
                         visual={visual}
+                        publicMode={publicMode}
                         stale={stale}
                         dutyNode={dutyNode}
                         probeOk={probeOk}
@@ -1150,6 +1176,7 @@ function SchedulerMetro({ current, snapshot, stale, probeOk, now }: {
             <StationDetailContent
               spec={hoveredSpec}
               visual={hoveredVisual}
+              publicMode={publicMode}
               stale={stale}
               dutyNode={dutyNode}
               probeOk={probeOk}
@@ -1165,8 +1192,8 @@ function SchedulerMetro({ current, snapshot, stale, probeOk, now }: {
   </LazyMotion>
 }
 
-export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
-  snapshot: StatusResponse | null; now: number; stale: boolean; error: string; retry: () => void
+export function SchedulerStatus({ snapshot, publicMode = false, now, stale, error, retry }: {
+  snapshot: StatusResponse | null; publicMode?: boolean; now: number; stale: boolean; error: string; retry: () => void
 }) {
   const isStale = stale || Boolean(error)
   const state = currentState(snapshot, isStale)
@@ -1191,7 +1218,7 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
   let footerItems: MetricStripItem[] | null = null
   if (!isStale && transition && state) {
     const targetAcc = accountOf(transition.to)
-    const targetAddr = targetAcc?.eip ? targetAcc.eip + (targetAcc.service_port ? ':' + targetAcc.service_port : '') : ''
+    const targetAddr = targetAcc?.eip ? targetAcc.eip + (!publicMode && targetAcc.service_port ? ':' + targetAcc.service_port : '') : ''
     const targetMeta = [targetAddr, targetAcc?.region].filter(Boolean).join(' · ')
     footerItems = [
       {
@@ -1220,7 +1247,7 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
       },
     ]
   } else if (!isStale && state?.id === 'steady' && duty) {
-    const addr = duty.eip ? duty.eip + (duty.service_port ? ':' + duty.service_port : '') : ''
+    const addr = duty.eip ? duty.eip + (!publicMode && duty.service_port ? ':' + duty.service_port : '') : ''
     const dutyMeta = [addr, duty.region].filter(Boolean).join(' · ')
     footerItems = [
       {
@@ -1245,7 +1272,7 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
     footerItems = [
       { key: 'mode', label: '当前模式', mono: false, value: '全局保护停机（BREAKER）' },
       { key: 'pool', label: '集群接管池', value: `${candidates.length} 节点可接管` },
-      { key: 'recover', label: '恢复方式', mono: false, value: '确认配额或账单后在总览恢复服务' },
+      { key: 'recover', label: '恢复方式', mono: false, value: publicMode ? '保护停机中，等待管理员恢复' : '确认配额或账单后在总览恢复服务' },
     ]
   } else if (!state && snapshot) {
     const lastStage = activeStep(snapshot.transition)
@@ -1269,7 +1296,7 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
       </div>
     } />
     <section className="scheduler-board">
-      <SchedulerMetro current={state} snapshot={snapshot} stale={isStale} probeOk={probe?.ok} now={now} />
+      <SchedulerMetro current={state} snapshot={snapshot} publicMode={publicMode} stale={isStale} probeOk={probe?.ok} now={now} />
       {footerItems && <div className="scheduler-details"><MetricStrip items={footerItems} columns={3} /></div>}
     </section>
   </>

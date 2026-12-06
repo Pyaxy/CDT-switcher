@@ -141,6 +141,7 @@ function slotCapOf(node: AccountStatus): number {
 export function PoolQuotaBar({
   snapshot,
   billingEnabled,
+  publicMode = false,
   stale,
   now,
   onNode,
@@ -148,6 +149,7 @@ export function PoolQuotaBar({
 }: {
   snapshot: StatusResponse
   billingEnabled: boolean
+  publicMode?: boolean
   stale: boolean
   now: number
   onNode: (key: string) => void
@@ -340,7 +342,7 @@ export function PoolQuotaBar({
 
         <div className="pool-hero-controls">
           <Segmented value={mode} label="全池流量口径" options={MODE_OPTIONS} onChange={setMode} />
-          <Button variant="ghost" size="sm" onClick={onNodes}>全部节点 <ArrowRight size={13.5} /></Button>
+          {!publicMode && <Button variant="ghost" size="sm" onClick={onNodes}>全部节点 <ArrowRight size={13.5} /></Button>}
         </div>
       </div>
 
@@ -493,10 +495,14 @@ export function PoolQuotaBar({
       <AnimatePresence>
         {hoveredItem && (() => {
           const { node, threshold, rawCdtUsed, cdtStale, rtUsed, used, remain, sampled, staleOnly, isDuty, breached, swatch } = hoveredItem
-          const obs = getObsStatusMeta(node.status)
+          const obs = getObsStatusMeta(publicMode && node.status === 'STOPPED_KM' ? 'STOPPED_SC' : node.status)
           const probe = isDuty ? probeOf(node, now, snapshot.stale_after_sec || 180, stale) : null
           const reason = node.eligibility_reasons[0]
-          const statusText = isDuty && node.status === 'RUNNING' ? '当班' : obs.label
+          const statusText = isDuty && node.status === 'RUNNING'
+            ? '当班'
+            : publicMode && node.status === 'NOT_FOUND'
+              ? '节点不可用'
+              : obs.label
           const eligText = isDuty
             ? (probe ? (probe.ok ? 'TCP 端口可达' : 'TCP 端口不可达') : '当前当班')
             : stale ? '待确认'
@@ -520,7 +526,9 @@ export function PoolQuotaBar({
                   <span className="pool-hc-dot" style={{ background: swatch }} />
                   <span className="pool-hc-name">{nodeName(node)}</span>
                 </span>
-                <span className="pool-hc-region mono-meta">{node.region || node.key}</span>
+                {(publicMode ? node.region : (node.region || node.key)) && (
+                  <span className="pool-hc-region mono-meta">{publicMode ? node.region : (node.region || node.key)}</span>
+                )}
               </div>
               <span className="pool-hc-status" style={{ color: isDuty ? 'var(--success)' : 'var(--muted-foreground)' }}>
                 {statusText}
@@ -539,7 +547,7 @@ export function PoolQuotaBar({
               </>}
               {rtUsed != null && <>
                 <dt>实时流量</dt>
-                <dd>{formatNumber(rtUsed, 1)} GB{node.realtime_traffic?.provider ? ` (${node.realtime_traffic.provider})` : ''}</dd>
+                <dd>{formatNumber(rtUsed, 1)} GB{!publicMode && node.realtime_traffic?.provider ? ` (${node.realtime_traffic.provider})` : ''}</dd>
               </>}
               <dt>保护余量</dt>
               <dd className={!sampled ? 'text-warn' : undefined}>

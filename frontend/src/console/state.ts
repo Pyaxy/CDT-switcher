@@ -88,7 +88,7 @@ export function useSession() {
   return { auth, checking, authError, checkAuth, ready: Boolean(auth && (auth.authenticated || !auth.auth_required)) }
 }
 
-export function useSnapshot(followCursor = false) {
+export function useSnapshot(followCursor = false, publicMode = false) {
   const [snapshot, setSnapshot] = useState<StatusResponse | null>(null)
   const [error, setError] = useState('')
   const [now, setNow] = useState(Date.now)
@@ -97,6 +97,8 @@ export function useSnapshot(followCursor = false) {
   const follow = useRef(followCursor)
 
   useEffect(() => {
+    setSnapshot(null)
+    setError('')
     let active = true
     let running = false
     let fastUntil = 0
@@ -117,7 +119,9 @@ export function useSnapshot(followCursor = false) {
       running = true
       if (showFeedback) setRefreshing(true)
       try {
-        const data = await api.getStatus({ signal: requests.signal })
+        const data = publicMode
+          ? await api.getPublicStatus({ signal: requests.signal })
+          : await api.getStatus({ signal: requests.signal })
         if (!active) return
         transition = data.state === 'TRANSITION' || Boolean(data.transition?.step)
         setSnapshot(data)
@@ -154,7 +158,7 @@ export function useSnapshot(followCursor = false) {
       document.removeEventListener('visibilitychange', visibility)
       manual.current = () => {}
     }
-  }, [])
+  }, [publicMode])
 
   useEffect(() => {
     if (follow.current === followCursor) return
