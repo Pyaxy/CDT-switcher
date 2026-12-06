@@ -280,7 +280,7 @@ journalctl -u cdt-switcher -b -n 80 --no-pager
 
 ## 7. 更新代码与配置
 
-等待正在执行的切换完成，再更新控制器。以下命令逐条执行，失败时停止后续步骤：
+等待正在执行的切换完成，再更新控制器。若本次更新包含 `frontend/**` 改动，请先等待 `main` 分支上的 GitHub Actions **Build Web UI** 工作流执行成功并回写最新的 `cdt_switcher/web/management.html` 后，再在控制机上拉取部署。以下命令逐条执行，失败时停止后续步骤：
 
 ```bash
 systemctl stop cdt-switcher

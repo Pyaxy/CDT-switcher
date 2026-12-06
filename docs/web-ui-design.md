@@ -117,4 +117,4 @@ CDT-switcher Web UI 采用 **Cardless Swiss Telemetry（无卡片仪器画布）
 2. 任意两个区块之间是否出现了冗余双线？
 3. H1 (`24–27px`) → 主章节 H2 (`16px`) → 子分组 H3 (`13.5px`) 的字号阶梯是否严格递减？
 4. 所有数字、IP、时间是否开启 `.mono-meta` 等宽对齐，且跨页面合计数严丝合缝？
-5. `npm --prefix frontend run typecheck`、`npm --prefix frontend run build` 与 `.venv/bin/python -m unittest discover -s tests -p "test_*.py"` 是否全部通过？
+5. 若本地装有 Node 环境，可先运行 `npm --prefix frontend run typecheck` 与 `npm --prefix frontend run build` 做本地自检（可选；无本地 Node 时，PR / 开发分支会由 GitHub Actions `Offline tests` 自动做类型检查与构建验证，合入 `main` 后由 `Build Web UI` 自动重建并回写 `cdt_switcher/web/management.html`）；涉及后端联动改动时运行 `.venv/bin/python -m unittest discover -s tests -p "test_*.py"`。
