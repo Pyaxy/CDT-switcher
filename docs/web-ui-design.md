@@ -1,0 +1,104 @@
+# CDT-switcher Web UI 设计与前端开发规范
+
+本文档固化 CDT-switcher Web 控制台（`frontend/src/console/`）的视觉语言、排版线条层级与可复用原语控件。后续拓展新页面、新增统计/汇报模块或重构视图时，必须遵循本规范，以保持全站克制、精密、一致的工程控制台质感。
+
+---
+
+## 1. 核心原则：非必要不卡片 + 字体与线条定层级
+
+CDT-switcher Web UI 采用 **Cardless Swiss Telemetry（无卡片仪器画布）** 风格：
+
+- **默认零卡片**：页面内容直接落在主画布（`--background`）上，通过 **字号跳变 + 灰度对比 + 1px 极细线条 + 留白节奏** 建立视觉层级，禁止用圆角灰盒把普通列表、表格、指标组、配置项包起来。
+- **严禁卡片套卡片**：在已经抬升的抽屉（`NodeSheet`）或弹窗（`AlertDialog`）内部，禁止再绘制带边框/底色的子卡片（例如账单明细、轮换路径必须用细线平铺）。
+
+### 允许保留边界/底色的 4 类白名单（仅限“必要”）
+
+| 类别 | 允许的形式 | 对应场景 |
+| :--- | :--- | :--- |
+| **悬浮交互层** | `1px` 边框 + `--popover` / `--card` 底色 + 投影 | `HoverCard`（Portal）、下拉菜单（`ChoiceMenu`）、确认弹窗（`AlertDialog`）、右侧抽屉（`NodeSheet`） |
+| **异常/交接提示带** | 左侧语义色条或极淡语义底色（`--error-bg` / `--warn-bg`） | `Notice`、故障告警 `Incident`、交接进行中提示（平时零底色，出故障时才跳出） |
+| **独立图纸视口** | `<ViewportFrame>`（极淡 `1px solid var(--rule-section)`，圆角 `8px`） | 状态机点阵拓扑图（`SchedulerStatus`）等需要明确图纸边界的空间画布 |
+| **交互控件本身** | 按钮、输入框、分段控制器（`Segmented`） | 表单输入与动作触发器 |
+
+---
+
+## 2. 字号与灰度层级（5 档字号 + 3 档墨色）
+
+去掉卡片后，字号与字重承担主要视觉分组职责：
+
+| 层级 | 字号 / 字重 | 墨色变量 | 典型用途 |
+| :--- | :--- | :--- | :--- |
+| **L0 · 主读数** | `32–38px` · `680–690` · `-0.04em` · 等宽 | `--foreground` | 总览全池主数字（`525.6`）、用量页累计主数字（`118.4`） |
+| **L1 · 页面标题** | `24–27px` · `680` · `-0.035em` | `--foreground` | `PageHeader` 一级标题（`总览` / `节点` / `用量` / `活动` / `系统`） |
+| **L2 · 章节标题 / 焦点对象** | 主章节 `16px` (`660`)；焦点实体 `22px` (`680`)；子分组 `13.5px` (`620`) | 主章节 `--foreground`；子分组 `--ink-soft` | `香港 01`（`22px`）；`运行环境` / `近期调度` / `月度统计`（`16px`）；`调度策略与运行阈值`（`13.5px`） |
+| **L3 · 正文与数据值** | `13–15px` · `560–650` | `--foreground` / `--ink-soft` | 表格数据、指标值、配置值、事件摘要 |
+| **L4 · 眉题 / 列名 / 注脚** | `11.5–12px` · `540` | `--muted-foreground` | 字段标签、表头列名、采样时间戳、图例说明 |
+
+> **等宽数字纪律**：所有流量（GB）、时长（h）、账单（USD）、比例（%）、IP/端口、时间戳必须应用 `.mono-meta`（`font-family: var(--font-mono); font-variant-numeric: tabular-nums;`），确保纵向小数点与位数稳定对齐。
+
+---
+
+## 3. 线条语法（仅 3 种线条）
+
+全站禁用厚重边框，仅使用以下 3 种线条 Token（定义于 `frontend/src/console.css`）：
+
+1. **章节主线 `--rule-section`**（约 `12%` 不透明度）：用于 `PageHeader` 下沿、页面一级章节之间（`<SectionRule />` 或 `<Section borderedTop>`）、表头底线与表格合计行上沿（`1.5px`）。
+2. **行内细线 `--rule-row`**（约 `6.5%` 不透明度）：用于表格行间、时间线事件行间、配置键值对行间，以及子分组标题底线。
+3. **列间短竖线 `--rule-row`**：仅用于 `<MetricStrip>` 横向指标项之间，两端不加外框。
+
+> **防双线原则**：相邻两个区块之间只允许存在 **1 条** 水平分割线。不要在紧挨 `<SectionRule />` 的上下再重复绘制 `border-top` / `border-bottom`。
+
+---
+
+## 4. 色彩与动作按钮语法
+
+### 语义色纪律
+主色调严格保持 **黑白灰单色系**。有彩色仅用于真实运行状态，严禁作为装饰背景：
+- `--success`（绿）：当班运行中、TCP 端口可达、已完成路径、实时同步指示
+- `--warn`（琥珀）：85% 流量预警、节点冷却中、回收预警、环境变量 `ENV` 覆盖标记
+- `--destructive`（红）：已达/超出保护阈值、TCP 不可达、常规停机计费风险、破坏性熔断动作
+
+### 3 级动作按钮（严格分层）
+- **L1 主动作 `.action-primary`**：全页最多 1 个（如 `触发轮换` / `恢复服务` / `确认轮换`），反色高对比实心按钮。
+- **L2 次动作 `.action-secondary` / 行内 `.action-row-inline`**：常规辅助操作（`采集 CDT`、`重载配置`、`退出当前设备`、`切换`、`取消`），低对比细边框。
+- **L3 危险熔断 `.action-danger-fuse` / 确认态 `.danger-solid`**：
+  - 入口按钮用低饱和暗红边/字（`保护停机`、`注销所有设备`）。
+  - 破坏性二次确认弹窗内，确认按钮在未输入 `CONFIRM` 锁定时必须保留**弱红禁用态**（清晰传达“危险但已锁定”），绝不可退化成纯灰。
+
+---
+
+## 5. 可复用原语控件速查（`frontend/src/console/primitives.tsx`）
+
+开发新页面或拓展功能（例如在「系统」页新增周期汇总报告、节点健康摘要等）时，优先直接组合以下原语，禁止重新手写外包卡片或 `<Panel>`：
+
+| 场景需求 | 选用原语 | 关键 Props 与示例 |
+| :--- | :--- | :--- |
+| 页面章节 / 子分组 | `<Section>` | `title="月度汇总"` `level="major" \| "sub"` `borderedTop` `headerRule="none" \| "row" \| "section"` `action={...}` |
+| 章节间水平主线 | `<SectionRule />` | 直接置于两个顶层区块之间 |
+| 横向一字指标带（2–4 列或自适应） | `<MetricStrip>` | `items={[{ label, value, suffix, meta, tone }]}` `columns={3 \| 4 \| 'auto'}` `density="default" \| "compact"` |
+| 单列/双列细线键值表 | `<KeyValueGrid>` | `items={[{ key, label, value, badge }]}` `columns={1 \| 2}` `compact`（用于配置项、账单明细、摘要属性） |
+| 无框时间线 / 调度动态流 | `<ActivityFeed>` | `items={[{ key, kind, timestamp, message }]}` |
+| 空间图纸/拓扑画布视口 | `<ViewportFrame>` | 仅用于状态机等需要 `1px` 图纸框的画布，**禁止当作内容卡片** |
+| 全池/多段配额仪表条 | `PoolQuotaBar` | 参考 `pool-quota-bar.tsx`：无缝切缝（`4px`）+ `85%` 虚线 + AlDente `±5px` 保护针 + hover 仅抬升 `.pool-seg-surface` + `createPortal` 磁吸 `HoverCard` |
+
+> `shared.tsx` 中的 `Panel` / `PanelHead` 已标记 `@deprecated`，仅作兼容保留，新代码一律使用 `primitives.tsx` 的 `<Section>`。
+
+---
+
+## 6. 数据口径、动效与自检清单
+
+### 数据口径一致
+- 集群配额一律以**单机保护阈值之和**（如 `4 × 190 = 760 GB`）作为保护总量口径；单机余量按 `max(0, threshold - used)` 截断，超限节点显示 `0.0 GB` 而非负数。
+- 所有时间统一使用 `formatCompactStamp`（`MM-DD HH:mm`）或实时日志 `HH:mm:ss`，避免混用多种日期格式。
+
+### 动效纪律
+- 仅对 `transform`、`opacity` 等 GPU 合成属性做过渡动画，禁止 `transition: all`。
+- 数值滚动组件（`@number-flow/react`）必须配固定单行高度（`height: 1.12em; overflow: hidden;`）与上下边缘淡出遮罩，且关联百分比与主数值同步滚动；所有动画必须尊重 `prefers-reduced-motion`。
+- 严禁在已停机（`STOPPED_SC`）节点上渲染活跃流动粒子。
+
+### 提交前视觉自检清单
+1. 新增区域是否引入了非白名单的圆角灰卡片或内嵌小卡片？
+2. 任意两个区块之间是否出现了冗余双线？
+3. H1 (`24–27px`) → 主章节 H2 (`16px`) → 子分组 H3 (`13.5px`) 的字号阶梯是否严格递减？
+4. 所有数字、IP、时间是否开启 `.mono-meta` 等宽对齐，且跨页面合计数严丝合缝？
+5. `npm --prefix frontend run typecheck`、`npm --prefix frontend run build` 与 `.venv/bin/python -m unittest discover -s tests -p "test_*.py"` 是否全部通过？

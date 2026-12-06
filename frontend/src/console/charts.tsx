@@ -10,7 +10,8 @@ import type { MonthlyAnalyticsResponse, StatusResponse, TrafficAnalyticsResponse
 import { formatGb, formatHours, formatUsd } from '@/utils/format'
 import { ChoiceMenu } from './choice-menu'
 import { useLastPresent } from './motion'
-import { Empty, PageHeader, Panel, Pending, Segmented } from './shared'
+import { Empty, PageHeader, Pending, Segmented } from './shared'
+import { Section } from './primitives'
 import { colorFor, messageOf, useRequest } from './state'
 import './usage.css'
 
@@ -536,16 +537,16 @@ export function Analytics({ order, billing, snapshot, initialAccount, locked, on
       </Button>
     } />
     <div className="usage-stack">
-      <div ref={usagePanel} className="usage-measure"><Panel className="usage-panel">
-        <div className="usage-panel-head">
-          <h2>CDT 累计流量</h2>
-          <div className="usage-filters">
-            {options.length > 1 && <ChoiceMenu label="流量节点" value={selectedAccount} className="usage-node-choice"
-              choices={[{ value: '', label: '全部节点' }, ...options.map(node => ({ value: node.account, label: node.name }))]}
-              onChange={next => { markFilterChange(range); setSelection(next) }} />}
-            <Segmented value={range} options={ranges} onChange={next => { markFilterChange(range); setRange(next) }} label="流量时间范围" />
-          </div>
-        </div>
+      <div ref={usagePanel} className="usage-measure"><Section
+        title="CDT 累计流量"
+        className="usage-panel"
+        action={<div className="usage-filters">
+          {options.length > 1 && <ChoiceMenu label="流量节点" value={selectedAccount} className="usage-node-choice"
+            choices={[{ value: '', label: '全部节点' }, ...options.map(node => ({ value: node.account, label: node.name }))]}
+            onChange={next => { markFilterChange(range); setSelection(next) }} />}
+          <Segmented value={range} options={ranges} onChange={next => { markFilterChange(range); setRange(next) }} label="流量时间范围" />
+        </div>}
+      >
         <div className="usage-chart-stage" aria-busy={traffic.busy || undefined} data-displayed-range={shownTraffic?.range}>
           {shownTraffic ? <TrafficPlot reveal={filterMotion.animate && filterMotion.range === shownTraffic.range ? filterMotion.sequence : 0}
             series={plotted} threshold={shownTraffic.threshold_gb} order={chartOrder} endLabels={endLabels} />
@@ -556,21 +557,22 @@ export function Analytics({ order, billing, snapshot, initialAccount, locked, on
         {shownTraffic && traffic.error && <div className="usage-load-error" role="status">
           <span>{traffic.error}{shownRange && ' · 当前显示' + shownRange}</span><Button size="sm" variant="ghost" onClick={traffic.reload}>重试</Button>
         </div>}
-      </Panel></div>
+      </Section></div>
 
-      <Panel className="usage-history-panel">
-        <div className="usage-panel-head usage-history-head">
-          <h2 id="usage-history-title">月度统计</h2>
-          <div className="usage-filters">
-            <ChoiceMenu label="月度范围" value={monthsCount} choices={monthCounts} onChange={setMonthsCount} className="usage-month-choice" />
-            <Segmented value={metric} options={metricOptions} onChange={setMetric} label="月度指标" />
-          </div>
-        </div>
+      <Section
+        title="月度统计"
+        borderedTop
+        className="usage-history-panel"
+        action={<div className="usage-filters">
+          <ChoiceMenu label="月度范围" value={monthsCount} choices={monthCounts} onChange={setMonthsCount} className="usage-month-choice" />
+          <Segmented value={metric} options={metricOptions} onChange={setMetric} label="月度指标" />
+        </div>}
+      >
         <div className="usage-history-table">
           {monthly.error ? <Empty text={monthly.error} retry={monthly.reload} />
             : monthly.data ? <MonthlyTable data={monthly.data} billing={billing} metric={metric} regions={regions} /> : <Pending />}
         </div>
-      </Panel>
+      </Section>
     </div>
   </>
 }

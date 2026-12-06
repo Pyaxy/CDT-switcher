@@ -8,7 +8,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import type { LogEntry } from '@/types/api'
 import { formatDateTime } from '@/utils/format'
 import { ChoiceMenu } from './choice-menu'
-import { Empty, EventKind, EventTime, LogEmpty, Notice, PageHeader, Panel, Pending, Segmented, StatusBadge } from './shared'
+import { Empty, EventKind, EventTime, LogEmpty, Notice, PageHeader, Pending, Segmented, StatusBadge } from './shared'
+import { Section } from './primitives'
 import { messageOf, useRequest } from './state'
 
 const activityTabs = [['events', '事件'], ['logs', '实时日志']] as const
@@ -46,7 +47,7 @@ function Events() {
   }, [result.data])
   const pages = Math.max(1, Math.ceil((result.data?.total ?? 0) / pageSize))
   const page = Math.floor(offset / pageSize) + 1
-  return <Panel className="events-board">
+  return <Section className="events-board">
     <div className="table-tools">
       <SearchInput label="搜索事件" value={search} onChange={value => { setSearch(value); setOffset(0) }} />
       <div className="toolbar">
@@ -82,7 +83,7 @@ function Events() {
         <Button variant="outline" size="icon-sm" aria-label="下一页" disabled={page >= pages} onClick={() => setOffset(offset + pageSize)}><ChevronRight size={15} /></Button>
       </div></div>}
     </> : <Empty text="没有符合条件的事件" />}
-  </Panel>
+  </Section>
 }
 
 function Logs() {
@@ -162,7 +163,7 @@ function Logs() {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  return <Panel>
+  return <Section>
     <div className="table-tools">
       <SearchInput label="搜索日志" value={search} onChange={setSearch} />
       <div className="toolbar">
@@ -187,7 +188,7 @@ function Logs() {
           </div>
         })}
       </div>}
-  </Panel>
+  </Section>
 }
 
 export function TelegramView() {
@@ -198,7 +199,7 @@ export function TelegramView() {
     <ChoiceMenu label="发送状态" value={filter} onChange={setFilter}
       choices={[{ value: '', label: '全部状态' }, ...Object.entries(names).map(([value, label]) => ({ value, label }))]} />
     <Button size="icon" variant="outline" className="action-secondary" aria-label="刷新发件箱" onClick={result.reload} disabled={result.busy}><RefreshCw size={14} /></Button>
-  </div>} /><Panel>
+  </div>} /><Section>
     {result.error ? <Empty text={result.error} retry={result.reload} /> : result.data ? <>
       <div className="queue-counts">{Object.entries(result.data.counts).map(([id, count]) => <div key={id}><span>{names[id] || id}</span><strong>{count}</strong></div>)}</div>
       <Table><TableHeader><TableRow><TableHead>状态</TableHead><TableHead>收件人</TableHead><TableHead>消息</TableHead><TableHead>尝试</TableHead><TableHead>更新时间</TableHead></TableRow></TableHeader>
@@ -208,7 +209,7 @@ export function TelegramView() {
       </Table>
       {!result.data.items.length && <Empty text={result.data.enabled ? '没有符合条件的消息' : 'Telegram 未启用'} />}
     </> : <Pending />}
-  </Panel></>
+  </Section></>
 }
 
 export function ActivityView() {

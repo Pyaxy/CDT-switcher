@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, type ComponentType, type ReactNode } from 'react'
+import { memo, useEffect, useMemo, useRef, type ComponentType } from 'react'
 import {
   Background,
   BackgroundVariant,
@@ -35,6 +35,8 @@ import { Button } from '@/components/ui/button'
 import type { StatusResponse, TransitionInfo } from '@/types/api'
 import { formatDateTime, parseIsoMs, STRATEGY_LABELS } from '@/utils/format'
 import { formatCompactStamp, PageHeader } from './shared'
+import { MetricStrip, ViewportFrame } from './primitives'
+import type { MetricStripItem } from './primitives'
 import { nextCandidates, nodeName, probeOf } from './state'
 import './scheduler-status.css'
 
@@ -717,7 +719,7 @@ function SchedulerMap({ current, snapshot, stale, probeOk }: {
     ),
   )
 
-  return <div className="sm-canvas-shell">
+  return <ViewportFrame className="sm-canvas-shell">
     <div ref={wrapRef} className="sm-flow-wrap" role="img" aria-label="调度状态机电路图">
       <ReactFlowProvider>
         <ReactFlow
@@ -782,7 +784,7 @@ function SchedulerMap({ current, snapshot, stale, probeOk }: {
         </div>
       })}
     </div>
-  </div>
+  </ViewportFrame>
 }
 
 export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
@@ -808,63 +810,62 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
 
   const statusHeading = !state ? (!snapshot || isStale ? '等待新快照' : '等待状态确认') : state.title
 
-  let footer: ReactNode = null
+  let footerItems: MetricStripItem[] | null = null
   if (!isStale && transition && state) {
     const targetAcc = accountOf(transition.to)
     const targetEndpoint = targetAcc
       ? [targetAcc.region, targetAcc.eip ? targetAcc.eip + (targetAcc.service_port ? ':' + targetAcc.service_port : '') : ''].filter(Boolean).join(' · ')
       : '待分配'
-    footer = <dl className="sm-telemetry">
-      <div>
-        <dt>交接路径</dt>
-        <dd className="sm-route-dd">
+    footerItems = [
+      {
+        key: 'route',
+        label: '交接路径',
+        mono: false,
+        value: <span className="sm-route-dd">
           {transition.breaker ? '全部受管节点 → 节省停机'
             : <><span>{nameOf(transition.from)}</span><ArrowRight size={14} aria-hidden="true" /><span>{transition.to ? nameOf(transition.to) : '待定'}</span></>}
-        </dd>
-      </div>
-      <div>
-        <dt>目标端点</dt>
-        <dd className="mono-meta">{transition.breaker ? `${snapshot?.accounts.length ?? 0} 节点受管实例` : targetEndpoint}</dd>
-      </div>
-      <div>
-        <dt>触发原因</dt>
-        <dd>{transition.reason_label || transition.reason || '调度执行中'}</dd>
-      </div>
-    </dl>
+        </span>,
+      },
+      {
+        key: 'endpoint',
+        label: '目标端点',
+        value: transition.breaker ? `${snapshot?.accounts.length ?? 0} 节点受管实例` : targetEndpoint,
+      },
+      {
+        key: 'reason',
+        label: '触发原因',
+        mono: false,
+        value: transition.reason_label || transition.reason || '调度执行中',
+      },
+    ]
   } else if (!isStale && state?.id === 'steady' && duty) {
     const endpoint = [duty.region, duty.eip ? duty.eip + (duty.service_port ? ':' + duty.service_port : '') : ''].filter(Boolean).join(' · ')
-    footer = <dl className="sm-telemetry">
-      <div>
-        <dt>当班端点</dt>
-        <dd className="mono-meta">{endpoint || nodeName(duty)}</dd>
-      </div>
-      <div>
-        <dt>服务探测</dt>
-        <dd>
-          <span className="probe-summary" data-tone={probe?.ok ? 'emerald' : probe?.ok === false ? 'rose' : 'slate'}>
-            <span className="signal-dot" aria-hidden="true" />
-            <span>{probe ? (probe.ok ? 'TCP 端口可达' : 'TCP 端口不可达') : 'TCP 探测未知'}</span>
-          </span>
-        </dd>
-      </div>
-      <div>
-        <dt>集群接管池</dt>
-        <dd className="mono-meta">{candidates.length} 节点可接管{strategy ? ` · ${strategy}` : ''}</dd>
-      </div>
-    </dl>
+    footerItems = [
+      { key: 'endpoint', label: '当班端点', value: endpoint || nodeName(duty) },
+      {
+        key: 'probe',
+        label: '服务探测',
+        mono: false,
+        value: <span className="probe-summary" data-tone={probe?.ok ? 'emerald' : probe?.ok === false ? 'rose' : 'slate'}>
+          <span className="signal-dot" aria-hidden="true" />
+          <span>{probe ? (probe.ok ? 'TCP 端口可达' : 'TCP 端口不可达') : 'TCP 探测未知'}</span>
+        </span>,
+      },
+      { key: 'pool', label: '集群接管池', value: `${candidates.length} 节点可接管${strategy ? ` · ${strategy}` : ''}` },
+    ]
   } else if (!isStale && state?.id === 'protected') {
-    footer = <dl className="sm-telemetry">
-      <div><dt>当前模式</dt><dd>全局保护停机（BREAKER）</dd></div>
-      <div><dt>集群接管池</dt><dd className="mono-meta">{candidates.length} 节点可接管</dd></div>
-      <div><dt>恢复方式</dt><dd>确认配额或账单后在总览恢复服务</dd></div>
-    </dl>
+    footerItems = [
+      { key: 'mode', label: '当前模式', mono: false, value: '全局保护停机（BREAKER）' },
+      { key: 'pool', label: '集群接管池', value: `${candidates.length} 节点可接管` },
+      { key: 'recover', label: '恢复方式', mono: false, value: '确认配额或账单后在总览恢复服务' },
+    ]
   } else if (!state && snapshot) {
     const lastStage = activeStep(snapshot.transition)
-    footer = <dl className="sm-telemetry">
-      <div><dt>快照状态</dt><dd>{error ? '连接异常' : '快照待确认'}</dd></div>
-      <div><dt>上次记录</dt><dd>{lastStage ? lastStage.label : '无进行中切换'}</dd></div>
-      <div><dt>受管节点</dt><dd className="mono-meta">{snapshot.accounts.length} 节点</dd></div>
-    </dl>
+    footerItems = [
+      { key: 'snap', label: '快照状态', mono: false, value: error ? '连接异常' : '快照待确认' },
+      { key: 'last', label: '上次记录', mono: false, value: lastStage ? lastStage.label : '无进行中切换' },
+      { key: 'nodes', label: '受管节点', value: `${snapshot.accounts.length} 节点` },
+    ]
   }
 
   return <>
@@ -881,7 +882,7 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
     } />
     <section className="scheduler-board">
       <SchedulerMap current={state} snapshot={snapshot} stale={isStale} probeOk={probe?.ok} />
-      {footer && <div className="scheduler-details">{footer}</div>}
+      {footerItems && <div className="scheduler-details"><MetricStrip items={footerItems} columns={3} /></div>}
     </section>
   </>
 }

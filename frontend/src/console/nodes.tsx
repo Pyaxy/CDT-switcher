@@ -8,7 +8,8 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { AccountStatus, AuthMeResponse, StatusResponse } from '@/types/api'
 import { formatGb, formatNumber, formatUsd, getObsStatusMeta } from '@/utils/format'
-import { Empty, formatCompactStamp, NodeCdtMeter, Notice, PageHeader, Panel, Segmented } from './shared'
+import { Empty, formatCompactStamp, NodeCdtMeter, Notice, PageHeader, Segmented } from './shared'
+import { KeyValueGrid, Section } from './primitives'
 import { eligibilityReason, messageOf, nodeName, probeOf } from './state'
 import { useLastPresent } from './motion'
 import { QuotaDeadline } from './overview'
@@ -81,7 +82,7 @@ export function Nodes({ snapshot, auth, locked, stale, onDetail, onSwitch }: {
       <strong>常规停机计费风险</strong> · {stoppedKmNodes.map(n => nodeName(n)).join('、')} 处于常规停机（KeepCharging），请立即核查
     </Notice></div>}
 
-    <Panel className="fleet-table">
+    <Section className="fleet-table">
       {multiple && <div className="table-tools">
         <Segmented value={filter} label="节点筛选" options={filterOptions} onChange={setFilter} />
         {showSearch && (searchOpen ? <label className="search-control"><Search size={15} aria-hidden="true" />
@@ -202,7 +203,7 @@ export function Nodes({ snapshot, auth, locked, stale, onDetail, onSwitch }: {
         </TableFooter>}
       </Table>
       {!rows.length && <Empty text={snapshot.accounts.length ? '没有符合条件的节点' : '暂无节点'} />}
-    </Panel>
+    </Section>
   </>
 }
 
@@ -247,7 +248,12 @@ function BillingProducts({ products }: { products: NonNullable<AccountStatus['bi
   const { rows, rawText } = normalizeProducts(products)
   if (!rows.length && !rawText) return null
   if (rawText) return <pre className="bill-products">{rawText}</pre>
-  return <dl className="bill-products">{rows.map((row, index) => <div key={row.label + index}><dt>{row.label}</dt><dd className="mono-meta">{row.value}</dd></div>)}</dl>
+  return <KeyValueGrid
+    columns={1}
+    compact
+    className="bill-products"
+    items={rows.map((row, index) => ({ key: row.label + index, label: row.label, value: row.value }))}
+  />
 }
 
 function Fact({ name, value, mono = false }: { name: string; value: string | number | null | undefined; mono?: boolean }) {

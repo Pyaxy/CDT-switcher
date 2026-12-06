@@ -8,6 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import type { AuthMeResponse } from '@/types/api'
 import { STRATEGY_LABELS } from '@/utils/format'
 import { Empty, NodeMark, PageHeader, Pending } from './shared'
+import { KeyValueGrid, MetricStrip, Section } from './primitives'
 import { colorFor, messageOf, useRequest } from './state'
 
 const labels: Record<string, [string, string?]> = {
@@ -50,12 +51,22 @@ function formatFactValue(value: unknown, unit?: string): string {
   return unit ? `${text} ${unit}` : text
 }
 
-function Facts({ fields, scope, overrides }: { fields: Record<string, unknown>; scope?: string; overrides?: Record<string, string> }) {
-  return <dl className="config-facts">{Object.entries(fields).map(([key, value]) => {
-    const [name, unit] = labels[key] || [key]
-    const override = overrides?.[scope + '.' + key]
-    return <div key={key}><dt>{name}{override && <span className="config-env-tag" title={`由环境变量 ${override} 覆盖`}>ENV</span>}</dt><dd className="mono-meta">{formatFactValue(value, unit)}</dd></div>
-  })}</dl>
+function Facts({ fields, scope, overrides, columns = 2 }: {
+  fields: Record<string, unknown>; scope?: string; overrides?: Record<string, string>; columns?: 1 | 2
+}) {
+  return <KeyValueGrid
+    columns={columns}
+    items={Object.entries(fields).map(([key, value]) => {
+      const [name, unit] = labels[key] || [key]
+      const override = overrides?.[scope + '.' + key]
+      return {
+        key,
+        label: name,
+        badge: override ? <span className="config-env-tag" title={`由环境变量 ${override} 覆盖`}>ENV</span> : undefined,
+        value: formatFactValue(value, unit),
+      }
+    })}
+  />
 }
 
 export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResponse; order: string[]; onAuth: () => Promise<void>; onTelegram: () => void }) {
@@ -88,15 +99,22 @@ export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResp
   return <>
     <PageHeader title="系统" />
     <div className="view-stack">
-      <section>
-        <div className="settings-major-head"><h2>运行环境</h2></div>
-        <div className="system-facts">
-          <div><span>服务版本</span><strong className="mono-meta">{auth.version || '—'}</strong></div>
-          <div><span>管理权限</span><span className="node-state" data-tone={auth.read_only ? 'amber' : 'emerald'}><i className="signal-dot" aria-hidden="true" /><strong>{auth.read_only ? '只读' : '可操作'}</strong></span></div>
-          <div><span>进程托管</span><strong className="mono-meta">{auth.managed_by_systemd ? 'systemd' : '独立运行'}</strong></div>
-          <div><span>访问认证</span><strong>{auth.auth_required ? '密码认证' : '免密'}</strong></div>
-        </div>
-      </section>
+      <Section title="运行环境" headerRule="none" className="settings-env-section">
+        <MetricStrip
+          columns={4}
+          items={[
+            { key: 'version', label: '服务版本', value: auth.version || '—' },
+            {
+              key: 'perm',
+              label: '管理权限',
+              mono: false,
+              value: <span className="node-state" data-tone={auth.read_only ? 'amber' : 'emerald'}><i className="signal-dot" aria-hidden="true" /><strong>{auth.read_only ? '只读' : '可操作'}</strong></span>,
+            },
+            { key: 'systemd', label: '进程托管', value: auth.managed_by_systemd ? 'systemd' : '独立运行' },
+            { key: 'auth', label: '访问认证', mono: false, value: auth.auth_required ? '密码认证' : '免密' },
+          ]}
+        />
+      </Section>
       {auth.auth_required && <section className="settings-session-bar">
         <div className="settings-session-copy">
           <h2>登录会话</h2>
@@ -113,12 +131,10 @@ export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResp
         </div>
       </div>
       {config.error ? <Empty text={config.error} retry={config.reload} /> : !data ? <Pending /> : <>
-        <section>
-          <div className="settings-sub-head"><h3>调度策略与运行阈值</h3></div>
+        <Section title="调度策略与运行阈值" level="sub">
           <Facts fields={thresholdFields} scope="thresholds" overrides={data.env_overrides} />
-        </section>
-        {accounts.length > 0 && <section>
-          <div className="settings-sub-head"><h3>节点配置</h3></div>
+        </Section>
+        {accounts.length > 0 && <Section title="节点配置" level="sub">
           <Table><TableHeader><TableRow>{['节点', '实例', '区域', '弹性公网 IP', '优先级'].map(name => <TableHead key={name}>{name}</TableHead>)}</TableRow></TableHeader>
             <TableBody>{accounts.map((node, index) => {
               const key = String(node.key ?? index)
@@ -127,22 +143,21 @@ export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResp
                 <TableCell className="mono-meta">{valueText(node.eip)}</TableCell><TableCell className="mono-meta">{valueText(node.priority)}</TableCell></TableRow>
             })}</TableBody>
           </Table>
-        </section>}
+        </Section>}
         <div className="settings-integrations">
-          <section><div className="settings-sub-head"><h3>账单采集</h3></div><Facts fields={data.billing || { enabled: auth.billing_enabled }} scope="billing" overrides={data.env_overrides} /></section>
-          <section><div className="settings-sub-head"><h3>实时流量</h3></div><Facts fields={data.realtime_traffic || { enabled: auth.realtime_traffic_enabled }} scope="realtime_traffic" overrides={data.env_overrides} /></section>
-          <section>
-            <div className="settings-sub-head">
-              <h3>Telegram 通知</h3>
-              {auth.telegram_enabled && <Button variant="ghost" size="sm" onClick={onTelegram}>发件箱 <ArrowRight size={13} /></Button>}
-            </div>
-            <Facts fields={data.telegram || { enabled: auth.telegram_enabled }} scope="telegram" overrides={data.env_overrides} />
-          </section>
+          <Section title="账单采集" level="sub"><Facts columns={1} fields={data.billing || { enabled: auth.billing_enabled }} scope="billing" overrides={data.env_overrides} /></Section>
+          <Section title="实时流量" level="sub"><Facts columns={1} fields={data.realtime_traffic || { enabled: auth.realtime_traffic_enabled }} scope="realtime_traffic" overrides={data.env_overrides} /></Section>
+          <Section
+            title="Telegram 通知"
+            level="sub"
+            action={auth.telegram_enabled && <Button variant="ghost" size="sm" onClick={onTelegram}>发件箱 <ArrowRight size={13} /></Button>}
+          >
+            <Facts columns={1} fields={data.telegram || { enabled: auth.telegram_enabled }} scope="telegram" overrides={data.env_overrides} />
+          </Section>
         </div>
-        {data.web_ui && <section>
-          <div className="settings-sub-head"><h3>Web 控制台安全</h3></div>
+        {data.web_ui && <Section title="Web 控制台安全" level="sub">
           <Facts fields={data.web_ui} scope="web_ui" overrides={data.env_overrides} />
-        </section>}
+        </Section>}
       </>}
     </div>
     <AlertDialog open={confirm} onOpenChange={open => { if (!busy) setConfirm(open) }}>

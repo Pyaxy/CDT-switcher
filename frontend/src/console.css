@@ -540,6 +540,13 @@
 .queue-counts div { display: inline-flex; gap: 8px; align-items: baseline; font-size: 12px; color: var(--muted-foreground); }
 .queue-counts strong { font-size: 20px; color: var(--foreground); font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 
+.settings-env-section {
+  padding-bottom: 22px;
+  border-bottom: 1px solid var(--rule-section);
+}
+.settings-env-section .ui-metric-strip {
+  padding-top: 6px;
+}
 .system-facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding-bottom: 22px; border-bottom: 1px solid var(--rule-section); }
 .system-facts div { padding: 10px 20px 2px; border-right: 1px solid var(--rule-row); display: grid; align-content: start; justify-items: start; gap: 6px; }
 .system-facts div:first-child { padding-left: 0; }

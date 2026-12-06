@@ -25,10 +25,17 @@ export function PageHeader({ title, controls }: { title: string; controls?: Reac
   return <header className="page-heading"><h1>{title}</h1>{controls && <div className="page-actions">{controls}</div>}</header>
 }
 
+/**
+ * @deprecated Cardless-by-default architecture ("非必要不卡片").
+ * Prefer `<Section>` from `./primitives` for all new views.
+ */
 export function Panel({ children, className, id }: { children: ReactNode; className?: string; id?: string }) {
   return <Card id={id} className={cn('panel', className)}>{children}</Card>
 }
 
+/**
+ * @deprecated Prefer `<Section title="..." level="major|sub">` from `./primitives`.
+ */
 export function PanelHead({ title, children, detail }: { title: string; children?: ReactNode; detail?: string }) {
   return <div className="panel-head"><div><h2>{title}</h2>{detail && <p>{detail}</p>}</div>{children}</div>
 }

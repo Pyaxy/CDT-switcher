@@ -5,6 +5,8 @@ import { formatCountdown, formatDateTime, formatGb, formatNumber, formatUsd, get
 import { PoolQuotaBar } from './pool-quota-bar'
 import { TransitionSummary } from './scheduler-status'
 import { Empty, EventKind, EventTime, formatCompactStamp, Notice, PageHeader } from './shared'
+import { ActivityFeed, MetricStrip, Section, SectionRule } from './primitives'
+import type { MetricStripItem } from './primitives'
 import { nextCandidates, nodeName, probeOf } from './state'
 
 export type Operation = 'switch' | 'resume' | 'breaker'
@@ -27,32 +29,35 @@ function DutyMetricsStrip({ node, stale, billingEnabled }: { node: AccountStatus
     : ''
   const billHigh = billLimit != null && bill?.amount != null && bill.amount >= billLimit
 
-  return <div className="duty-strip-metrics">
-    <div className="duty-strip-metric">
-      <span className="data-label">本月 CDT</span>
-      <span className="duty-strip-val">
-        <strong className={exceeded ? 'text-danger' : high ? 'text-warn' : undefined}>{formatNumber(amount, 1)}</strong>
-        <span>{limit > 0 ? '/ ' + formatNumber(limit, Number.isInteger(limit) ? 0 : 1) + ' GB' : 'GB'}</span>
-        {fresh && limit > 0 && <span className="duty-strip-sub">· {amount < limit ? '余 ' + formatGb(limit - amount, 1) : '已达阈值'}</span>}
-      </span>
-      {(!stale && node.traffic_current_month === false) && <span className="duty-sampling">本月暂无采样</span>}
-      {node.traffic_stale && <span className="duty-sampling text-warn">采样已过期</span>}
-    </div>
-    <div className="duty-strip-metric">
-      <span className="data-label">本月运行</span>
-      <span className="duty-strip-val">
-        <strong className={rtHigh ? 'text-danger' : undefined}>{formatNumber(node.runtime_hours, 1)}</strong>
-        <span>{rtLimit > 0 ? '/ ' + formatNumber(rtLimit, Number.isInteger(rtLimit) ? 0 : 1) + ' h' : 'h'}</span>
-      </span>
-    </div>
-    {billingEnabled && <div className="duty-strip-metric">
-      <span className="data-label">本月账单</span>
-      <span className="duty-strip-val">
-        <strong className={billHigh ? 'text-danger' : undefined}>{formatUsd(bill?.amount, bill?.currency ?? undefined)}</strong>
-        {billLimitText && <span>{billLimitText}</span>}
-      </span>
-    </div>}
-  </div>
+  const items: MetricStripItem[] = [
+    {
+      key: 'cdt',
+      label: '本月 CDT',
+      value: formatNumber(amount, 1),
+      suffix: limit > 0 ? '/ ' + formatNumber(limit, Number.isInteger(limit) ? 0 : 1) + ' GB' : 'GB',
+      meta: fresh && limit > 0 ? '· ' + (amount < limit ? '余 ' + formatGb(limit - amount, 1) : '已达阈值') : undefined,
+      note: (!stale && node.traffic_current_month === false)
+        ? '本月暂无采样'
+        : node.traffic_stale ? <span className="text-warn">采样已过期</span> : undefined,
+      tone: exceeded ? 'danger' : high ? 'warn' : 'default',
+    },
+    {
+      key: 'runtime',
+      label: '本月运行',
+      value: formatNumber(node.runtime_hours, 1),
+      suffix: rtLimit > 0 ? '/ ' + formatNumber(rtLimit, Number.isInteger(rtLimit) ? 0 : 1) + ' h' : 'h',
+      tone: rtHigh ? 'danger' : 'default',
+    },
+    ...(billingEnabled ? [{
+      key: 'billing',
+      label: '本月账单',
+      value: formatUsd(bill?.amount, bill?.currency ?? undefined),
+      suffix: billLimitText || undefined,
+      tone: (billHigh ? 'danger' : 'default') as MetricStripItem['tone'],
+    }] : []),
+  ]
+
+  return <MetricStrip items={items} density="compact" />
 }
 
 function deadlineLabel(until: string | null | undefined, now: number, stale: boolean) {
@@ -181,7 +186,7 @@ export function Overview({ snapshot, auth, locked, stale, now, onAction, onNode,
         {duty && !breaker && <DutyMetricsStrip node={duty} stale={stale} billingEnabled={auth.billing_enabled} />}
       </section>}
 
-      <div className="overview-section-rule" aria-hidden="true" />
+      <SectionRule />
 
       {/* Tier 2 (Middle): Full-Pool Seamless CDT Quota Bar (Cardless, Total Protection Ceiling, No Triangle Pointer) */}
       <PoolQuotaBar
@@ -193,24 +198,22 @@ export function Overview({ snapshot, auth, locked, stale, now, onAction, onNode,
         onNodes={onNodes}
       />
 
-      <div className="overview-section-rule" aria-hidden="true" />
+      <SectionRule />
 
       {/* Tier 3 (Bottom): Borderless Recent Activity Feed */}
-      <section className="overview-card" aria-label="近期调度">
-        <div className="overview-card-head">
-          <h2>近期调度</h2>
-          <Button variant="ghost" size="sm" onClick={onActivity}>全部活动 <ArrowRight size={13.5} /></Button>
-        </div>
-        {events.length ? <ul className="overview-event-list">{events.map((event, index) =>
-          <li key={event.id ?? index}>
-            <div className="overview-event-top">
-              <EventKind kind={event.kind} />
-              <EventTime iso={event.ts} date />
-            </div>
-            <p>{event.message}</p>
-          </li>)}</ul>
-          : <Empty text="暂无调度活动" />}
-      </section>
+      <Section
+        title="近期调度"
+        headerRule="row"
+        ariaLabel="近期调度"
+        action={<Button variant="ghost" size="sm" onClick={onActivity}>全部活动 <ArrowRight size={13.5} /></Button>}
+      >
+        {events.length ? <ActivityFeed items={events.map((event, index) => ({
+          key: event.id ?? index,
+          kind: <EventKind kind={event.kind} />,
+          timestamp: <EventTime iso={event.ts} date />,
+          message: event.message,
+        }))} /> : <Empty text="暂无调度活动" />}
+      </Section>
     </div>
   </>
 }
