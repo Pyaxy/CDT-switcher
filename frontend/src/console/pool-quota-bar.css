@@ -346,7 +346,8 @@
   font-size: 13.5px;
   font-weight: 640;
   color: var(--foreground);
-  white-space: nowrap;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
 }
 
 .pool-hc-status {

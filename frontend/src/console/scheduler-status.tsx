@@ -1,4 +1,6 @@
-import { memo, useEffect, useMemo, useRef, type ComponentType } from 'react'
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentType } from 'react'
+import { createPortal } from 'react-dom'
+import { AnimatePresence, domAnimation, LazyMotion, m, useReducedMotion } from 'motion/react'
 import {
   Background,
   BackgroundVariant,
@@ -32,8 +34,8 @@ import {
   WifiOff,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import type { StatusResponse, TransitionInfo } from '@/types/api'
-import { formatDateTime, parseIsoMs, STRATEGY_LABELS } from '@/utils/format'
+import type { AccountStatus, StatusResponse, TransitionInfo } from '@/types/api'
+import { formatDateTime, formatNumber, parseIsoMs, STRATEGY_LABELS } from '@/utils/format'
 import { formatCompactStamp, PageHeader } from './shared'
 import { MetricStrip, ViewportFrame } from './primitives'
 import type { MetricStripItem } from './primitives'
@@ -65,6 +67,8 @@ type NodeSpec = {
   label: string
   hint: string
   title: string
+  desc: string
+  flowHint: string
   row: 1 | 2 | 3
   col: 1 | 2 | 3 | 4 | 5
   step?: string
@@ -73,20 +77,34 @@ type NodeSpec = {
 }
 
 const NODES: readonly NodeSpec[] = [
-  { id: 'steady', tag: 'S1', label: '当班中', hint: '单机承载', title: '单节点当班', row: 1, col: 1, lane: 'running', icon: Radio },
-  { id: 'zero', tag: 'S2', label: '无在线', hint: '等待接管', title: '等待可用节点接管', row: 1, col: 2, lane: 'running', icon: WifiOff },
-  { id: 'multi', tag: 'S3', label: '多机在线', hint: '收敛停旧', title: '多节点在线', row: 1, col: 4, lane: 'running', icon: Layers },
+  { id: 'steady', tag: 'S1', label: '当班中', hint: '单机承载', title: '单节点当班', desc: '单台 ECS 正常对外承载流量，持续巡检 CDT 配额、实时流量与 TCP 连通性。', flowHint: '触线/手动 → T1 轮换 · 紧急 → P1 熔断', row: 1, col: 1, lane: 'running', icon: Radio },
+  { id: 'zero', tag: 'S2', label: '无在线', hint: '等待接管', title: '等待可用节点接管', desc: '当前集群无运行中节点，调度器等待有资格的备用节点就绪并自动拉起。', flowHint: '可用备用就绪 → T1 检查资格', row: 1, col: 2, lane: 'running', icon: WifiOff },
+  { id: 'multi', tag: 'S3', label: '多机在线', hint: '收敛停旧', title: '多节点在线', desc: '检测到多台受管实例同时处于运行状态，进入收敛流程仅保留当前当班节点。', flowHint: '自动收敛 → T4 确认停机', row: 1, col: 4, lane: 'running', icon: Layers },
 
-  { id: 'qualify', tag: 'T1', label: '检查资格', hint: '校验候选', title: '正在检查资格', row: 2, col: 1, step: 'T1', lane: 'handover', icon: ShieldCheck },
-  { id: 'start', tag: 'T2', label: '启动节点', hint: '拉起实例', title: '正在启动节点', row: 2, col: 2, step: 'T2', lane: 'handover', icon: Power },
-  { id: 'probe', tag: 'T3', label: '探测服务', hint: '端口连通', title: '正在探测服务', row: 2, col: 3, step: 'T3', lane: 'handover', icon: Activity },
-  { id: 'stop-previous', tag: 'T4', label: '确认停机', hint: '节省停旧', title: '正在确认停机', row: 2, col: 4, step: 'T4', lane: 'handover', icon: Square },
-  { id: 'handoff', tag: 'T5', label: '确认交接', hint: '切换标签', title: '正在确认交接', row: 2, col: 5, step: 'T5', lane: 'handover', icon: CheckCircle2 },
+  { id: 'qualify', tag: 'T1', label: '检查资格', hint: '校验候选', title: '正在检查资格', desc: '过滤配额、账单、时长上限、回收预警与冷却期，选出最优接替节点。', flowHint: '资格通过 → T2 启动节点', row: 2, col: 1, step: 'T1', lane: 'handover', icon: ShieldCheck },
+  { id: 'start', tag: 'T2', label: '启动节点', hint: '拉起实例', title: '正在启动节点', desc: '调用阿里云 ECS 接口启动目标实例；如遇无库存自动退避重试或改选其他备用。', flowHint: '实例运行 → T3 探测服务', row: 2, col: 2, step: 'T2', lane: 'handover', icon: Power },
+  { id: 'probe', tag: 'T3', label: '探测服务', hint: '端口连通', title: '正在探测服务', desc: '连续多次探测目标节点服务端口连通，确认新节点可用后才停止旧节点。', flowHint: '连续可达 → T4 确认停机', row: 2, col: 3, step: 'T3', lane: 'handover', icon: Activity },
+  { id: 'stop-previous', tag: 'T4', label: '确认停机', hint: '节省停旧', title: '正在确认停机', desc: '向原当班或多余实例发送节省停机指令，并等待云端确认停止计费。', flowHint: '停机确认 → T5 确认交接', row: 2, col: 4, step: 'T4', lane: 'handover', icon: Square },
+  { id: 'handoff', tag: 'T5', label: '确认交接', hint: '切换标签', title: '正在确认交接', desc: '更新云端 duty 当班标签并回读校验，完成后切回 S1 单机稳态。', flowHint: '标签一致 → S1 当班中', row: 2, col: 5, step: 'T5', lane: 'handover', icon: CheckCircle2 },
 
-  { id: 'stop-all', tag: 'P1', label: '停止全部', hint: '全员停机', title: '正在确认各节点停机', row: 3, col: 1, step: 'T4', lane: 'protection', icon: PowerOff },
-  { id: 'verify-protection', tag: 'P2', label: '确认保护', hint: '状态落盘', title: '正在确认保护状态', row: 3, col: 2, step: 'T5', lane: 'protection', icon: Lock },
-  { id: 'protected', tag: 'P3', label: '保护停机', hint: '锁存熔断', title: '全局保护停机', row: 3, col: 3, lane: 'protection', icon: ShieldAlert },
+  { id: 'stop-all', tag: 'P1', label: '停止全部', hint: '全员停机', title: '正在确认各节点停机', desc: '触发全局保护停机，向所有运行中受管实例下发节省停机指令。', flowHint: '全部停机 → P2 确认保护', row: 3, col: 1, step: 'T4', lane: 'protection', icon: PowerOff },
+  { id: 'verify-protection', tag: 'P2', label: '确认保护', hint: '状态落盘', title: '正在确认保护状态', desc: '复核所有受管实例已完全停止计费并将熔断保护状态安全落盘。', flowHint: '复核完成 → P3 保护停机', row: 3, col: 2, step: 'T5', lane: 'protection', icon: Lock },
+  { id: 'protected', tag: 'P3', label: '保护停机', hint: '锁存熔断', title: '全局保护停机', desc: '集群处于锁存熔断状态，不会自动拉起实例，需确认配额/账单后手动恢复或等待月初重置。', flowHint: '恢复服务 / 月初重置 → T1 检查资格', row: 3, col: 3, lane: 'protection', icon: ShieldAlert },
 ]
+
+const SPRING_CARD = { type: 'spring', stiffness: 360, damping: 34, mass: 0.7 } as const
+
+type HoverContextValue = {
+  hoveredId: NodeId | null
+  onEnter: (id: NodeId, el: HTMLElement) => void
+  onLeave: (id: NodeId) => void
+}
+
+const HoverCtx = createContext<HoverContextValue>({
+  hoveredId: null,
+  onEnter: () => {},
+  onLeave: () => {},
+})
 
 const HANDOVER_ORDER: readonly NodeId[] = ['qualify', 'start', 'probe', 'stop-previous', 'handoff']
 const PROTECTION_ORDER: readonly NodeId[] = ['stop-all', 'verify-protection', 'protected']
@@ -244,32 +262,47 @@ type CircuitEdgeData = {
 
 const AvionicsNode = memo(function AvionicsNode({ data }: NodeProps<Node<AvionicsNodeData, 'avionics'>>) {
   const { spec, visual, tone, badgeText, badgeTone, badgeDot } = data
+  const { hoveredId, onEnter, onLeave } = useContext(HoverCtx)
   const Icon = spec.icon
+  const hovered = hoveredId === spec.id
+  const showBeam = visual === 'active' && spec.id !== 'protected'
+  const beamTone = !showBeam ? undefined
+    : badgeTone === 'rose' ? 'rose'
+    : spec.id === 'steady' ? 'emerald'
+    : tone ?? 'active'
+
   return (
     <div
       className="av-node"
       data-visual={visual}
       data-tone={tone}
+      data-beam={beamTone}
+      data-hovered={hovered ? 'true' : undefined}
       aria-current={visual === 'active' ? 'step' : undefined}
+      onMouseEnter={event => onEnter(spec.id, event.currentTarget)}
+      onMouseLeave={() => onLeave(spec.id)}
     >
-      <span className="av-rail" aria-hidden="true" />
-      <div className="av-body">
-        <div className="av-row-top">
-          <span className="av-icon"><Icon size={12} strokeWidth={1.75} /></span>
-          <span className="av-tag mono-meta">{spec.tag}</span>
-          <div className="av-status-end">
-            {visual === 'done' && <Check size={12} strokeWidth={2.1} className="av-check" aria-label="已完成" />}
-            {visual === 'active' && badgeText && (
-              <span className="av-pill mono-meta" data-tone={badgeTone ?? tone}>
-                {badgeDot && <i className="av-pill-dot" aria-hidden="true" />}
-                <span>{badgeText}</span>
-              </span>
-            )}
-            {visual === 'active' && !badgeText && <i className="av-live-dot" data-tone={tone} aria-hidden="true" />}
+      {showBeam && <span className="av-beam" aria-hidden="true" />}
+      <div className="av-surface">
+        <span className="av-rail" aria-hidden="true" />
+        <div className="av-body">
+          <div className="av-row-top">
+            <span className="av-icon"><Icon size={12} strokeWidth={1.75} /></span>
+            <span className="av-tag mono-meta">{spec.tag}</span>
+            <div className="av-status-end">
+              {visual === 'done' && <Check size={12} strokeWidth={2.1} className="av-check" aria-label="已完成" />}
+              {visual === 'active' && badgeText && (
+                <span className="av-pill mono-meta" data-tone={badgeTone ?? tone}>
+                  {badgeDot && <i className="av-pill-dot" aria-hidden="true" />}
+                  <span className="av-pill-text">{badgeText}</span>
+                </span>
+              )}
+              {visual === 'active' && !badgeText && <i className="av-live-dot" data-tone={tone} aria-hidden="true" />}
+            </div>
           </div>
-        </div>
-        <div className="av-row-bottom">
-          <span className="av-label">{spec.label}</span>
+          <div className="av-row-bottom">
+            <span className="av-label">{spec.label}</span>
+          </div>
         </div>
       </div>
 
@@ -316,23 +349,32 @@ function trimEndPoint(points: Point[], trimPx: number): Point[] {
   return next
 }
 
-const CircuitEdge = memo(function CircuitEdge({ id, data, markerEnd }: EdgeProps<Edge<CircuitEdgeData, 'circuit'>>) {
+const CircuitEdge = memo(function CircuitEdge({ id, source, target, data, markerEnd }: EdgeProps<Edge<CircuitEdgeData, 'circuit'>>) {
+  const { hoveredId } = useContext(HoverCtx)
   if (!data?.waypoints?.length) return null
+  const isHoverLinked = hoveredId != null && (source === hoveredId || target === hoveredId)
+  const isOutgoingHover = hoveredId != null && source === hoveredId
   const path = roundedOrthogonalPath(data.waypoints, 8)
   const pulsePath = data.animatePulse ? roundedOrthogonalPath(trimEndPoint(data.waypoints, 8), 8) : ''
-  const stroke = edgeColorVar(data.state)
+  const stroke = isHoverLinked && (data.state === 'dim' || data.state === 'ready' || data.state === 'upcoming')
+    ? 'var(--sm-edge-hover)'
+    : edgeColorVar(data.state)
   const strokeWidth = data.state === 'active' || data.state === 'danger' ? 1.5
+    : isHoverLinked ? 1.35
     : data.state === 'done' ? 1.25
     : data.state === 'ready' || data.state === 'upcoming' ? 1.15
     : 1.05
   // Keep conditional branch transitions dashed even when traversed so legend `--- 条件转移` holds 100%
   const dash = data.branch ? '4 3.5' : undefined
+  const flowDash = Boolean(data.branch && (data.state === 'active' || data.state === 'danger' || isOutgoingHover))
+  const pulseFill = data.state === 'danger' ? 'var(--sm-edge-danger)' : 'var(--sm-edge-pulse)'
 
   return <>
     <BaseEdge
       id={id}
       path={path}
       markerEnd={markerEnd}
+      className={flowDash ? 'av-edge-flow' : undefined}
       style={{
         stroke,
         strokeWidth,
@@ -342,16 +384,23 @@ const CircuitEdge = memo(function CircuitEdge({ id, data, markerEnd }: EdgeProps
       }}
     />
     {data.animatePulse && pulsePath && (
-      <circle r="2.8" className="av-edge-pulse" fill={data.state === 'danger' ? 'var(--sm-edge-danger)' : 'var(--sm-edge-pulse)'} aria-hidden="true">
-        <animateMotion dur="1.75s" repeatCount="indefinite" path={pulsePath} />
-        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.18;0.74;1" dur="1.75s" repeatCount="indefinite" />
-      </circle>
+      <g className="av-edge-pulse" aria-hidden="true">
+        <circle r="5.5" fill={pulseFill} opacity="0.24">
+          <animateMotion dur="1.75s" repeatCount="indefinite" path={pulsePath} />
+          <animate attributeName="opacity" values="0;0.28;0.28;0" keyTimes="0;0.18;0.74;1" dur="1.75s" repeatCount="indefinite" />
+        </circle>
+        <circle r="2.6" fill={pulseFill}>
+          <animateMotion dur="1.75s" repeatCount="indefinite" path={pulsePath} />
+          <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.18;0.74;1" dur="1.75s" repeatCount="indefinite" />
+        </circle>
+      </g>
     )}
     {data.label && data.labelAt && (
       <EdgeLabelRenderer>
         <div
           className="av-edge-label nodrag nopan"
           data-edge-state={data.state}
+          data-linked={isHoverLinked ? 'true' : undefined}
           style={{
             transform: `translate(-50%, -50%) translate(${data.labelAt.x}px, ${data.labelAt.y}px)`,
           }}
@@ -440,7 +489,7 @@ function buildFlowElements(
     let badgeDot = false
     if (visual === 'active') {
       if (spec.id === 'steady' && !stale && dutyNode) {
-        badgeText = probeOk === false ? '不可达' : nodeName(dutyNode)
+        badgeText = probeOk === false ? '不可达' : '运行中'
         badgeTone = probeOk === false ? 'rose' : 'emerald'
         badgeDot = true
       } else if (spec.id === 'probe' && Number(transition?.probe_required) > 0) {
@@ -698,13 +747,69 @@ export function TransitionSummary({ snapshot, stale, now, onStatus, onUsage }: {
   </section>
 }
 
-function SchedulerMap({ current, snapshot, stale, probeOk }: {
-  current: NodeSpec | null; snapshot: StatusResponse | null; stale: boolean; probeOk?: boolean
+const VISUAL_STATUS_LABEL: Record<NodeVisualState, string> = {
+  active: '当前阶段',
+  done: '已完成',
+  origin: '切换起点',
+  upcoming: '后续阶段',
+  idle: '可触发',
+  dim: '未激活',
+}
+
+function dutyQuotaReading(node: AccountStatus) {
+  const threshold = node.traffic_threshold_gb > 0 ? node.traffic_threshold_gb : 190
+  const rawCdt = node.traffic_current_month && node.traffic_gb != null ? node.traffic_gb : null
+  const cdtStale = rawCdt != null && Boolean(node.traffic_stale)
+  const rt = node.realtime_traffic && node.realtime_traffic.gb != null && (!node.realtime_traffic.stale || node.realtime_traffic.gb >= threshold)
+    ? node.realtime_traffic
+    : null
+  return { threshold, rawCdt, cdtStale, rt }
+}
+
+function SchedulerMap({ current, snapshot, stale, probeOk, now }: {
+  current: NodeSpec | null; snapshot: StatusResponse | null; stale: boolean; probeOk?: boolean; now: number
 }) {
   const wrapRef = useRef<HTMLDivElement>(null)
+  const reduced = Boolean(useReducedMotion())
+  const [hovered, setHovered] = useState<{ id: NodeId; x: number; y: number; above: boolean } | null>(null)
   const { nodes, edges } = useMemo(
     () => buildFlowElements(current, snapshot, stale, probeOk),
     [current, snapshot, stale, probeOk],
+  )
+
+  const handleEnter = useCallback((id: NodeId, el: HTMLElement) => {
+    if (typeof window === 'undefined') return
+    if (!window.matchMedia('(hover: hover) and (pointer: fine)').matches) return
+    const rect = el.getBoundingClientRect()
+    const cardW = 308
+    const pad = 16
+    const rawX = rect.left + rect.width / 2 - cardW / 2
+    const x = Math.max(pad, Math.min(Math.max(pad, window.innerWidth - cardW - pad), rawX))
+    const spec = NODES.find(n => n.id === id)
+    const spaceBelow = window.innerHeight - rect.bottom
+    const above = spec?.row === 3 || spaceBelow < 220
+    const y = above ? rect.top - 12 : rect.bottom + 12
+    setHovered({ id, x, y, above })
+  }, [])
+
+  const handleLeave = useCallback((id: NodeId) => {
+    setHovered(prev => prev?.id === id ? null : prev)
+  }, [])
+
+  useEffect(() => {
+    if (!hovered) return
+    const dismiss = () => setHovered(null)
+    window.addEventListener('scroll', dismiss, true)
+    window.addEventListener('resize', dismiss)
+    return () => {
+      window.removeEventListener('scroll', dismiss, true)
+      window.removeEventListener('resize', dismiss)
+    }
+  }, [hovered])
+
+  const hoverCtxValue = useMemo<HoverContextValue>(
+    () => ({ hoveredId: hovered?.id ?? null, onEnter: handleEnter, onLeave: handleLeave }),
+    [hovered?.id, handleEnter, handleLeave],
   )
 
   const legendTone = !current ? 'slate'
@@ -719,72 +824,197 @@ function SchedulerMap({ current, snapshot, stale, probeOk }: {
     ),
   )
 
-  return <ViewportFrame className="sm-canvas-shell">
-    <div ref={wrapRef} className="sm-flow-wrap" role="img" aria-label="调度状态机电路图">
-      <ReactFlowProvider>
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={NODE_TYPES}
-          edgeTypes={EDGE_TYPES}
-          nodesDraggable={false}
-          nodesConnectable={false}
-          elementsSelectable={false}
-          nodesFocusable={false}
-          edgesFocusable={false}
-          panOnDrag={false}
-          zoomOnScroll={false}
-          zoomOnPinch={false}
-          zoomOnDoubleClick={false}
-          preventScrolling={false}
-          fitView
-          fitViewOptions={{ padding: 0.035 }}
-          minZoom={0.5}
-          maxZoom={1.2}
-          proOptions={{ hideAttribution: true }}
-        >
-          <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--sm-dot-color)" />
-          <FitViewport containerRef={wrapRef} />
-        </ReactFlow>
-      </ReactFlowProvider>
-    </div>
+  const hoveredSpec = hovered ? NODES.find(n => n.id === hovered.id) ?? null : null
+  const hoveredVisual = hoveredSpec ? classifyNode(hoveredSpec, current) : null
+  const dutyNode = snapshot?.accounts.find(a => a.key === snapshot.duty)
+  const transition = snapshot?.transition
+  const accountNameOf = (key: string | null | undefined) => key ? nodeName(snapshot?.accounts.find(a => a.key === key), key) : '待定'
+  const elapsed = transition && !stale ? formatClockElapsed(transition.started_at, now) : null
 
-    <div className="sm-legend-bar" aria-hidden="true">
-      <div className="sm-legend">
-        <span><i className="sm-legend-frame" data-tone={legendTone} />当前阶段</span>
-        {showDoneLegend && <span><Check size={12} strokeWidth={2.2} className="sm-legend-check" />已完成</span>}
-        <span><i className="sm-legend-dash" />条件转移</span>
+  return <LazyMotion features={domAnimation}>
+    <ViewportFrame className="sm-canvas-shell">
+      <div
+        ref={wrapRef}
+        className="sm-flow-wrap"
+        role="img"
+        aria-label="调度状态机电路图"
+        onMouseLeave={() => setHovered(null)}
+      >
+        <HoverCtx.Provider value={hoverCtxValue}>
+          <ReactFlowProvider>
+            <ReactFlow
+              nodes={nodes}
+              edges={edges}
+              nodeTypes={NODE_TYPES}
+              edgeTypes={EDGE_TYPES}
+              nodesDraggable={false}
+              nodesConnectable={false}
+              elementsSelectable={false}
+              nodesFocusable={false}
+              edgesFocusable={false}
+              panOnDrag={false}
+              zoomOnScroll={false}
+              zoomOnPinch={false}
+              zoomOnDoubleClick={false}
+              preventScrolling={false}
+              fitView
+              fitViewOptions={{ padding: 0.035 }}
+              minZoom={0.5}
+              maxZoom={1.2}
+              proOptions={{ hideAttribution: true }}
+            >
+              <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--sm-dot-color)" />
+              <FitViewport containerRef={wrapRef} />
+            </ReactFlow>
+          </ReactFlowProvider>
+        </HoverCtx.Provider>
       </div>
-    </div>
 
-    {/* Compact mobile fallback */}
-    <div className="sm-mobile-list" aria-label="调度状态阶段">
-      {NODES.map(spec => {
-        const visual = classifyNode(spec, current)
-        const tone: NodeTone = visual !== 'active' ? undefined
-          : spec.lane === 'protection' ? 'rose'
-          : spec.id === 'zero' || spec.id === 'multi' ? 'amber'
-          : 'active'
-        const Icon = spec.icon
-        return <div key={spec.id} className="av-node av-node-mobile" data-visual={visual} data-tone={tone}>
-          <span className="av-rail" aria-hidden="true" />
-          <div className="av-body">
-            <div className="av-row-top">
-              <span className="av-icon"><Icon size={12} strokeWidth={1.75} /></span>
-              <span className="av-tag mono-meta">{spec.tag}</span>
-              <div className="av-status-end">
-                {visual === 'done' && <Check size={12} strokeWidth={2.1} className="av-check" />}
-                {visual === 'active' && <i className="av-live-dot" data-tone={tone} />}
+      <div className="sm-legend-bar" aria-hidden="true">
+        <div className="sm-legend">
+          <span><i className="sm-legend-frame" data-tone={legendTone} />当前阶段</span>
+          {showDoneLegend && <span><Check size={12} strokeWidth={2.2} className="sm-legend-check" />已完成</span>}
+          <span><i className="sm-legend-dash" />条件转移</span>
+        </div>
+      </div>
+
+      {/* Compact mobile fallback */}
+      <div className="sm-mobile-list" aria-label="调度状态阶段">
+        {NODES.map(spec => {
+          const visual = classifyNode(spec, current)
+          const tone: NodeTone = visual !== 'active' ? undefined
+            : spec.lane === 'protection' ? 'rose'
+            : spec.id === 'zero' || spec.id === 'multi' ? 'amber'
+            : 'active'
+          const Icon = spec.icon
+          return <div key={spec.id} className="av-node av-node-mobile" data-visual={visual} data-tone={tone}>
+            <div className="av-surface">
+              <span className="av-rail" aria-hidden="true" />
+              <div className="av-body">
+                <div className="av-row-top">
+                  <span className="av-icon"><Icon size={12} strokeWidth={1.75} /></span>
+                  <span className="av-tag mono-meta">{spec.tag}</span>
+                  <div className="av-status-end">
+                    {visual === 'done' && <Check size={12} strokeWidth={2.1} className="av-check" />}
+                    {visual === 'active' && <i className="av-live-dot" data-tone={tone} />}
+                  </div>
+                </div>
+                <div className="av-row-bottom">
+                  <span className="av-label">{spec.label}</span>
+                </div>
               </div>
             </div>
-            <div className="av-row-bottom">
-              <span className="av-label">{spec.label}</span>
-            </div>
           </div>
-        </div>
-      })}
-    </div>
-  </ViewportFrame>
+        })}
+      </div>
+    </ViewportFrame>
+
+    {/* Magnetic Portal HoverCard (consistent with PoolQuotaBar) */}
+    {typeof document !== 'undefined' && createPortal(
+      <AnimatePresence>
+        {hovered && hoveredSpec && hoveredVisual && (() => {
+          const isSteadyDuty = hoveredSpec.id === 'steady' && !stale && Boolean(dutyNode)
+          const isActiveTransition = Boolean(!stale && transition && hoveredVisual === 'active' && (hoveredSpec.lane === 'handover' || hoveredSpec.lane === 'protection'))
+          const statusColor = hoveredVisual === 'active'
+            ? (hoveredSpec.lane === 'protection' ? 'var(--destructive)'
+              : hoveredSpec.id === 'steady' ? (probeOk === false ? 'var(--destructive)' : 'var(--success)')
+              : hoveredSpec.id === 'zero' || hoveredSpec.id === 'multi' ? 'var(--warn)'
+              : 'var(--foreground)')
+            : hoveredVisual === 'done' ? 'var(--success)'
+            : 'var(--muted-foreground)'
+          const quota = isSteadyDuty && dutyNode ? dutyQuotaReading(dutyNode) : null
+          const endpoint = isSteadyDuty && dutyNode?.eip
+            ? dutyNode.eip + (dutyNode.service_port ? ':' + dutyNode.service_port : '')
+            : null
+
+          return <m.div
+            key="sm-hover-card"
+            className="sm-hover-card"
+            data-placement={hovered.above ? 'top' : 'bottom'}
+            style={hovered.above ? { bottom: window.innerHeight - hovered.y, left: 0 } : { top: hovered.y, left: 0 }}
+            initial={reduced ? { opacity: 1, x: hovered.x } : { opacity: 0, y: hovered.above ? 4 : -4, x: hovered.x }}
+            animate={{ opacity: 1, y: 0, x: hovered.x }}
+            exit={reduced ? { opacity: 0 } : { opacity: 0, y: hovered.above ? 3 : -3 }}
+            transition={reduced ? { duration: 0 } : { x: SPRING_CARD, opacity: { duration: 0.12 }, y: { duration: 0.14 } }}
+          >
+            <div className="sm-hc-head">
+              <div className="sm-hc-title-group">
+                <span className="sm-hc-tag mono-meta">{hoveredSpec.tag}</span>
+                <span className="sm-hc-title">{hoveredSpec.label}</span>
+              </div>
+              <span className="sm-hc-status" style={{ color: statusColor }}>
+                {VISUAL_STATUS_LABEL[hoveredVisual]}
+              </span>
+            </div>
+
+            {isSteadyDuty && dutyNode && quota ? (
+              <>
+                <div className="sm-hc-duty-box">
+                  <div className="sm-hc-duty-name">{nodeName(dutyNode)}</div>
+                  {dutyNode.region && <div className="sm-hc-duty-sub mono-meta">{dutyNode.region}</div>}
+                </div>
+                <dl className="sm-hc-grid mono-meta">
+                  {endpoint && <>
+                    <dt>接入端点</dt>
+                    <dd>{endpoint}</dd>
+                  </>}
+                  <dt>服务探测</dt>
+                  <dd className={probeOk === false ? 'text-danger' : probeOk ? 'sm-hc-ok' : undefined}>
+                    {probeOk === true ? 'TCP 端口可达' : probeOk === false ? 'TCP 端口不可达' : 'TCP 探测未知'}
+                  </dd>
+                  <dt>单机 CDT</dt>
+                  <dd className={quota.cdtStale ? 'text-warn' : undefined}>
+                    {quota.rawCdt != null
+                      ? `${formatNumber(quota.rawCdt, 1)} / ${formatNumber(quota.threshold, 0)} GB${quota.cdtStale ? '（已过期）' : ''}`
+                      : '本月暂无采样'}
+                  </dd>
+                  {quota.rt != null && <>
+                    <dt>实时流量</dt>
+                    <dd>{formatNumber(quota.rt.gb, 1)} GB{quota.rt.provider ? ` (${quota.rt.provider})` : ''}</dd>
+                  </>}
+                  <dt>运行时长</dt>
+                  <dd>{formatNumber(dutyNode.runtime_hours, 1)} / {formatNumber(dutyNode.runtime_limit_hours, 0)} h</dd>
+                </dl>
+              </>
+            ) : isActiveTransition && transition ? (
+              <>
+                <p className="sm-hc-desc">{hoveredSpec.desc}</p>
+                <dl className="sm-hc-grid mono-meta">
+                  <dt>执行路径</dt>
+                  <dd className="sm-hc-wrap">
+                    {transition.breaker ? '全部受管节点 → 节省停机'
+                      : `${accountNameOf(transition.from)} → ${accountNameOf(transition.to)}`}
+                  </dd>
+                  {elapsed && <>
+                    <dt>已耗时</dt>
+                    <dd>{elapsed}</dd>
+                  </>}
+                  {transition.step === 'T3' && Number(transition.probe_required) > 0 && <>
+                    <dt>探测进度</dt>
+                    <dd>TCP {transition.probe_ok ?? 0} / {transition.probe_required}</dd>
+                  </>}
+                  {transition.step === 'T2' && Number(transition.nostock_attempts) > 0 && <>
+                    <dt>无库存重试</dt>
+                    <dd>{transition.nostock_attempts} 次</dd>
+                  </>}
+                  {(transition.reason_label || transition.reason) && <>
+                    <dt>触发原因</dt>
+                    <dd className="sm-hc-wrap">{transition.reason_label || transition.reason}</dd>
+                  </>}
+                </dl>
+              </>
+            ) : (
+              <>
+                <p className="sm-hc-desc">{hoveredSpec.desc}</p>
+                <div className="sm-hc-flow mono-meta">{hoveredSpec.flowHint}</div>
+              </>
+            )}
+          </m.div>
+        })()}
+      </AnimatePresence>,
+      document.body,
+    )}
+  </LazyMotion>
 }
 
 export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
@@ -813,9 +1043,8 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
   let footerItems: MetricStripItem[] | null = null
   if (!isStale && transition && state) {
     const targetAcc = accountOf(transition.to)
-    const targetEndpoint = targetAcc
-      ? [targetAcc.region, targetAcc.eip ? targetAcc.eip + (targetAcc.service_port ? ':' + targetAcc.service_port : '') : ''].filter(Boolean).join(' · ')
-      : '待分配'
+    const targetAddr = targetAcc?.eip ? targetAcc.eip + (targetAcc.service_port ? ':' + targetAcc.service_port : '') : ''
+    const targetMeta = [targetAddr, targetAcc?.region].filter(Boolean).join(' · ')
     footerItems = [
       {
         key: 'route',
@@ -828,8 +1057,12 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
       },
       {
         key: 'endpoint',
-        label: '目标端点',
-        value: transition.breaker ? `${snapshot?.accounts.length ?? 0} 节点受管实例` : targetEndpoint,
+        label: transition.breaker ? '影响范围' : '目标节点',
+        mono: transition.breaker,
+        value: transition.breaker
+          ? `${snapshot?.accounts.length ?? 0} 节点受管实例`
+          : targetAcc ? nodeName(targetAcc) : '待分配',
+        note: !transition.breaker && targetMeta ? <span className="mono-meta">{targetMeta}</span> : undefined,
       },
       {
         key: 'reason',
@@ -839,9 +1072,16 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
       },
     ]
   } else if (!isStale && state?.id === 'steady' && duty) {
-    const endpoint = [duty.region, duty.eip ? duty.eip + (duty.service_port ? ':' + duty.service_port : '') : ''].filter(Boolean).join(' · ')
+    const addr = duty.eip ? duty.eip + (duty.service_port ? ':' + duty.service_port : '') : ''
+    const dutyMeta = [addr, duty.region].filter(Boolean).join(' · ')
     footerItems = [
-      { key: 'endpoint', label: '当班端点', value: endpoint || nodeName(duty) },
+      {
+        key: 'duty',
+        label: '当班节点',
+        mono: false,
+        value: nodeName(duty),
+        note: dutyMeta ? <span className="mono-meta">{dutyMeta}</span> : undefined,
+      },
       {
         key: 'probe',
         label: '服务探测',
@@ -881,7 +1121,7 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
       </div>
     } />
     <section className="scheduler-board">
-      <SchedulerMap current={state} snapshot={snapshot} stale={isStale} probeOk={probe?.ok} />
+      <SchedulerMap current={state} snapshot={snapshot} stale={isStale} probeOk={probe?.ok} now={now} />
       {footerItems && <div className="scheduler-details"><MetricStrip items={footerItems} columns={3} /></div>}
     </section>
   </>
