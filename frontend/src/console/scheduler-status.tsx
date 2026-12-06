@@ -610,11 +610,13 @@ function SchedulerMetro({ current, snapshot, stale, probeOk, now }: {
   const openCard = useCallback((id: NodeId, el: Element, opts: { requireFinePointer?: boolean; pinned?: boolean } = {}) => {
     if (typeof window === 'undefined') return
     if (opts.requireFinePointer && !window.matchMedia('(hover: hover) and (pointer: fine)').matches) return
-    const next = buildCardPosition(id, el, Boolean(opts.pinned))
     setHovered(prev => {
       // Never let passive hover or re-focus steal or downgrade an already-pinned card
       if (prev?.pinned && (opts.requireFinePointer || prev.id === id)) return prev
-      return next
+      if (prev && prev.id === id) {
+        return opts.pinned && !prev.pinned ? { ...prev, pinned: true } : prev
+      }
+      return buildCardPosition(id, el, Boolean(opts.pinned))
     })
   }, [buildCardPosition])
 
@@ -624,8 +626,12 @@ function SchedulerMetro({ current, snapshot, stale, probeOk, now }: {
 
   const togglePin = useCallback((id: NodeId, el: Element) => {
     if (typeof window === 'undefined') return
-    const next = buildCardPosition(id, el, true)
-    setHovered(prev => (prev && prev.id === id && prev.pinned) ? null : next)
+    setHovered(prev => {
+      if (prev && prev.id === id) {
+        return prev.pinned ? null : { ...prev, pinned: true }
+      }
+      return buildCardPosition(id, el, true)
+    })
   }, [buildCardPosition])
 
   const toggleKeyboardCard = useCallback((id: NodeId, el: Element) => {

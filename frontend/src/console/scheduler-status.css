@@ -803,11 +803,13 @@
 }
 
 .sm-hc-grid dd.sm-hc-wrap {
+  min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
 }
 
 .sm-hc-grid dd.sm-hc-route {
+  min-width: 0;
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -817,7 +819,9 @@
 }
 
 .sm-hc-route-node {
-  overflow-wrap: break-word;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .sm-hc-route-arrow {
