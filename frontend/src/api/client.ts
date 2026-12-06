@@ -55,6 +55,7 @@ async function request<T>(
     body?: unknown
     skipUnauthorizedRedirect?: boolean
     signal?: AbortSignal
+    attachServerDate?: boolean
   } = {}
 ): Promise<T> {
   const method = options.method ?? 'GET'
@@ -106,6 +107,14 @@ async function request<T>(
     })
   }
 
+  if (options.attachServerDate && data && typeof data === 'object' && !Array.isArray(data) && data.server_time_epoch == null) {
+    const rawDate = res.headers.get('Date')
+    const parsedMs = rawDate ? Date.parse(rawDate) : Number.NaN
+    if (Number.isFinite(parsedMs)) {
+      return { ...data, server_time_epoch: parsedMs / 1000 } as T
+    }
+  }
+
   return data as T
 }
 
@@ -137,15 +146,37 @@ export const api = {
     return request<StatusResponse>('/api/status', options)
   },
 
+  getPublicStatus(options?: { signal?: AbortSignal }) {
+    return request<StatusResponse>('/api/public/status', {
+      ...options,
+      skipUnauthorizedRedirect: true,
+      attachServerDate: true,
+    })
+  },
+
   getTrafficAnalytics(range: '7d' | '30d' | 'month') {
     return request<TrafficAnalyticsResponse>(
       `/api/analytics/traffic?range=${encodeURIComponent(range)}`
     )
   },
 
+  getPublicTrafficAnalytics(range: '7d' | '30d' | 'month') {
+    return request<TrafficAnalyticsResponse>(
+      `/api/public/analytics/traffic?range=${encodeURIComponent(range)}`,
+      { skipUnauthorizedRedirect: true }
+    )
+  },
+
   getMonthlyAnalytics(months = 6) {
     return request<MonthlyAnalyticsResponse>(
       `/api/analytics/monthly?months=${encodeURIComponent(String(months))}`
+    )
+  },
+
+  getPublicMonthlyAnalytics(months = 6) {
+    return request<MonthlyAnalyticsResponse>(
+      `/api/public/analytics/monthly?months=${encodeURIComponent(String(months))}`,
+      { skipUnauthorizedRedirect: true }
     )
   },
 

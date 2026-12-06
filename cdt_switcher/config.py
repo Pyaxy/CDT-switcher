@@ -274,6 +274,7 @@ def mask_config_for_web(cfg: Config) -> dict:
             "allow_remote": bool(cfg.web_ui.allow_remote),
             "session_ttl_hours": cfg.web_ui.session_ttl_hours,
             "read_only": bool(cfg.web_ui.read_only),
+            "public_access": bool(cfg.web_ui.public_access),
             "static_path": cfg.web_ui.static_path,
         },
         "env_overrides": dict(cfg.env_overrides),
@@ -549,11 +550,13 @@ def load_config(path: str = "config.yaml") -> Config:
     web_trust_proxy = web_raw.get("trust_proxy", False)
     web_allow_remote = web_raw.get("allow_remote", False)
     web_read_only = web_raw.get("read_only", False)
+    web_public_access = web_raw.get("public_access", False)
     for bname, bval in (
         ("enabled", web_enabled),
         ("trust_proxy", web_trust_proxy),
         ("allow_remote", web_allow_remote),
         ("read_only", web_read_only),
+        ("public_access", web_public_access),
     ):
         if type(bval) is not bool:
             raise ValueError(f"web_ui.{bname} 必须是布尔值 true 或 false")
@@ -577,10 +580,10 @@ def load_config(path: str = "config.yaml") -> Config:
     if web_enabled:
         if web_password.strip().startswith("YOUR_"):
             raise ValueError("web_ui.password 仍使用示例占位符")
-        if (not web_read_only) or bool(web_trusted_hosts) or web_allow_remote or web_trust_proxy:
+        if (not web_read_only) or bool(web_trusted_hosts) or web_allow_remote or web_trust_proxy or web_public_access:
             if not web_password.strip():
                 raise ValueError(
-                    "启用 web_ui（非只读、配置了 trusted_hosts、开启 allow_remote 或 trust_proxy）时必须设置 web_ui.password 或环境变量 WEB_UI_PASSWORD"
+                    "启用 web_ui（非只读、开启 public_access、配置了 trusted_hosts、开启 allow_remote 或 trust_proxy）时必须设置 web_ui.password 或环境变量 WEB_UI_PASSWORD"
                 )
     web_cfg = WebUICfg(
         enabled=web_enabled,
@@ -591,6 +594,7 @@ def load_config(path: str = "config.yaml") -> Config:
         allow_remote=web_allow_remote,
         session_ttl_hours=web_session_ttl,
         read_only=web_read_only,
+        public_access=web_public_access,
         static_path=web_static_path,
     )
 

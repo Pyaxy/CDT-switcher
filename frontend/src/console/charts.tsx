@@ -341,8 +341,11 @@ const TrafficPlot = memo(function TrafficPlot({ series, threshold, order, endLab
   </div>
 })
 
-function useTraffic(range: TrafficRange) {
-  return useRequest<TrafficAnalyticsResponse>('traffic-' + range, () => api.getTrafficAnalytics(range))
+function useTraffic(range: TrafficRange, publicMode: boolean) {
+  return useRequest<TrafficAnalyticsResponse>(
+    (publicMode ? 'public-traffic-' : 'traffic-') + range,
+    () => (publicMode ? api.getPublicTrafficAnalytics(range) : api.getTrafficAnalytics(range)),
+  )
 }
 
 function MonthlyTable({ data, billing, metric, regions }: {
@@ -461,21 +464,25 @@ function MonthlyTable({ data, billing, metric, regions }: {
   </Table>
 }
 
-export function Analytics({ order, billing, snapshot, initialAccount, locked, onRefresh }: {
-  order: readonly string[]; billing: boolean; snapshot?: StatusResponse | null; initialAccount?: string
+export function Analytics({ order, billing, publicMode = false, snapshot, initialAccount, locked, onRefresh }: {
+  order: readonly string[]; billing: boolean; publicMode?: boolean; snapshot?: StatusResponse | null; initialAccount?: string
   locked: boolean; onRefresh: () => void
 }) {
+  const effectiveBilling = !publicMode && billing
   const [range, setRange] = useState<TrafficRange>('month')
   const [selection, setSelection] = useState<string>()
   const [monthsCount, setMonthsCount] = useState<'3' | '6' | '12'>('3')
   const [metric, setMetric] = useState<MonthlyMetricMode>('runtime')
   const [requesting, setRequesting] = useState(false)
   const [filterMotion, setFilterMotion] = useState({ sequence: 0, range: 'month' as TrafficRange, animate: false })
-  const traffic = useTraffic(range)
+  const traffic = useTraffic(range, publicMode)
   const shownTraffic = useLastPresent(traffic.data)
   const shownRange = ranges.find(([value]) => value === shownTraffic?.range)?.[1]
   const switchingRange = shownTraffic != null && shownTraffic.range !== range
-  const monthly = useRequest('monthly-' + monthsCount, () => api.getMonthlyAnalytics(Number(monthsCount)))
+  const monthly = useRequest(
+    (publicMode ? 'public-monthly-' : 'monthly-') + monthsCount,
+    () => (publicMode ? api.getPublicMonthlyAnalytics(Number(monthsCount)) : api.getMonthlyAnalytics(Number(monthsCount))),
+  )
   const options = snapshot?.accounts.length
     ? snapshot.accounts.map(node => ({ account: node.key, name: node.name || node.key }))
     : shownTraffic?.series ?? []
@@ -526,16 +533,16 @@ export function Analytics({ order, billing, snapshot, initialAccount, locked, on
   }
 
   const metricOptions = [
-    ['runtime', billing ? '时长与账单' : '运行时长'],
+    ['runtime', effectiveBilling ? '时长与账单' : '运行时长'],
     ['peak', '峰值流量'],
   ] as const
 
   return <>
-    <PageHeader title="用量" controls={
+    <PageHeader title="用量" controls={!publicMode && (
       <Button variant="outline" className="action-secondary" onClick={requestCollection} disabled={locked || requesting}>
         <CloudDownload size={14} />{requesting ? '提交中…' : '采集 CDT'}
       </Button>
-    } />
+    )} />
     <div className="usage-stack">
       <div ref={usagePanel} className="usage-measure"><Section
         title="CDT 累计流量"
@@ -570,7 +577,7 @@ export function Analytics({ order, billing, snapshot, initialAccount, locked, on
       >
         <div className="usage-history-table">
           {monthly.error ? <Empty text={monthly.error} retry={monthly.reload} />
-            : monthly.data ? <MonthlyTable data={monthly.data} billing={billing} metric={metric} regions={regions} /> : <Pending />}
+            : monthly.data ? <MonthlyTable data={monthly.data} billing={effectiveBilling} metric={metric} regions={regions} /> : <Pending />}
         </div>
       </Section>
     </div>

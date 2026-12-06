@@ -179,6 +179,7 @@ class WebUICfg:
     allow_remote: bool = False
     session_ttl_hours: int = 168
     read_only: bool = False
+    public_access: bool = False
     static_path: str = ""
 
 

@@ -145,8 +145,10 @@ def build_monthly_analytics(
     store: Any,
     cfg: Any,
     months: int = 6,
+    *,
+    include_billing: bool = True,
 ) -> dict[str, Any]:
-    """Build multi-month runtime, peak traffic, and billing comparison matrix."""
+    """Build multi-month runtime, peak traffic, and optional billing comparison matrix."""
     count = max(1, min(24, int(months)))
     now = datetime.now(APP_TZ)
     cur_idx = now.year * 12 + (now.month - 1)
@@ -157,7 +159,7 @@ def build_monthly_analytics(
 
     runtimes = store.query_monthly_runtimes(month_list) or {}
     peaks = store.query_monthly_peak_traffic(month_list) or {}
-    bills = store.query_monthly_bills(month_list) or {}
+    bills = (store.query_monthly_bills(month_list) or {}) if include_billing else {}
 
     accounts = [
         {"key": acc, "name": _account_display_name(acc, ac)}

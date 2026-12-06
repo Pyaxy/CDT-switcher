@@ -799,13 +799,14 @@ class StateStore:
         if not unique_months:
             return {}
         placeholders = ",".join("?" for _ in unique_months)
+        min_month_start = f"{min(unique_months)}-01"
         with self._lock:
             rows = self._conn.execute(
                 f"SELECT substr(ts, 1, 7) AS month, account, MAX(gb) "
                 f"FROM traffic_snapshots "
-                f"WHERE substr(ts, 1, 7) IN ({placeholders}) "
+                f"WHERE ts >= ? AND substr(ts, 1, 7) IN ({placeholders}) "
                 f"GROUP BY substr(ts, 1, 7), account",
-                unique_months,
+                [min_month_start, *unique_months],
             ).fetchall()
         result: dict[str, dict[str, float]] = {m: {} for m in unique_months}
         for month, account, peak in rows:

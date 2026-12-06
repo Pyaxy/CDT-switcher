@@ -767,6 +767,8 @@ class StatusSnapshotStore:
         self._conn.execute("PRAGMA journal_size_limit=16777216")
         self._lock = threading.Lock()
         self._closed = False
+        self._version = 0
+        self._cached_snapshot: dict[str, Any] | None = None
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -778,6 +780,24 @@ class StatusSnapshotStore:
                 "updated_at TEXT NOT NULL)"
             )
             self._conn.commit()
+
+    @property
+    def version(self) -> int:
+        with self._lock:
+            return self._version
+
+    def load_cached(self) -> tuple[int, dict[str, Any]]:
+        """Return (version, snapshot) using the in-memory copy without re-parsing SQLite."""
+        with self._lock:
+            if self._closed:
+                return self._version, empty_snapshot(self._stale_after_sec)
+            if self._cached_snapshot is not None:
+                return self._version, self._cached_snapshot
+        snap = self.load()
+        with self._lock:
+            if self._cached_snapshot is None and not self._closed:
+                self._cached_snapshot = snap
+            return self._version, self._cached_snapshot or snap
 
     def load(self) -> dict[str, Any]:
         with self._lock:
@@ -811,6 +831,8 @@ class StatusSnapshotStore:
                 (payload, stamp),
             )
             self._conn.commit()
+            self._cached_snapshot = sanitized
+            self._version += 1
 
     def close(self) -> None:
         with self._lock:

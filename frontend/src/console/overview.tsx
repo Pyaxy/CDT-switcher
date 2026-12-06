@@ -12,7 +12,7 @@ import { nextCandidates, nodeName, probeOf } from './state'
 export type Operation = 'switch' | 'resume' | 'breaker'
 export interface OperationRequest { kind: Operation; target?: string }
 
-function DutyMetricsStrip({ node, stale, billingEnabled }: { node: AccountStatus; stale: boolean; billingEnabled: boolean }) {
+function DutyMetricsStrip({ node, stale, billingEnabled, publicMode = false }: { node: AccountStatus; stale: boolean; billingEnabled: boolean; publicMode?: boolean }) {
   const cdtAmount = node.traffic_current_month === false ? null : node.traffic_gb
   const limit = node.traffic_threshold_gb
   const rt = node.realtime_traffic
@@ -39,7 +39,7 @@ function DutyMetricsStrip({ node, stale, billingEnabled }: { node: AccountStatus
 
   const cdtNote = rtDominates
     ? <span className={exceeded ? 'text-danger' : 'text-warn'}>
-        {rt?.provider || '实时'} {formatGb(rtAmount, 1)}{cdtAmount == null ? '（CDT 暂无采样）' : ''}
+        {(!publicMode && rt?.provider) || '实时'} {formatGb(rtAmount, 1)}{cdtAmount == null ? '（CDT 暂无采样）' : ''}
       </span>
     : (!stale && node.traffic_current_month === false)
       ? '本月暂无采样'
@@ -93,8 +93,8 @@ export function QuotaDeadline({ node, now, stale }: { node: AccountStatus; now: 
   </Notice>
 }
 
-function Incident({ node, now, reachable, candidates, onNode, onNodes, onUsage }: {
-  node: AccountStatus; now: number; reachable?: boolean; candidates: number
+function Incident({ node, now, reachable, candidates, publicMode, onNode, onNodes, onUsage }: {
+  node: AccountStatus; now: number; reachable?: boolean; candidates: number; publicMode?: boolean
   onNode: (key: string) => void; onNodes: () => void; onUsage: () => void
 }) {
   const until = node.quota_grace_until
@@ -110,11 +110,17 @@ function Incident({ node, now, reachable, candidates, onNode, onNodes, onUsage }
           {expired ? '停机期限 ' + formatCompactStamp(until, true) : '距停机 ' + formatCountdown(until, now)}
         </time>}
         <div className="incident-evidence">
-          <button type="button" className="incident-node" onClick={() => onNode(node.key)}>{nodeName(node)}</button>
+          {publicMode
+            ? <span className="incident-node">{nodeName(node)}</span>
+            : <button type="button" className="incident-node" onClick={() => onNode(node.key)}>{nodeName(node)}</button>}
           {deadline != null && <span className="incident-signal" data-tone={reachable === false ? 'rose' : reachable ? 'emerald' : 'slate'}>
             {reachable === false ? 'TCP 端口不可达' : reachable ? 'TCP 端口可达' : 'TCP 探测未知'}
           </span>}
-          {candidates > 0 ? <button type="button" className="reserve-link" onClick={onNodes}>{candidates} 节点可接管 <ArrowRight size={14} /></button> : <span>无可接管节点</span>}
+          {candidates > 0
+            ? publicMode
+              ? <span>{candidates} 节点可接管</span>
+              : <button type="button" className="reserve-link" onClick={onNodes}>{candidates} 节点可接管 <ArrowRight size={14} /></button>
+            : <span>无可接管节点</span>}
         </div>
       </div>
     </div>
@@ -126,8 +132,8 @@ function Incident({ node, now, reachable, candidates, onNode, onNodes, onUsage }
   </section>
 }
 
-export function Overview({ snapshot, auth, locked, breakerLocked, stale, now, onAction, onNode, onStatus, onNodes, onUsage, onActivity }: {
-  snapshot: StatusResponse; auth: AuthMeResponse; locked: boolean; breakerLocked: boolean; stale: boolean; now: number
+export function Overview({ snapshot, auth, publicMode = false, locked, breakerLocked, stale, now, onAction, onNode, onStatus, onNodes, onUsage, onActivity }: {
+  snapshot: StatusResponse; auth: AuthMeResponse; publicMode?: boolean; locked: boolean; breakerLocked: boolean; stale: boolean; now: number
   onAction: (request: OperationRequest) => void; onNode: (key: string) => void; onStatus: () => void; onNodes: () => void
   onUsage: () => void; onActivity: () => void
 }) {
@@ -143,12 +149,13 @@ export function Overview({ snapshot, auth, locked, breakerLocked, stale, now, on
   const deadlines = snapshot.accounts.filter(node => node.quota_grace_until && (node.key === duty?.key || node.key === snapshot.transition?.from))
   const dutyDeadline = deadlines.find(node => node.key === duty?.key)
   const incident = Boolean(duty && !stale && !breaker && (dutyDeadline || probe?.ok === false))
-  const stoppedKmNodes = snapshot.accounts.filter(node => node.status === 'STOPPED_KM')
-  const recyclingNodes = snapshot.accounts.filter(node => node.lock_recycling)
-  const events = snapshot.events.slice(0, 4)
+  const stoppedKmNodes = publicMode ? [] : snapshot.accounts.filter(node => node.status === 'STOPPED_KM')
+  const recyclingNodes = publicMode ? [] : snapshot.accounts.filter(node => node.lock_recycling)
+  const events = publicMode ? [] : snapshot.events.slice(0, 4)
+  const billingEnabled = !publicMode && auth.billing_enabled
 
-  const showBreakerBtn = !breaker && !breaking
-  const showPrimaryBtn = !moving && (shouldResume || stale || candidates.length > 0)
+  const showBreakerBtn = !publicMode && !breaker && !breaking
+  const showPrimaryBtn = !publicMode && !moving && (shouldResume || stale || candidates.length > 0)
 
   return <>
     <PageHeader title="总览" controls={(showBreakerBtn || showPrimaryBtn) && <>
@@ -176,7 +183,7 @@ export function Overview({ snapshot, auth, locked, breakerLocked, stale, now, on
       {/* Tier 1 (Top): Active Duty Horizontal Telemetry Strip (or Necessary Alert/Handover Banner) */}
       {moving && deadlines.map(node => <div key={node.key} className="section-banner"><QuotaDeadline node={node} now={now} stale={stale} /></div>)}
       {moving && <TransitionSummary snapshot={snapshot} stale={stale} now={now} onStatus={onStatus} onUsage={onUsage} />}
-      {!moving && duty && incident && <Incident node={duty} now={now} reachable={probe?.ok} candidates={candidates.length} onNode={onNode} onNodes={onNodes} onUsage={onUsage} />}
+      {!moving && duty && incident && <Incident node={duty} now={now} reachable={probe?.ok} candidates={candidates.length} publicMode={publicMode} onNode={onNode} onNodes={onNodes} onUsage={onUsage} />}
 
       {!moving && !(duty && incident) && <section className="duty-strip" aria-label="当前当班节点">
         {dutyDeadline && !breaker && <div className="duty-deadline"><QuotaDeadline node={dutyDeadline} now={now} stale={stale} /></div>}
@@ -193,17 +200,21 @@ export function Overview({ snapshot, auth, locked, breakerLocked, stale, now, on
             </>}
           </div>
           <div className="duty-strip-heading">
-            {duty && !breaker ? <h2><button type="button" onClick={() => onNode(duty.key)}>
-              <span>{nodeName(duty)}</span>
-            </button></h2> : <h2>{breaker ? '全局保护停机' : '暂无当班节点'}</h2>}
+            {duty && !breaker
+              ? publicMode
+                ? <h2><span>{nodeName(duty)}</span></h2>
+                : <h2><button type="button" onClick={() => onNode(duty.key)}>
+                    <span>{nodeName(duty)}</span>
+                  </button></h2>
+              : <h2>{breaker ? '全局保护停机' : '暂无当班节点'}</h2>}
             {duty && !breaker && (duty.region || duty.eip) && <span className="duty-endpoint mono-meta">
-              {[duty.region, duty.eip ? duty.eip + (duty.service_port ? ':' + duty.service_port : '') : ''].filter(Boolean).join(' · ')}
+              {[duty.region, duty.eip ? duty.eip + (!publicMode && duty.service_port ? ':' + duty.service_port : '') : ''].filter(Boolean).join(' · ')}
             </span>}
             {!breaker && !duty && snapshot.state !== 'STEADY' && <span className="duty-context">{meta.label}</span>}
             {duty && !breaker && snapshot.state === 'DEGRADED_MULTI' && <span className="duty-context text-warn">{meta.label}</span>}
           </div>
         </div>
-        {duty && !breaker && <DutyMetricsStrip node={duty} stale={stale} billingEnabled={auth.billing_enabled} />}
+        {duty && !breaker && <DutyMetricsStrip node={duty} stale={stale} billingEnabled={billingEnabled} publicMode={publicMode} />}
       </section>}
 
       <SectionRule />
@@ -211,29 +222,32 @@ export function Overview({ snapshot, auth, locked, breakerLocked, stale, now, on
       {/* Tier 2 (Middle): Full-Pool Seamless CDT Quota Bar (Cardless, Total Protection Ceiling, No Triangle Pointer) */}
       <PoolQuotaBar
         snapshot={snapshot}
-        billingEnabled={auth.billing_enabled}
+        billingEnabled={billingEnabled}
+        publicMode={publicMode}
         stale={stale}
         now={now}
         onNode={onNode}
         onNodes={onNodes}
       />
 
-      <SectionRule />
+      {!publicMode && <>
+        <SectionRule />
 
-      {/* Tier 3 (Bottom): Borderless Recent Activity Feed */}
-      <Section
-        title="近期调度"
-        headerRule="row"
-        ariaLabel="近期调度"
-        action={<Button variant="ghost" size="sm" onClick={onActivity}>全部活动 <ArrowRight size={13.5} /></Button>}
-      >
-        {events.length ? <ActivityFeed items={events.map((event, index) => ({
-          key: event.id ?? index,
-          kind: <EventKind kind={event.kind} />,
-          timestamp: <EventTime iso={event.ts} date />,
-          message: event.message,
-        }))} /> : <Empty text="暂无调度活动" />}
-      </Section>
+        {/* Tier 3 (Bottom): Borderless Recent Activity Feed */}
+        <Section
+          title="近期调度"
+          headerRule="row"
+          ariaLabel="近期调度"
+          action={<Button variant="ghost" size="sm" onClick={onActivity}>全部活动 <ArrowRight size={13.5} /></Button>}
+        >
+          {events.length ? <ActivityFeed items={events.map((event, index) => ({
+            key: event.id ?? index,
+            kind: <EventKind kind={event.kind} />,
+            timestamp: <EventTime iso={event.ts} date />,
+            message: event.message,
+          }))} /> : <Empty text="暂无调度活动" />}
+        </Section>
+      </>}
     </div>
   </>
 }

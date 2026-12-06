@@ -71,6 +71,7 @@ web_ui:
   allow_remote: false          # 默认仅绑定回环；非回环直接监听时才设为 true
   session_ttl_hours: 168       # 登录态有效期（小时，默认 7 天）
   read_only: false             # true 时仅开放只读观测，屏蔽所有控制操作
+  public_access: false         # true 时根路径 / 展示脱敏公开只读探针页，管理台请访问 /admin 登录（启用时必须设密码）
 
 # 可选实时流量融合（默认关闭，修改后重启主程序）。
 # 周期读取 Komari Agent 每月 1 日重置的出站计数，按 UTC+8 归账，与官方 CDT 取较高值参与保护。
