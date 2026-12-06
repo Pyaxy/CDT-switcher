@@ -155,6 +155,40 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(j.load()["duty_account"], "C")
         self.assertIn("B", r._target_backoff)
 
+    def test_snapshot_exposes_origin_state_for_multi_same_quota_and_steady(self):
+        from cdt_switcher.web.snapshot import build_snapshot
+
+        for kind in ("traffic", "tmax"):
+            with self.subTest(multi_reason=kind):
+                r, f, s, j, _ = self.world()
+                for a in ("A", "B"):
+                    f[a].status = "Running"
+                    f[a].duty = True
+                    if kind == "traffic":
+                        s.add_traffic(a, r.cfg.th.traffic_threshold_gb)
+                    else:
+                        s.set_runtime(a, int(r.cfg.th.tmax_hours * 3600))
+                r.tick()  # 首轮 reconcile 落盘 DEGRADED_MULTI
+                r.tick()  # 次轮由 DEGRADED_MULTI 启动收敛切换
+                snap = build_snapshot(r)
+                tr = snap["transition"]
+                self.assertIsNotNone(tr)
+                self.assertEqual(tr["reason"], kind)
+                self.assertEqual(tr["origin_state"], m.GS_MULTI)
+
+        # 单机稳态触发同一 traffic 原因时，origin_state 必须为 STEADY。
+        r, f, s, j, _ = self.world()
+        f["B"].status = "Running"
+        f["B"].duty = True
+        r.tick()
+        s.add_traffic("B", r.cfg.th.traffic_threshold_gb)
+        r.tick()
+        snap = build_snapshot(r)
+        tr = snap["transition"]
+        self.assertIsNotNone(tr)
+        self.assertEqual(tr["reason"], "traffic")
+        self.assertEqual(tr["origin_state"], m.GS_STEADY)
+
 
 class SchedulingConfigTests(unittest.TestCase):
     def setUp(self):

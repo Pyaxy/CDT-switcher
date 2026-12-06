@@ -1,41 +1,12 @@
-import { memo, useEffect, useMemo, useRef, type ComponentType } from 'react'
-import {
-  Background,
-  BackgroundVariant,
-  BaseEdge,
-  EdgeLabelRenderer,
-  Handle,
-  MarkerType,
-  Position,
-  ReactFlow,
-  ReactFlowProvider,
-  useReactFlow,
-  type Edge,
-  type EdgeProps,
-  type Node,
-  type NodeProps,
-} from '@xyflow/react'
-import '@xyflow/react/dist/style.css'
-import {
-  Activity,
-  ArrowRight,
-  Check,
-  CheckCircle2,
-  Layers,
-  Lock,
-  Power,
-  PowerOff,
-  Radio,
-  ShieldAlert,
-  ShieldCheck,
-  Square,
-  WifiOff,
-} from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { ArrowRight, ChevronDown } from 'lucide-react'
+import { AnimatePresence, domAnimation, LazyMotion, m, useReducedMotion } from 'motion/react'
 import { Button } from '@/components/ui/button'
-import type { StatusResponse, TransitionInfo } from '@/types/api'
-import { formatDateTime, parseIsoMs, STRATEGY_LABELS } from '@/utils/format'
+import type { AccountStatus, StatusResponse, TransitionInfo } from '@/types/api'
+import { formatDateTime, formatNumber, parseIsoMs, STRATEGY_LABELS } from '@/utils/format'
 import { formatCompactStamp, PageHeader } from './shared'
-import { MetricStrip, ViewportFrame } from './primitives'
+import { MetricStrip } from './primitives'
 import type { MetricStripItem } from './primitives'
 import { nextCandidates, nodeName, probeOf } from './state'
 import './scheduler-status.css'
@@ -56,38 +27,43 @@ type NodeId =
 type LaneId = 'running' | 'handover' | 'protection'
 type NodeVisualState = 'active' | 'done' | 'origin' | 'upcoming' | 'idle' | 'dim'
 type NodeTone = 'emerald' | 'rose' | 'amber' | 'active' | undefined
-type EdgeVisual = 'done' | 'active' | 'danger' | 'upcoming' | 'ready' | 'dim'
-type Point = { x: number; y: number }
+type EdgeVisual = 'done' | 'done-danger' | 'active' | 'danger' | 'upcoming' | 'ready' | 'dim'
+type HandoverOrigin = 'steady' | 'zero' | 'protected' | 'multi'
+type Point = readonly [number, number]
 
-type NodeSpec = {
+type StationSpec = {
   id: NodeId
   tag: string
   label: string
-  hint: string
   title: string
+  desc: string
+  flowHint: string
   row: 1 | 2 | 3
-  col: 1 | 2 | 3 | 4 | 5
+  x: number
+  y: number
+  labelPos: 'right' | 'bottom'
   step?: string
   lane: LaneId
-  icon: ComponentType<{ size?: number; strokeWidth?: number; className?: string }>
 }
 
-const NODES: readonly NodeSpec[] = [
-  { id: 'steady', tag: 'S1', label: '当班中', hint: '单机承载', title: '单节点当班', row: 1, col: 1, lane: 'running', icon: Radio },
-  { id: 'zero', tag: 'S2', label: '无在线', hint: '等待接管', title: '等待可用节点接管', row: 1, col: 2, lane: 'running', icon: WifiOff },
-  { id: 'multi', tag: 'S3', label: '多机在线', hint: '收敛停旧', title: '多节点在线', row: 1, col: 4, lane: 'running', icon: Layers },
+// Frameless Swiss Metro coordinate system (952 x 326, uniform 188px column pitch, 0 crossings, balanced right margin)
+const STATIONS: readonly StationSpec[] = [
+  { id: 'steady', tag: 'S1', label: '当班中', title: '单节点当班', desc: '单台 ECS 正常对外承载流量，持续巡检 CDT 配额、实时流量与 TCP 连通性。', flowHint: '触线/手动 → T1 轮换 · 紧急 → P1 熔断', row: 1, x: 168, y: 68, labelPos: 'right', lane: 'running' },
+  { id: 'zero', tag: 'S2', label: '无在线', title: '等待可用节点接管', desc: '当前集群无运行中节点，调度器等待有资格的备用节点就绪并自动拉起。', flowHint: '可用备用就绪 → T1 检查资格', row: 1, x: 356, y: 68, labelPos: 'right', lane: 'running' },
+  { id: 'multi', tag: 'S3', label: '多机在线', title: '多节点在线', desc: '检测到多台受管实例同时处于运行状态，调度器按资格与调度策略选出保留节点，并停止其余冗余实例。', flowHint: '自动收敛 → T1 检查资格', row: 1, x: 544, y: 68, labelPos: 'right', lane: 'running' },
 
-  { id: 'qualify', tag: 'T1', label: '检查资格', hint: '校验候选', title: '正在检查资格', row: 2, col: 1, step: 'T1', lane: 'handover', icon: ShieldCheck },
-  { id: 'start', tag: 'T2', label: '启动节点', hint: '拉起实例', title: '正在启动节点', row: 2, col: 2, step: 'T2', lane: 'handover', icon: Power },
-  { id: 'probe', tag: 'T3', label: '探测服务', hint: '端口连通', title: '正在探测服务', row: 2, col: 3, step: 'T3', lane: 'handover', icon: Activity },
-  { id: 'stop-previous', tag: 'T4', label: '确认停机', hint: '节省停旧', title: '正在确认停机', row: 2, col: 4, step: 'T4', lane: 'handover', icon: Square },
-  { id: 'handoff', tag: 'T5', label: '确认交接', hint: '切换标签', title: '正在确认交接', row: 2, col: 5, step: 'T5', lane: 'handover', icon: CheckCircle2 },
+  { id: 'qualify', tag: 'T1', label: '检查资格', title: '正在检查资格', desc: '过滤配额、账单、时长上限、回收预警与冷却期，选出最优接替节点。', flowHint: '资格通过 → T2 启动节点', row: 2, x: 168, y: 158, labelPos: 'bottom', step: 'T1', lane: 'handover' },
+  { id: 'start', tag: 'T2', label: '启动节点', title: '正在启动节点', desc: '调用阿里云 ECS 接口启动目标实例；如遇无库存自动退避重试或改选其他备用。', flowHint: '实例运行 → T3 探测服务', row: 2, x: 356, y: 158, labelPos: 'bottom', step: 'T2', lane: 'handover' },
+  { id: 'probe', tag: 'T3', label: '探测服务', title: '正在探测服务', desc: '连续多次探测目标节点服务端口连通，确认新节点可用后才停止旧节点。', flowHint: '连续可达 → T4 确认停机', row: 2, x: 544, y: 158, labelPos: 'bottom', step: 'T3', lane: 'handover' },
+  { id: 'stop-previous', tag: 'T4', label: '确认停机', title: '正在确认停机', desc: '向原当班或多余实例发送节省停机指令，并等待云端确认停止计费。', flowHint: '停机确认 → T5 确认交接', row: 2, x: 732, y: 158, labelPos: 'bottom', step: 'T4', lane: 'handover' },
+  { id: 'handoff', tag: 'T5', label: '确认交接', title: '正在确认交接', desc: '更新云端 duty 当班标签并回读校验，完成后沿上方回环返回 S1 单机稳态。', flowHint: '标签一致 → S1 当班中', row: 2, x: 920, y: 158, labelPos: 'bottom', step: 'T5', lane: 'handover' },
 
-  { id: 'stop-all', tag: 'P1', label: '停止全部', hint: '全员停机', title: '正在确认各节点停机', row: 3, col: 1, step: 'T4', lane: 'protection', icon: PowerOff },
-  { id: 'verify-protection', tag: 'P2', label: '确认保护', hint: '状态落盘', title: '正在确认保护状态', row: 3, col: 2, step: 'T5', lane: 'protection', icon: Lock },
-  { id: 'protected', tag: 'P3', label: '保护停机', hint: '锁存熔断', title: '全局保护停机', row: 3, col: 3, lane: 'protection', icon: ShieldAlert },
+  { id: 'stop-all', tag: 'P1', label: '停止全部', title: '正在确认各节点停机', desc: '触发全局保护停机，向所有运行中受管实例下发节省停机指令。', flowHint: '全部停机 → P2 确认保护', row: 3, x: 168, y: 268, labelPos: 'bottom', step: 'T4', lane: 'protection' },
+  { id: 'verify-protection', tag: 'P2', label: '确认保护', title: '正在确认保护状态', desc: '复核所有受管实例已完全停止计费并将熔断保护状态安全落盘。', flowHint: '复核完成 → P3 保护停机', row: 3, x: 356, y: 268, labelPos: 'bottom', step: 'T5', lane: 'protection' },
+  { id: 'protected', tag: 'P3', label: '保护停机', title: '全局保护停机', desc: '集群处于锁存熔断状态，不会自动拉起实例，需确认配额/账单后手动恢复或等待月初重置。', flowHint: '恢复服务 / 月初重置 → T1 检查资格', row: 3, x: 544, y: 268, labelPos: 'bottom', lane: 'protection' },
 ]
 
+const STATION_BY_ID = Object.fromEntries(STATIONS.map(s => [s.id, s])) as Record<NodeId, StationSpec>
 const HANDOVER_ORDER: readonly NodeId[] = ['qualify', 'start', 'probe', 'stop-previous', 'handoff']
 const PROTECTION_ORDER: readonly NodeId[] = ['stop-all', 'verify-protection', 'protected']
 
@@ -97,555 +73,278 @@ const stateBySnapshot: Record<string, NodeId> = {
   DEGRADED_ZERO: 'zero',
 }
 
-// Avionics schematic coordinates (classic 3:1 compact 138x46 dial modules + wide 60px routing gutters)
-// Lane labels x=0..38, dedicated left breaker bus x=68, swimlane bands x=108..1024.
-const NODE_W = 138
-const NODE_H = 46
-const COL_1_X = 124
-const COL_PITCH = 186
-const ROW_Y: Record<1 | 2 | 3, number> = { 1: 58, 2: 180, 3: 302 }
-const BAND_X = 108
-const BAND_W = 916
-const BAND_H = 66
-const BAND_Y: Record<1 | 2 | 3, number> = { 1: 48, 2: 170, 3: 292 }
-const LEFT_RAIL_X = 68
-const TOP_RAIL_Y = 18
-const MID_12_Y = 142
-const MID_23_Y = 264
-const END_GAP = 2.5
-
-function nodeRect(spec: Pick<NodeSpec, 'row' | 'col'>) {
-  const left = COL_1_X + (spec.col - 1) * COL_PITCH
-  const top = ROW_Y[spec.row]
-  return {
-    left,
-    top,
-    right: left + NODE_W,
-    bottom: top + NODE_H,
-    cx: left + NODE_W / 2,
-    cy: top + NODE_H / 2,
-  }
+type TrackDef = {
+  id: string
+  from: NodeId
+  to: NodeId
+  /** Optional extra stations whose hover should highlight this shared segment */
+  linkedNodes?: readonly NodeId[]
+  pts: readonly Point[]
+  label?: string
+  lx?: number
+  ly?: number
+  labelAnchor?: 'start' | 'middle' | 'end'
+  chevrons?: readonly { x: number; y: number; angle: number }[]
+  /** Suppress per-segment sheen when rendered as a unified full-route sheen overlay */
+  sheenHandledExternally?: boolean
 }
 
-const NODE_RECTS = Object.fromEntries(NODES.map(n => [n.id, nodeRect(n)])) as Record<NodeId, ReturnType<typeof nodeRect>>
+// Non-overlapping pure 45-degree Swiss Metro geometry:
+// S2 (`zero-spur`) and S3 (`multi-spur`) merge tangentially at (316, 116) into ONE single-drawn `entry-trunk` into T1.
+// `protected-qualify` enters T1 at a pure 45° angle (passes x=202 at y=192, cleanly clearing `检查资格` ascender top, 0 overlap with `h-0`).
+const TRACKS: readonly TrackDef[] = [
+  {
+    id: 'handoff-steady', from: 'handoff', to: 'steady',
+    pts: [[920, 158], [920, 48], [892, 20], [196, 20], [168, 48], [168, 68]],
+    label: '交接完成', lx: 544, ly: 20, labelAnchor: 'middle',
+    chevrons: [{ x: 504, y: 20, angle: 180 }],
+  },
+  {
+    id: 'steady-protect', from: 'steady', to: 'stop-all',
+    pts: [[168, 68], [142, 68], [116, 94], [116, 242], [142, 268], [168, 268]],
+    label: '熔断', lx: 116, ly: 158, labelAnchor: 'middle',
+    chevrons: [{ x: 116, y: 188, angle: 90 }],
+  },
+  {
+    id: 'steady-qualify', from: 'steady', to: 'qualify',
+    pts: [[168, 68], [168, 158]],
+    label: '轮换', lx: 168, ly: 105, labelAnchor: 'middle',
+    chevrons: [{ x: 168, y: 132, angle: 90 }],
+  },
+  {
+    id: 'zero-spur', from: 'zero', to: 'qualify',
+    pts: [[356, 68], [356, 86], [326, 116], [316, 116]],
+    label: '恢复', lx: 330, ly: 96, labelAnchor: 'end',
+    sheenHandledExternally: true,
+  },
+  {
+    id: 'multi-spur', from: 'multi', to: 'qualify',
+    pts: [[544, 68], [544, 86], [514, 116], [316, 116]],
+    label: '收敛', lx: 518, ly: 96, labelAnchor: 'end',
+    chevrons: [{ x: 450, y: 116, angle: 180 }],
+    sheenHandledExternally: true,
+  },
+  {
+    id: 'entry-trunk', from: 'zero', to: 'qualify',
+    linkedNodes: ['zero', 'multi', 'qualify'],
+    pts: [[316, 116], [210, 116], [168, 158]],
+    chevrons: [{ x: 262, y: 116, angle: 180 }],
+    sheenHandledExternally: true,
+  },
+  {
+    id: 'protected-qualify', from: 'protected', to: 'qualify',
+    pts: [[544, 268], [544, 248], [524, 228], [238, 228], [168, 158]],
+    label: '解除恢复', lx: 450, ly: 228, labelAnchor: 'middle',
+    chevrons: [{ x: 408, y: 228, angle: 180 }],
+  },
+  { id: 'h-0', from: 'qualify', to: 'start', pts: [[168, 158], [356, 158]], chevrons: [{ x: 262, y: 158, angle: 0 }] },
+  { id: 'h-1', from: 'start', to: 'probe', pts: [[356, 158], [544, 158]], chevrons: [{ x: 450, y: 158, angle: 0 }] },
+  { id: 'h-2', from: 'probe', to: 'stop-previous', pts: [[544, 158], [732, 158]], chevrons: [{ x: 638, y: 158, angle: 0 }] },
+  { id: 'h-3', from: 'stop-previous', to: 'handoff', pts: [[732, 158], [920, 158]], chevrons: [{ x: 826, y: 158, angle: 0 }] },
+  { id: 'p-0', from: 'stop-all', to: 'verify-protection', pts: [[168, 268], [356, 268]], chevrons: [{ x: 262, y: 268, angle: 0 }] },
+  { id: 'p-1', from: 'verify-protection', to: 'protected', pts: [[356, 268], [544, 268]], chevrons: [{ x: 450, y: 268, angle: 0 }] },
+]
+
+// Full continuous paths for smooth sheen glide when zero-spur or multi-spur is active
+const MERGED_SHEEN_PATHS: Record<'zero' | 'multi', readonly Point[]> = {
+  zero: [[356, 68], [356, 86], [326, 116], [210, 116], [168, 158]],
+  multi: [[544, 68], [544, 86], [514, 116], [210, 116], [168, 158]],
+}
+
+const LANES: readonly { id: LaneId; y: number; name: string; colorVar: string; sequential: boolean }[] = [
+  { id: 'running', y: 68, name: '运营', colorVar: 'var(--success)', sequential: false },
+  { id: 'handover', y: 158, name: '交接', colorVar: 'var(--foreground)', sequential: true },
+  { id: 'protection', y: 268, name: '保护', colorVar: 'var(--destructive)', sequential: true },
+]
+
+const SPRING_CARD = { type: 'spring', stiffness: 360, damping: 34, mass: 0.7 } as const
+const HOVER_CARD_GAP = 10
+const HOVER_CARD_PAD = 16
+
+const VISUAL_STATUS_LABEL: Record<NodeVisualState, string> = {
+  active: '当前站点',
+  done: '已完成',
+  origin: '切换起点',
+  upcoming: '后续阶段',
+  idle: '可触发',
+  dim: '未激活',
+}
+
+function roundedMetroPath(points: readonly Point[], radius = 10): string {
+  if (points.length < 2) return ''
+  let d = `M ${points[0][0].toFixed(1)} ${points[0][1].toFixed(1)}`
+  for (let i = 1; i < points.length - 1; i++) {
+    const [x0, y0] = points[i - 1]
+    const [x1, y1] = points[i]
+    const [x2, y2] = points[i + 1]
+    const l1 = Math.hypot(x1 - x0, y1 - y0)
+    const l2 = Math.hypot(x2 - x1, y2 - y1)
+    if (!l1 || !l2) continue
+    const maxL1 = i === 1 ? l1 : l1 / 2
+    const maxL2 = i === points.length - 2 ? l2 : l2 / 2
+    const r = Math.min(radius, maxL1, maxL2)
+    const p1x = x1 - ((x1 - x0) / l1) * r
+    const p1y = y1 - ((y1 - y0) / l1) * r
+    const p2x = x1 + ((x2 - x1) / l2) * r
+    const p2y = y1 + ((y2 - y1) / l2) * r
+    d += ` L ${p1x.toFixed(1)} ${p1y.toFixed(1)} Q ${x1.toFixed(1)} ${y1.toFixed(1)} ${p2x.toFixed(1)} ${p2y.toFixed(1)}`
+  }
+  const last = points[points.length - 1]
+  d += ` L ${last[0].toFixed(1)} ${last[1].toFixed(1)}`
+  return d
+}
+
+const TRACK_PATHS = Object.fromEntries(TRACKS.map(t => [t.id, roundedMetroPath(t.pts, 10)])) as Record<string, string>
+const MERGED_SHEEN_D = {
+  zero: roundedMetroPath(MERGED_SHEEN_PATHS.zero, 10),
+  multi: roundedMetroPath(MERGED_SHEEN_PATHS.multi, 10),
+}
+
+const EDGE_Z_ORDER: Record<EdgeVisual, number> = {
+  dim: 0,
+  ready: 1,
+  upcoming: 1,
+  done: 2,
+  'done-danger': 2,
+  active: 3,
+  danger: 3,
+}
+
+function higherEdgeVisual(a: EdgeVisual, b: EdgeVisual): EdgeVisual {
+  return EDGE_Z_ORDER[a] >= EDGE_Z_ORDER[b] ? a : b
+}
 
 function activeStep(transition: TransitionInfo | null | undefined) {
   if (!transition?.step) return undefined
   const lane = transition.breaker ? 'protection' : 'handover'
-  return NODES.find(node => node.lane === lane && node.step === transition.step)
+  return STATIONS.find(node => node.lane === lane && node.step === transition.step)
 }
 
-function currentState(snapshot: StatusResponse | null, stale: boolean): NodeSpec | null {
+function currentState(snapshot: StatusResponse | null, stale: boolean): StationSpec | null {
   if (!snapshot || stale || snapshot.state === 'UNKNOWN') return null
   const stage = activeStep(snapshot.transition)
   if (stage) return stage
   if (snapshot.state === 'TRANSITION' || snapshot.transition?.step) return null
-  if (snapshot.state === 'BREAKER') return NODES.find(n => n.id === 'protected')!
+  if (snapshot.state === 'BREAKER') return STATION_BY_ID.protected
   const id = stateBySnapshot[snapshot.state]
-  return NODES.find(node => node.id === id) ?? null
+  return id ? STATION_BY_ID[id] : null
 }
 
-function classifyNode(node: NodeSpec, current: NodeSpec | null): NodeVisualState {
+function handoverOriginOf(transition: TransitionInfo | null | undefined): HandoverOrigin {
+  const origin = transition?.origin_state
+  if (origin === 'DEGRADED_ZERO') return 'zero'
+  if (origin === 'DEGRADED_MULTI') return 'multi'
+  if (origin === 'BREAKER') return 'protected'
+  if (origin === 'STEADY') return 'steady'
+  const reason = transition?.reason
+  if (reason === 'degraded_zero') return 'zero'
+  if (reason === 'resume' || reason === 'month_reset') return 'protected'
+  if (reason === 'cleanup_multi' || reason === 'quota_multi') return 'multi'
+  return 'steady'
+}
+
+/** Ring stroke color for origin stations (hollow ring, non-text element) */
+function originRingColorOf(id: NodeId, isBreakerOrigin = false): string {
+  if (isBreakerOrigin) return 'var(--sm-rail-breaker-done)'
+  if (id === 'zero' || id === 'multi') return 'var(--warn)'
+  if (id === 'protected') return 'var(--destructive)'
+  return 'var(--success)'
+}
+
+/** WCAG AA compliant text color for origin/done labels (>= 4.8:1 in both themes) */
+function originTextColorOf(id: NodeId, isBreakerOrigin = false): string {
+  if (isBreakerOrigin) return 'var(--destructive)'
+  if (id === 'zero' || id === 'multi') return 'var(--warn)'
+  if (id === 'protected') return 'var(--destructive)'
+  return 'var(--success)'
+}
+
+function classifyStation(
+  station: StationSpec,
+  current: StationSpec | null,
+  transition?: TransitionInfo | null,
+): NodeVisualState {
   if (!current) return 'dim'
-  if (node.id === current.id) return 'active'
+  if (station.id === current.id) return 'active'
 
   if (current.lane === 'handover') {
+    const origin = handoverOriginOf(transition)
     const idx = HANDOVER_ORDER.indexOf(current.id)
-    const nodeIdx = HANDOVER_ORDER.indexOf(node.id)
+    const nodeIdx = HANDOVER_ORDER.indexOf(station.id)
     if (nodeIdx >= 0) return nodeIdx < idx ? 'done' : 'upcoming'
-    if (node.id === 'steady') return 'origin'
+    if (station.id === origin) return 'origin'
     return 'dim'
   }
 
   if (current.lane === 'protection') {
+    if (current.id === 'protected' && !transition?.breaker) {
+      return station.id === 'qualify' ? 'idle' : 'dim'
+    }
     const idx = PROTECTION_ORDER.indexOf(current.id)
-    const nodeIdx = PROTECTION_ORDER.indexOf(node.id)
+    const nodeIdx = PROTECTION_ORDER.indexOf(station.id)
     if (nodeIdx >= 0) return nodeIdx < idx ? 'done' : 'upcoming'
-    if (current.id === 'protected' && node.id === 'qualify') return 'idle'
-    if (node.id === 'steady') return 'origin'
+    if (station.id === 'steady') return 'origin'
     return 'dim'
   }
 
-  if (current.id === 'steady') return node.id === 'qualify' || node.id === 'stop-all' ? 'idle' : 'dim'
-  if (current.id === 'zero') return node.id === 'qualify' ? 'idle' : 'dim'
-  if (current.id === 'multi') return node.id === 'stop-previous' ? 'idle' : 'dim'
+  if (current.id === 'steady') return station.id === 'qualify' || station.id === 'stop-all' ? 'idle' : 'dim'
+  if (current.id === 'zero') return station.id === 'qualify' ? 'idle' : 'dim'
+  if (current.id === 'multi') return station.id === 'qualify' ? 'idle' : 'dim'
   return 'dim'
 }
 
-function roundedOrthogonalPath(points: Point[], radius = 8): string {
-  if (points.length < 2) return ''
-  let d = `M ${points[0].x.toFixed(1)} ${points[0].y.toFixed(1)}`
-  for (let i = 1; i < points.length - 1; i++) {
-    const prev = points[i - 1]
-    const curr = points[i]
-    const next = points[i + 1]
-    const dx1 = curr.x - prev.x
-    const dy1 = curr.y - prev.y
-    const dx2 = next.x - curr.x
-    const dy2 = next.y - curr.y
-    const len1 = Math.hypot(dx1, dy1)
-    const len2 = Math.hypot(dx2, dy2)
-    if (!len1 || !len2) continue
-    const r = Math.min(radius, len1 / 2, len2 / 2)
-    const p1x = curr.x - (dx1 / len1) * r
-    const p1y = curr.y - (dy1 / len1) * r
-    const p2x = curr.x + (dx2 / len2) * r
-    const p2y = curr.y + (dy2 / len2) * r
-    d += ` L ${p1x.toFixed(1)} ${p1y.toFixed(1)} Q ${curr.x.toFixed(1)} ${curr.y.toFixed(1)} ${p2x.toFixed(1)} ${p2y.toFixed(1)}`
-  }
-  const last = points[points.length - 1]
-  d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`
-  return d
-}
-
-function edgeColorVar(state: EdgeVisual): string {
-  if (state === 'done') return 'var(--sm-edge-done)'
-  if (state === 'active') return 'var(--sm-edge-active)'
-  if (state === 'danger') return 'var(--sm-edge-danger)'
-  if (state === 'ready' || state === 'upcoming') return 'var(--sm-edge-ready)'
-  return 'var(--sm-edge-dim)'
-}
-
-function edgeArrowColorVar(state: EdgeVisual): string {
-  if (state === 'done') return 'var(--sm-edge-done)'
-  if (state === 'active') return 'var(--sm-edge-pulse)'
-  if (state === 'danger') return 'var(--sm-edge-danger)'
-  if (state === 'ready' || state === 'upcoming') return 'var(--sm-arrow-ready)'
-  return 'var(--sm-arrow-dim)'
-}
-
-type AvionicsNodeData = {
-  spec: NodeSpec
-  visual: NodeVisualState
-  tone: NodeTone
-  badgeText?: string
-  badgeTone?: 'emerald' | 'rose' | 'default'
-  badgeDot?: boolean
-}
-
-type SwimlaneNodeData = {
-  label: string
-  active: boolean
-}
-
-type LaneLabelNodeData = {
-  label: string
-  active: boolean
-}
-
-type CircuitEdgeData = {
-  waypoints: Point[]
-  state: EdgeVisual
-  branch?: boolean
-  label?: string
-  labelAt?: Point
-  animatePulse?: boolean
-}
-
-const AvionicsNode = memo(function AvionicsNode({ data }: NodeProps<Node<AvionicsNodeData, 'avionics'>>) {
-  const { spec, visual, tone, badgeText, badgeTone, badgeDot } = data
-  const Icon = spec.icon
-  return (
-    <div
-      className="av-node"
-      data-visual={visual}
-      data-tone={tone}
-      aria-current={visual === 'active' ? 'step' : undefined}
-    >
-      <span className="av-rail" aria-hidden="true" />
-      <div className="av-body">
-        <div className="av-row-top">
-          <span className="av-icon"><Icon size={12} strokeWidth={1.75} /></span>
-          <span className="av-tag mono-meta">{spec.tag}</span>
-          <div className="av-status-end">
-            {visual === 'done' && <Check size={12} strokeWidth={2.1} className="av-check" aria-label="已完成" />}
-            {visual === 'active' && badgeText && (
-              <span className="av-pill mono-meta" data-tone={badgeTone ?? tone}>
-                {badgeDot && <i className="av-pill-dot" aria-hidden="true" />}
-                <span>{badgeText}</span>
-              </span>
-            )}
-            {visual === 'active' && !badgeText && <i className="av-live-dot" data-tone={tone} aria-hidden="true" />}
-          </div>
-        </div>
-        <div className="av-row-bottom">
-          <span className="av-label">{spec.label}</span>
-        </div>
-      </div>
-
-      <Handle id="left" type="source" position={Position.Left} className="av-handle" isConnectable={false} />
-      <Handle id="left-t" type="target" position={Position.Left} className="av-handle" isConnectable={false} />
-      <Handle id="right" type="source" position={Position.Right} className="av-handle" isConnectable={false} />
-      <Handle id="top" type="source" position={Position.Top} className="av-handle" isConnectable={false} />
-      <Handle id="top-t" type="target" position={Position.Top} className="av-handle" isConnectable={false} />
-      <Handle id="bottom" type="source" position={Position.Bottom} className="av-handle" isConnectable={false} />
-      <Handle id="bottom-t" type="target" position={Position.Bottom} className="av-handle" isConnectable={false} />
-    </div>
-  )
-})
-
-const SwimlaneBandNode = memo(function SwimlaneBandNode() {
-  return <div className="av-lane-divider" aria-hidden="true" />
-})
-
-const LaneLabelNode = memo(function LaneLabelNode({ data }: NodeProps<Node<LaneLabelNodeData, 'laneLabel'>>) {
-  return (
-    <div className="av-lane-gutter" data-active={data.active || undefined} aria-hidden="true">
-      <span className="av-lane-pill" aria-hidden="true" />
-      <span className="av-lane-label">{data.label}</span>
-    </div>
-  )
-})
-
-const BoundsAnchorNode = memo(function BoundsAnchorNode() {
-  return <div className="av-bounds-anchor" aria-hidden="true" />
-})
-
-function trimEndPoint(points: Point[], trimPx: number): Point[] {
-  if (points.length < 2) return points
-  const next = points.map(p => ({ ...p }))
-  const prev = next[next.length - 2]
-  const last = next[next.length - 1]
-  const dx = last.x - prev.x
-  const dy = last.y - prev.y
-  const len = Math.hypot(dx, dy)
-  if (len > trimPx + 4) {
-    last.x -= (dx / len) * trimPx
-    last.y -= (dy / len) * trimPx
-  }
-  return next
-}
-
-const CircuitEdge = memo(function CircuitEdge({ id, data, markerEnd }: EdgeProps<Edge<CircuitEdgeData, 'circuit'>>) {
-  if (!data?.waypoints?.length) return null
-  const path = roundedOrthogonalPath(data.waypoints, 8)
-  const pulsePath = data.animatePulse ? roundedOrthogonalPath(trimEndPoint(data.waypoints, 8), 8) : ''
-  const stroke = edgeColorVar(data.state)
-  const strokeWidth = data.state === 'active' || data.state === 'danger' ? 1.5
-    : data.state === 'done' ? 1.25
-    : data.state === 'ready' || data.state === 'upcoming' ? 1.15
-    : 1.05
-  // Keep conditional branch transitions dashed even when traversed so legend `--- 条件转移` holds 100%
-  const dash = data.branch ? '4 3.5' : undefined
-
-  return <>
-    <BaseEdge
-      id={id}
-      path={path}
-      markerEnd={markerEnd}
-      style={{
-        stroke,
-        strokeWidth,
-        strokeDasharray: dash,
-        strokeLinecap: 'round',
-        strokeLinejoin: 'round',
-      }}
-    />
-    {data.animatePulse && pulsePath && (
-      <circle r="2.8" className="av-edge-pulse" fill={data.state === 'danger' ? 'var(--sm-edge-danger)' : 'var(--sm-edge-pulse)'} aria-hidden="true">
-        <animateMotion dur="1.75s" repeatCount="indefinite" path={pulsePath} />
-        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.18;0.74;1" dur="1.75s" repeatCount="indefinite" />
-      </circle>
-    )}
-    {data.label && data.labelAt && (
-      <EdgeLabelRenderer>
-        <div
-          className="av-edge-label nodrag nopan"
-          data-edge-state={data.state}
-          style={{
-            transform: `translate(-50%, -50%) translate(${data.labelAt.x}px, ${data.labelAt.y}px)`,
-          }}
-        >
-          {data.label}
-        </div>
-      </EdgeLabelRenderer>
-    )}
-  </>
-})
-
-const NODE_TYPES = {
-  avionics: AvionicsNode,
-  swimlane: SwimlaneBandNode,
-  laneLabel: LaneLabelNode,
-  boundsAnchor: BoundsAnchorNode,
-}
-
-const EDGE_TYPES = {
-  circuit: CircuitEdge,
-}
-
-function FitViewport({ containerRef }: { containerRef: React.RefObject<HTMLDivElement | null> }) {
-  const { fitView } = useReactFlow()
-  useEffect(() => {
-    const run = () => {
-      void fitView({ padding: 0.035, duration: 0 })
-    }
-    run()
-    const raf = window.requestAnimationFrame(run)
-    const el = containerRef.current
-    if (!el) return () => window.cancelAnimationFrame(raf)
-    const observer = new ResizeObserver(run)
-    observer.observe(el)
-    return () => {
-      window.cancelAnimationFrame(raf)
-      observer.disconnect()
-    }
-  }, [fitView, containerRef])
-  return null
-}
-
-function buildFlowElements(
-  current: NodeSpec | null,
-  snapshot: StatusResponse | null,
-  stale: boolean,
-  probeOk: boolean | undefined,
-): { nodes: Node[]; edges: Edge<CircuitEdgeData, 'circuit'>[] } {
-  const dutyNode = snapshot?.accounts.find(a => a.key === snapshot.duty)
-  const transition = snapshot?.transition
-
-  const activeLane: LaneId | null = current?.lane ?? null
-  const laneLabels: Node<LaneLabelNodeData, 'laneLabel'>[] = [
-    { id: 'label-running', type: 'laneLabel', position: { x: 0, y: BAND_Y[1] }, data: { label: '稳态', active: activeLane === 'running' }, style: { width: 46, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
-    { id: 'label-handover', type: 'laneLabel', position: { x: 0, y: BAND_Y[2] }, data: { label: '交接', active: activeLane === 'handover' }, style: { width: 46, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
-    { id: 'label-protection', type: 'laneLabel', position: { x: 0, y: BAND_Y[3] }, data: { label: '保护', active: activeLane === 'protection' }, style: { width: 46, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
-  ]
-  const laneBands: Node<SwimlaneNodeData, 'swimlane'>[] = [
-    { id: 'divider-12', type: 'swimlane', position: { x: 0, y: MID_12_Y }, data: { label: '', active: false }, style: { width: BAND_X + BAND_W, height: 1 }, zIndex: -10, draggable: false, selectable: false, focusable: false },
-    { id: 'divider-23', type: 'swimlane', position: { x: 0, y: MID_23_Y }, data: { label: '', active: false }, style: { width: BAND_X + BAND_W, height: 1 }, zIndex: -10, draggable: false, selectable: false, focusable: false },
-  ]
-
-  const topAnchor: Node = {
-    id: 'bounds-top',
-    type: 'boundsAnchor',
-    position: { x: (BAND_X + BAND_W) / 2, y: -12 },
-    data: {},
-    style: { width: 1, height: 1 },
-    zIndex: -20,
-    draggable: false,
-    selectable: false,
-    focusable: false,
-  }
-
-  const stateNodes: Node<AvionicsNodeData, 'avionics'>[] = NODES.map(spec => {
-    const visual = classifyNode(spec, current)
-    // Universal active focus grammar: steady & handover active frame is always crisp white;
-    // health/fault tone lives in semantic badges or protection/degraded states.
-    const tone: NodeTone = visual !== 'active' ? undefined
-      : spec.lane === 'protection' ? 'rose'
-      : spec.id === 'zero' || spec.id === 'multi' ? 'amber'
-      : 'active'
-
-    let badgeText: string | undefined
-    let badgeTone: 'emerald' | 'rose' | 'default' | undefined
-    let badgeDot = false
-    if (visual === 'active') {
-      if (spec.id === 'steady' && !stale && dutyNode) {
-        badgeText = probeOk === false ? '不可达' : nodeName(dutyNode)
-        badgeTone = probeOk === false ? 'rose' : 'emerald'
-        badgeDot = true
-      } else if (spec.id === 'probe' && Number(transition?.probe_required) > 0) {
-        badgeText = `TCP ${transition?.probe_ok ?? 0}/${transition?.probe_required}`
-        badgeTone = 'default'
-      } else if (spec.id === 'start' && Number(transition?.nostock_attempts) > 0) {
-        badgeText = `重试 ${transition?.nostock_attempts}`
-        badgeTone = 'default'
-      }
-    }
-
-    const rect = NODE_RECTS[spec.id]
-    return {
-      id: spec.id,
-      type: 'avionics',
-      position: { x: rect.left, y: rect.top },
-      data: { spec, visual, tone, badgeText, badgeTone, badgeDot },
-      style: { width: NODE_W, height: NODE_H },
-      zIndex: visual === 'active' ? 6 : 4,
-      draggable: false,
-      selectable: false,
-      focusable: false,
-    }
-  })
-
-  const r = NODE_RECTS
+function computeTrackStates(
+  current: StationSpec | null,
+  transition?: TransitionInfo | null,
+): Record<string, EdgeVisual> {
+  const states: Record<string, EdgeVisual> = {}
   const handoverIdx = current?.lane === 'handover' ? HANDOVER_ORDER.indexOf(current.id) : -1
-  const protIdx = current?.lane === 'protection' ? PROTECTION_ORDER.indexOf(current.id) : -1
+  const handoverOrigin = handoverIdx >= 0 ? handoverOriginOf(transition) : null
+  const activeBreaker = Boolean(current?.lane === 'protection' && (transition?.breaker || current.id !== 'protected'))
+  const protIdx = activeBreaker && current ? PROTECTION_ORDER.indexOf(current.id) : -1
 
-  const seqHandoverState = (idx: number): EdgeVisual => {
-    if (handoverIdx < 0) return 'dim'
-    if (idx + 1 < handoverIdx) return 'done'
-    if (idx + 1 === handoverIdx) return 'active'
-    return 'upcoming'
-  }
-  const seqProtState = (idx: number): EdgeVisual => {
-    if (protIdx < 0) return 'dim'
-    if (idx + 1 < protIdx) return 'done'
-    if (idx + 1 === protIdx) return 'danger'
-    return 'upcoming'
-  }
-
-  const makeEdge = (
-    id: string,
-    source: NodeId,
-    target: NodeId,
-    sourceHandle: string,
-    targetHandle: string,
-    waypoints: Point[],
-    state: EdgeVisual,
-    opts?: { branch?: boolean; label?: string; labelAt?: Point },
-  ): Edge<CircuitEdgeData, 'circuit'> => {
-    const arrowColor = edgeArrowColorVar(state)
-    const animatePulse = state === 'active' || state === 'danger'
-    return {
-      id,
-      type: 'circuit',
-      source,
-      target,
-      sourceHandle,
-      targetHandle,
-      zIndex: state === 'active' || state === 'danger' ? 12 : state === 'done' ? 10 : 8,
-      markerEnd: {
-        type: MarkerType.ArrowClosed,
-        width: 12,
-        height: 12,
-        color: arrowColor,
-      },
-      data: {
-        waypoints,
-        state,
-        branch: opts?.branch,
-        label: opts?.label,
-        labelAt: opts?.labelAt,
-        animatePulse,
-      },
-    }
-  }
-
-  const edges: Edge<CircuitEdgeData, 'circuit'>[] = []
-
-  // Handover pipeline: T1 -> T2 -> T3 -> T4 -> T5
   for (let i = 0; i < HANDOVER_ORDER.length - 1; i++) {
-    const src = HANDOVER_ORDER[i]
-    const dst = HANDOVER_ORDER[i + 1]
-    edges.push(makeEdge(
-      `h-${i}`,
-      src,
-      dst,
-      'right',
-      'left-t',
-      [{ x: r[src].right, y: r[src].cy }, { x: r[dst].left - END_GAP, y: r[dst].cy }],
-      seqHandoverState(i),
-    ))
+    states[`h-${i}`] = handoverIdx < 0 ? 'dim'
+      : i + 1 < handoverIdx ? 'done'
+      : i + 1 === handoverIdx ? 'active'
+      : 'upcoming'
   }
-
-  // Protection pipeline: P1 -> P2 -> P3
   for (let i = 0; i < PROTECTION_ORDER.length - 1; i++) {
-    const src = PROTECTION_ORDER[i]
-    const dst = PROTECTION_ORDER[i + 1]
-    edges.push(makeEdge(
-      `p-${i}`,
-      src,
-      dst,
-      'right',
-      'left-t',
-      [{ x: r[src].right, y: r[src].cy }, { x: r[dst].left - END_GAP, y: r[dst].cy }],
-      seqProtState(i),
-    ))
+    states[`p-${i}`] = protIdx < 0 ? 'dim'
+      : i + 1 < protIdx ? 'done-danger'
+      : i + 1 === protIdx ? 'danger'
+      : 'upcoming'
   }
 
-  // S1 -> T1 (轮换): strictly centered vertical drop, 100% symmetric with S3 -> T4
-  edges.push(makeEdge(
-    'steady-qualify',
-    'steady',
-    'qualify',
-    'bottom',
-    'top-t',
-    [{ x: r.steady.cx, y: r.steady.bottom }, { x: r.steady.cx, y: r.qualify.top - END_GAP }],
-    handoverIdx === 0 ? 'active' : handoverIdx > 0 ? 'done' : current?.id === 'steady' ? 'ready' : 'dim',
-    { branch: true, label: '轮换', labelAt: { x: r.steady.cx, y: MID_12_Y } },
-  ))
+  states['steady-qualify'] = handoverOrigin === 'steady'
+    ? (handoverIdx === 0 ? 'active' : 'done')
+    : current?.id === 'steady' ? 'ready' : 'dim'
 
-  // S2 -> T1 (恢复): crisp orthogonal step entering right-side top port of T1
-  const zTargetX = r.qualify.left + 114
-  edges.push(makeEdge(
-    'zero-qualify',
-    'zero',
-    'qualify',
-    'bottom',
-    'top-t',
-    [
-      { x: r.zero.cx, y: r.zero.bottom },
-      { x: r.zero.cx, y: MID_12_Y },
-      { x: zTargetX, y: MID_12_Y },
-      { x: zTargetX, y: r.qualify.top - END_GAP },
-    ],
-    current?.id === 'zero' ? 'ready' : 'dim',
-    { branch: true, label: '恢复', labelAt: { x: (r.zero.cx + zTargetX) / 2, y: MID_12_Y } },
-  ))
+  const zeroState: EdgeVisual = handoverOrigin === 'zero'
+    ? (handoverIdx === 0 ? 'active' : 'done')
+    : current?.id === 'zero' ? 'ready' : 'dim'
 
-  // S3 -> T4 (收敛): straight vertical drop in Col 4
-  edges.push(makeEdge(
-    'multi-stop',
-    'multi',
-    'stop-previous',
-    'bottom',
-    'top-t',
-    [{ x: r.multi.cx, y: r.multi.bottom }, { x: r['stop-previous'].cx, y: r['stop-previous'].top - END_GAP }],
-    current?.id === 'multi' ? 'ready' : 'dim',
-    { branch: true, label: '收敛', labelAt: { x: r.multi.cx, y: MID_12_Y } },
-  ))
+  const multiState: EdgeVisual = handoverOrigin === 'multi'
+    ? (handoverIdx === 0 ? 'active' : 'done')
+    : current?.id === 'multi' ? 'ready' : 'dim'
 
-  // T5 -> S1 (交接完成): top return bus
-  edges.push(makeEdge(
-    'handoff-steady',
-    'handoff',
-    'steady',
-    'top',
-    'top-t',
-    [
-      { x: r.handoff.cx, y: r.handoff.top },
-      { x: r.handoff.cx, y: TOP_RAIL_Y },
-      { x: r.steady.cx, y: TOP_RAIL_Y },
-      { x: r.steady.cx, y: r.steady.top - END_GAP },
-    ],
-    handoverIdx >= 0 ? 'upcoming' : 'dim',
-    { branch: true, label: '交接完成', labelAt: { x: (r.steady.cx + r.handoff.cx) / 2, y: TOP_RAIL_Y } },
-  ))
+  states['zero-spur'] = zeroState
+  states['multi-spur'] = multiState
+  states['entry-trunk'] = higherEdgeVisual(zeroState, multiState)
 
-  // S1 -> P1 (熔断): dedicated left bus rail, label placed in corridor between Handover & Protection
-  edges.push(makeEdge(
-    'steady-protect',
-    'steady',
-    'stop-all',
-    'left',
-    'left-t',
-    [
-      { x: r.steady.left, y: r.steady.cy },
-      { x: LEFT_RAIL_X, y: r.steady.cy },
-      { x: LEFT_RAIL_X, y: r['stop-all'].cy },
-      { x: r['stop-all'].left - END_GAP, y: r['stop-all'].cy },
-    ],
-    protIdx === 0 ? 'danger' : protIdx > 0 ? 'done' : current?.id === 'steady' ? 'ready' : 'dim',
-    { branch: true, label: '熔断', labelAt: { x: LEFT_RAIL_X, y: MID_23_Y } },
-  ))
+  states['protected-qualify'] = handoverOrigin === 'protected'
+    ? (handoverIdx === 0 ? 'active' : 'done')
+    : current?.id === 'protected' ? 'ready' : 'dim'
 
-  // P3 -> T1 (解除恢复): inter-lane corridor 2-3
-  edges.push(makeEdge(
-    'protected-qualify',
-    'protected',
-    'qualify',
-    'top',
-    'bottom-t',
-    [
-      { x: r.protected.cx, y: r.protected.top },
-      { x: r.protected.cx, y: MID_23_Y },
-      { x: r.qualify.cx, y: MID_23_Y },
-      { x: r.qualify.cx, y: r.qualify.bottom + END_GAP },
-    ],
-    current?.id === 'protected' ? 'ready' : 'dim',
-    { branch: true, label: '解除恢复', labelAt: { x: (r.protected.cx + r.qualify.cx) / 2, y: MID_23_Y } },
-  ))
+  states['handoff-steady'] = handoverIdx >= 0 ? 'upcoming' : 'dim'
 
-  return { nodes: [topAnchor, ...laneLabels, ...laneBands, ...stateNodes], edges }
+  // Completed emergency breaker entry stays stepped rose (never healthy emerald green)
+  states['steady-protect'] = protIdx === 0
+    ? 'danger'
+    : protIdx > 0 ? 'done-danger'
+    : current?.id === 'steady' ? 'ready' : 'dim'
+
+  return states
 }
 
 function formatClockElapsed(startedAt: string | null | undefined, now: number): string | null {
@@ -698,93 +397,772 @@ export function TransitionSummary({ snapshot, stale, now, onStatus, onUsage }: {
   </section>
 }
 
-function SchedulerMap({ current, snapshot, stale, probeOk }: {
-  current: NodeSpec | null; snapshot: StatusResponse | null; stale: boolean; probeOk?: boolean
+function dutyQuotaReading(node: AccountStatus) {
+  const threshold = node.traffic_threshold_gb > 0 ? node.traffic_threshold_gb : 190
+  const rawCdt = node.traffic_current_month && node.traffic_gb != null ? node.traffic_gb : null
+  const cdtStale = rawCdt != null && Boolean(node.traffic_stale)
+  const rt = node.realtime_traffic && node.realtime_traffic.gb != null && (!node.realtime_traffic.stale || node.realtime_traffic.gb >= threshold)
+    ? node.realtime_traffic
+    : null
+  const rtStale = Boolean(rt?.stale)
+  return { threshold, rawCdt, cdtStale, rt, rtStale }
+}
+
+function activeBadgeOf(
+  spec: StationSpec,
+  stale: boolean,
+  dutyNode: AccountStatus | undefined,
+  probeOk: boolean | undefined,
+  transition: TransitionInfo | null | undefined,
+): string | null {
+  if (spec.id === 'steady' && !stale && dutyNode) return probeOk === false ? '不可达' : '运行中'
+  if (spec.id === 'probe' && Number(transition?.probe_required) > 0) return `TCP ${transition?.probe_ok ?? 0}/${transition?.probe_required}`
+  if (spec.id === 'start' && Number(transition?.nostock_attempts) > 0) return `重试 ${transition?.nostock_attempts}`
+  if (spec.id === 'protected') return '已锁存'
+  return null
+}
+
+function activeAccentOf(spec: StationSpec, probeOk: boolean | undefined): { tone: NodeTone; color: string } {
+  if (spec.lane === 'protection') return { tone: 'rose', color: 'var(--destructive)' }
+  if (spec.id === 'steady') {
+    return probeOk === false
+      ? { tone: 'rose', color: 'var(--destructive)' }
+      : { tone: 'emerald', color: 'var(--success)' }
+  }
+  if (spec.id === 'zero' || spec.id === 'multi') return { tone: 'amber', color: 'var(--warn)' }
+  return { tone: 'active', color: 'var(--foreground)' }
+}
+
+function StationDetailContent({
+  spec,
+  visual,
+  stale,
+  dutyNode,
+  probeOk,
+  transition,
+  elapsed,
+  accountNameOf,
+}: {
+  spec: StationSpec
+  visual: NodeVisualState
+  stale: boolean
+  dutyNode: AccountStatus | undefined
+  probeOk: boolean | undefined
+  transition: TransitionInfo | null | undefined
+  elapsed: string | null
+  accountNameOf: (key: string | null | undefined) => string
 }) {
-  const wrapRef = useRef<HTMLDivElement>(null)
-  const { nodes, edges } = useMemo(
-    () => buildFlowElements(current, snapshot, stale, probeOk),
-    [current, snapshot, stale, probeOk],
-  )
+  const isSteadyDuty = spec.id === 'steady' && !stale && Boolean(dutyNode) && (visual === 'active' || visual === 'origin')
+  const isActiveTransition = Boolean(!stale && transition && visual === 'active' && (spec.lane === 'handover' || spec.lane === 'protection'))
+  const quota = isSteadyDuty && dutyNode ? dutyQuotaReading(dutyNode) : null
+  const endpoint = isSteadyDuty && dutyNode?.eip
+    ? dutyNode.eip + (dutyNode.service_port ? ':' + dutyNode.service_port : '')
+    : null
 
-  const legendTone = !current ? 'slate'
-    : current.lane === 'protection' ? 'rose'
-    : current.id === 'zero' || current.id === 'multi' ? 'amber'
-    : 'active'
+  if (isSteadyDuty && dutyNode && quota) {
+    return <>
+      <div className="sm-hc-duty-box">
+        <div className="sm-hc-duty-name">{nodeName(dutyNode)}</div>
+        {dutyNode.region && <div className="sm-hc-duty-sub mono-meta">{dutyNode.region}</div>}
+      </div>
+      <dl className="sm-hc-grid">
+        {endpoint && <>
+          <dt>接入端点</dt>
+          <dd className="mono-meta">{endpoint}</dd>
+        </>}
+        <dt>服务探测</dt>
+        <dd className={probeOk === false ? 'text-danger' : probeOk ? 'sm-hc-ok' : undefined}>
+          {probeOk === true ? 'TCP 端口可达' : probeOk === false ? 'TCP 端口不可达' : 'TCP 探测未知'}
+        </dd>
+        <dt>单机 CDT</dt>
+        <dd className={quota.cdtStale ? 'mono-meta text-warn sm-hc-wrap' : 'mono-meta'}>
+          {quota.rawCdt != null
+            ? `${formatNumber(quota.rawCdt, 1)} / ${formatNumber(quota.threshold, 0)} GB`
+            : '本月暂无采样'}
+          {quota.cdtStale && <span className="sm-hc-subline">采样已过期</span>}
+        </dd>
+        {quota.rt != null && <>
+          <dt>实时流量</dt>
+          <dd className={quota.rtStale ? 'mono-meta text-warn sm-hc-wrap' : 'mono-meta'}>
+            {formatNumber(quota.rt.gb, 1)} GB{quota.rt.provider ? ` (${quota.rt.provider})` : ''}
+            {quota.rtStale && <span className="sm-hc-subline">采样已过期，仍计入保护</span>}
+          </dd>
+        </>}
+        <dt>运行时长</dt>
+        <dd className="mono-meta">{formatNumber(dutyNode.runtime_hours, 1)} / {formatNumber(dutyNode.runtime_limit_hours, 0)} h</dd>
+      </dl>
+    </>
+  }
 
+  if (isActiveTransition && transition) {
+    return <>
+      <p className="sm-hc-desc">{spec.desc}</p>
+      <dl className="sm-hc-grid">
+        <dt>执行路径</dt>
+        <dd className="sm-hc-route">
+          {transition.breaker ? (
+            <>
+              <span className="sm-hc-route-node">全部受管节点</span>
+              <span className="sm-hc-route-arrow" aria-hidden="true">→</span>
+              <span className="sm-hc-route-node">节省停机</span>
+            </>
+          ) : (
+            <>
+              {transition.from && <>
+                <span className="sm-hc-route-node">{accountNameOf(transition.from)}</span>
+                <span className="sm-hc-route-arrow" aria-hidden="true">→</span>
+              </>}
+              <span className="sm-hc-route-node">{accountNameOf(transition.to)}</span>
+            </>
+          )}
+        </dd>
+        {elapsed && <>
+          <dt>已耗时</dt>
+          <dd className="mono-meta">{elapsed}</dd>
+        </>}
+        {transition.step === 'T3' && Number(transition.probe_required) > 0 && <>
+          <dt>探测进度</dt>
+          <dd className="mono-meta">TCP {transition.probe_ok ?? 0} / {transition.probe_required}</dd>
+        </>}
+        {transition.step === 'T2' && Number(transition.nostock_attempts) > 0 && <>
+          <dt>无库存重试</dt>
+          <dd className="mono-meta">{transition.nostock_attempts} 次</dd>
+        </>}
+        {(transition.reason_label || transition.reason) && <>
+          <dt>触发原因</dt>
+          <dd className="sm-hc-wrap">{transition.reason_label || transition.reason}</dd>
+        </>}
+      </dl>
+    </>
+  }
+
+  return <>
+    <p className="sm-hc-desc">{spec.desc}</p>
+    <div className="sm-hc-flow mono-meta">{spec.flowHint}</div>
+  </>
+}
+
+function isTrackLinked(track: TrackDef, hoveredId: NodeId | null | undefined): boolean {
+  if (!hoveredId) return false
+  if (track.linkedNodes) return track.linkedNodes.includes(hoveredId)
+  return track.from === hoveredId || track.to === hoveredId
+}
+
+function SchedulerMetro({ current, snapshot, stale, probeOk, now }: {
+  current: StationSpec | null; snapshot: StatusResponse | null; stale: boolean; probeOk?: boolean; now: number
+}) {
+  const stageRef = useRef<HTMLDivElement>(null)
+  const cardRef = useRef<HTMLDivElement>(null)
+  const reduced = Boolean(useReducedMotion())
+  const [expandedMobile, setExpandedMobile] = useState<NodeId | null>(null)
+  const [hovered, setHovered] = useState<{
+    id: NodeId
+    x: number
+    anchorTop: number
+    anchorBottom: number
+    above: boolean
+    cardH: number
+    pinned: boolean
+  } | null>(null)
+
+  const transition = snapshot?.transition
+  const dutyNode = snapshot?.accounts.find(a => a.key === snapshot.duty)
+  const trackStates = useMemo(() => computeTrackStates(current, transition), [current, transition])
+  const isBreakerActive = Boolean(current?.lane === 'protection' && (transition?.breaker || current.id !== 'protected'))
+
+  const sortedTracks = useMemo(() => {
+    return [...TRACKS].sort((a, b) => {
+      const sa = trackStates[a.id] ?? 'dim'
+      const sb = trackStates[b.id] ?? 'dim'
+      const la = isTrackLinked(a, hovered?.id) ? 0.5 : 0
+      const lb = isTrackLinked(b, hovered?.id) ? 0.5 : 0
+      return (EDGE_Z_ORDER[sa] + la) - (EDGE_Z_ORDER[sb] + lb)
+    })
+  }, [trackStates, hovered?.id])
+
+  const buildCardPosition = useCallback((id: NodeId, el: Element, pinned: boolean) => {
+    const spec = STATION_BY_ID[id]
+    const anchor = el.querySelector('.sm-station-anchor') ?? el
+    const ringRect = anchor.getBoundingClientRect()
+    const svg = el.closest('svg')
+    const svgRect = svg?.getBoundingClientRect()
+    const scale = svgRect ? svgRect.width / 952 : 1
+
+    // Include visible station label bounds so Row 2 (`labelPos: 'bottom'`) clears its own label
+    // and Row 1 (`S1` clears `轮换` edge label; `S2..S3` clear `恢复`/`收敛` comfortably below).
+    const anchorTop = ringRect.top
+    const bottomOffset = spec.labelPos === 'bottom' ? 42 : spec.id === 'steady' ? 34 : 25
+    const anchorBottom = ringRect.bottom + Math.round(bottomOffset * scale)
+
+    const cardW = 308
+    // Keep Column 1 (S1/T1/P1) cards aligned clear of the left lane index & `熔断` label
+    // while covering T1/P1 labels cleanly with no severed half-glyphs on the left border.
+    const rawX = spec.x <= 180
+      ? ringRect.left - Math.round(24 * scale)
+      : ringRect.left + ringRect.width / 2 - cardW / 2
+    const x = Math.max(HOVER_CARD_PAD, Math.min(Math.max(HOVER_CARD_PAD, window.innerWidth - cardW - HOVER_CARD_PAD), rawX))
+    const spaceBelow = window.innerHeight - anchorBottom
+    const spaceAbove = anchorTop
+    const above = spec.row === 3 ? spaceAbove >= spaceBelow : spaceBelow < 240 && spaceAbove > spaceBelow
+    return { id, x, anchorTop, anchorBottom, above, cardH: 0, pinned }
+  }, [])
+
+  const openCard = useCallback((id: NodeId, el: Element, opts: { requireFinePointer?: boolean; pinned?: boolean } = {}) => {
+    if (typeof window === 'undefined') return
+    if (opts.requireFinePointer && !window.matchMedia('(hover: hover) and (pointer: fine)').matches) return
+    setHovered(prev => {
+      // Never let passive hover or re-focus steal or downgrade an already-pinned card
+      if (prev?.pinned && (opts.requireFinePointer || prev.id === id)) return prev
+      if (prev && prev.id === id) {
+        return opts.pinned && !prev.pinned ? { ...prev, pinned: true } : prev
+      }
+      return buildCardPosition(id, el, Boolean(opts.pinned))
+    })
+  }, [buildCardPosition])
+
+  const closeHover = useCallback((id: NodeId) => {
+    setHovered(prev => prev && prev.id === id && !prev.pinned ? null : prev)
+  }, [])
+
+  const togglePin = useCallback((id: NodeId, el: Element) => {
+    if (typeof window === 'undefined') return
+    setHovered(prev => {
+      if (prev && prev.id === id) {
+        return prev.pinned ? null : { ...prev, pinned: true }
+      }
+      return buildCardPosition(id, el, true)
+    })
+  }, [buildCardPosition])
+
+  const toggleKeyboardCard = useCallback((id: NodeId, el: Element) => {
+    if (typeof window === 'undefined') return
+    const next = buildCardPosition(id, el, true)
+    setHovered(prev => (prev && prev.id === id) ? null : next)
+  }, [buildCardPosition])
+
+  const repositionCard = useCallback((el: HTMLDivElement) => {
+    const cardH = Math.ceil(el.getBoundingClientRect().height)
+    if (!cardH) return
+    setHovered(prev => {
+      if (!prev) return prev
+      const fitsBelow = prev.anchorBottom + HOVER_CARD_GAP + cardH + HOVER_CARD_PAD <= window.innerHeight
+      const fitsAbove = prev.anchorTop - HOVER_CARD_GAP - cardH - HOVER_CARD_PAD >= 0
+      const preferAbove = STATION_BY_ID[prev.id].row === 3
+      let nextAbove: boolean
+      if (preferAbove) {
+        nextAbove = fitsAbove || !fitsBelow
+      } else if (fitsBelow) {
+        nextAbove = false
+      } else if (fitsAbove) {
+        nextAbove = true
+      } else {
+        nextAbove = prev.anchorTop > window.innerHeight - prev.anchorBottom
+      }
+      if (nextAbove === prev.above && cardH === prev.cardH) return prev
+      return { ...prev, above: nextAbove, cardH }
+    })
+  }, [])
+
+  useLayoutEffect(() => {
+    const el = cardRef.current
+    if (!hovered?.id || !el) return
+    repositionCard(el)
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(() => repositionCard(el))
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [hovered?.id, hovered?.anchorTop, hovered?.anchorBottom, repositionCard])
+
+  const hasHover = Boolean(hovered)
+  useEffect(() => {
+    if (!hasHover) return
+    const dismiss = () => setHovered(null)
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') dismiss() }
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Element | null
+      if (target && (target.closest('.sm-station') || target.closest('.sm-hover-card'))) return
+      dismiss()
+    }
+    window.addEventListener('scroll', dismiss, true)
+    window.addEventListener('resize', dismiss)
+    window.addEventListener('keydown', onKey)
+    window.addEventListener('pointerdown', onPointerDown)
+    return () => {
+      window.removeEventListener('scroll', dismiss, true)
+      window.removeEventListener('resize', dismiss)
+      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('pointerdown', onPointerDown)
+    }
+  }, [hasHover])
+
+  const activeLane: LaneId | null = current?.lane ?? null
+  const activeAccent = current ? activeAccentOf(current, probeOk) : { tone: undefined, color: 'var(--foreground)' }
+  const originStationId: NodeId | null = current?.lane === 'handover'
+    ? handoverOriginOf(transition)
+    : isBreakerActive ? 'steady' : null
+  const originLegendColor = originStationId ? originRingColorOf(originStationId, isBreakerActive) : 'var(--success)'
+  const showOriginLegend = Boolean(originStationId)
   const showDoneLegend = Boolean(
     current && (
       (current.lane === 'handover' && HANDOVER_ORDER.indexOf(current.id) > 0) ||
-      (current.lane === 'protection' && PROTECTION_ORDER.indexOf(current.id) > 0)
+      (isBreakerActive && PROTECTION_ORDER.indexOf(current.id) > 0)
     ),
   )
 
-  return <ViewportFrame className="sm-canvas-shell">
-    <div ref={wrapRef} className="sm-flow-wrap" role="img" aria-label="调度状态机电路图">
-      <ReactFlowProvider>
-        <ReactFlow
-          nodes={nodes}
-          edges={edges}
-          nodeTypes={NODE_TYPES}
-          edgeTypes={EDGE_TYPES}
-          nodesDraggable={false}
-          nodesConnectable={false}
-          elementsSelectable={false}
-          nodesFocusable={false}
-          edgesFocusable={false}
-          panOnDrag={false}
-          zoomOnScroll={false}
-          zoomOnPinch={false}
-          zoomOnDoubleClick={false}
-          preventScrolling={false}
-          fitView
-          fitViewOptions={{ padding: 0.035 }}
-          minZoom={0.5}
-          maxZoom={1.2}
-          proOptions={{ hideAttribution: true }}
-        >
-          <Background variant={BackgroundVariant.Dots} gap={20} size={1} color="var(--sm-dot-color)" />
-          <FitViewport containerRef={wrapRef} />
-        </ReactFlow>
-      </ReactFlowProvider>
-    </div>
+  // Continuous sheen path when S2 (`zero-spur`) or S3 (`multi-spur`) is actively entering T1
+  const mergedActiveSheen = !reduced
+    ? (trackStates['zero-spur'] === 'active'
+      ? MERGED_SHEEN_D.zero
+      : trackStates['multi-spur'] === 'active'
+        ? MERGED_SHEEN_D.multi
+        : null)
+    : null
 
-    <div className="sm-legend-bar" aria-hidden="true">
-      <div className="sm-legend">
-        <span><i className="sm-legend-frame" data-tone={legendTone} />当前阶段</span>
-        {showDoneLegend && <span><Check size={12} strokeWidth={2.2} className="sm-legend-check" />已完成</span>}
-        <span><i className="sm-legend-dash" />条件转移</span>
+  const hoveredSpec = hovered ? STATION_BY_ID[hovered.id] : null
+  const hoveredVisual = hoveredSpec ? classifyStation(hoveredSpec, current, transition) : null
+  const accountNameOf = (key: string | null | undefined) => key ? nodeName(snapshot?.accounts.find(a => a.key === key), key) : '待定'
+  const elapsed = transition && !stale ? formatClockElapsed(transition.started_at, now) : null
+
+  return <LazyMotion features={domAnimation}>
+    <div
+      ref={stageRef}
+      className="sm-metro-stage"
+      onMouseLeave={() => setHovered(prev => prev?.pinned ? prev : null)}
+    >
+      <div className="sm-metro-wrap">
+        <svg
+          className="sm-metro-svg"
+          viewBox="0 0 952 326"
+          role="group"
+          aria-label="调度状态地铁线路图"
+        >
+          {/* Left Swiss transit line index */}
+          {LANES.map(lane => {
+            const isAct = activeLane === lane.id
+            return <g key={lane.id} aria-hidden="true">
+              <rect
+                className="sm-lane-bar"
+                x={0}
+                y={lane.y - 1.5}
+                width={16}
+                height={3}
+                rx={1.5}
+                fill={lane.colorVar}
+                opacity={isAct ? 1 : 0.78}
+              />
+              <text
+                className="sm-lane-name"
+                x={24}
+                y={lane.y + 4}
+                data-active={isAct ? 'true' : undefined}
+              >
+                {lane.name}
+              </text>
+            </g>
+          })}
+
+          {/* Metro rails & directional sheens (single-drawn non-overlapping segments layered by priority) */}
+          {sortedTracks.map(track => {
+            const state = trackStates[track.id] ?? 'dim'
+            const linked = isTrackLinked(track, hovered?.id)
+            const path = TRACK_PATHS[track.id]
+            const flow = !track.sheenHandledExternally && (state === 'active' || state === 'danger')
+            return <g key={track.id}>
+              <path
+                className="sm-rail"
+                d={path}
+                data-state={state}
+                data-linked={linked ? 'true' : undefined}
+              />
+              {flow && !reduced && (
+                <path
+                  className="sm-rail-sheen"
+                  d={path}
+                  pathLength={100}
+                  data-state={state}
+                  aria-hidden="true"
+                />
+              )}
+            </g>
+          })}
+
+          {/* Unified smooth sheen along merged S2/S3 -> T1 entry route when active (rendered beneath chevrons) */}
+          {mergedActiveSheen && (
+            <path
+              className="sm-rail-sheen"
+              d={mergedActiveSheen}
+              pathLength={100}
+              data-state="active"
+              aria-hidden="true"
+            />
+          )}
+
+          {/* Directional chevrons layered cleanly above all rails and sheens */}
+          {sortedTracks.map(track => {
+            if (!track.chevrons?.length) return null
+            const state = trackStates[track.id] ?? 'dim'
+            const linked = isTrackLinked(track, hovered?.id)
+            return <g key={`chev-${track.id}`} aria-hidden="true">
+              {track.chevrons.map((chev, idx) => (
+                <path
+                  key={idx}
+                  className="sm-rail-chevron"
+                  d="M -3.8 -3.2 L 2.2 0 L -3.8 3.2"
+                  transform={`translate(${chev.x}, ${chev.y}) rotate(${chev.angle})`}
+                  data-state={state}
+                  data-linked={linked ? 'true' : undefined}
+                />
+              ))}
+            </g>
+          })}
+
+          {/* Frameless track labels (clear of bends & stations) */}
+          {TRACKS.map(track => {
+            if (!track.label || track.lx == null || track.ly == null) return null
+            const state = trackStates[track.id] ?? 'dim'
+            const linked = isTrackLinked(track, hovered?.id)
+            return <text
+              key={`lbl-${track.id}`}
+              className="sm-edge-label"
+              x={track.lx}
+              y={track.ly + 3.5}
+              textAnchor={track.labelAnchor ?? 'middle'}
+              data-state={state}
+              data-linked={linked ? 'true' : undefined}
+              aria-hidden="true"
+            >
+              {track.label}
+            </text>
+          })}
+
+          {/* Metro stations */}
+          {STATIONS.map(spec => {
+            const visual = classifyStation(spec, current, transition)
+            const isAct = visual === 'active'
+            const accent = activeAccentOf(spec, probeOk)
+            const badge = isAct ? activeBadgeOf(spec, stale, dutyNode, probeOk, transition) : null
+            const shouldSonar = isAct && spec.id !== 'protected'
+            const isHovered = hovered?.id === spec.id
+            const doneRingColor = spec.lane === 'protection' ? 'var(--sm-rail-breaker-done)' : 'var(--success)'
+            const doneTextColor = spec.lane === 'protection' ? 'var(--destructive)' : 'var(--success)'
+            const originRingColor = originRingColorOf(spec.id, isBreakerActive)
+            const originTextColor = originTextColorOf(spec.id, isBreakerActive)
+
+            return <g
+              key={spec.id}
+              className="sm-station"
+              data-visual={visual}
+              data-lane={spec.lane}
+              data-tone={isAct ? accent.tone : undefined}
+              data-hovered={isHovered ? 'true' : undefined}
+              role="button"
+              tabIndex={0}
+              aria-expanded={isHovered}
+              aria-describedby={isHovered ? 'sm-station-hover-card' : undefined}
+              aria-label={`${spec.tag} ${spec.label}，${VISUAL_STATUS_LABEL[visual]}${badge ? `，${badge}` : ''}`}
+              aria-current={isAct ? 'step' : undefined}
+              onMouseEnter={event => openCard(spec.id, event.currentTarget, { requireFinePointer: true })}
+              onMouseLeave={() => closeHover(spec.id)}
+              onClick={event => togglePin(spec.id, event.currentTarget)}
+              onFocus={event => {
+                if (event.currentTarget.matches(':focus-visible')) {
+                  openCard(spec.id, event.currentTarget)
+                }
+              }}
+              onBlur={() => closeHover(spec.id)}
+              onKeyDown={event => {
+                if (event.key === 'Escape') {
+                  setHovered(null)
+                } else if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault()
+                  toggleKeyboardCard(spec.id, event.currentTarget)
+                }
+              }}
+            >
+              <circle cx={spec.x} cy={spec.y} r={24} fill="transparent" />
+              <circle className="sm-station-anchor" cx={spec.x} cy={spec.y} r={10} fill="transparent" pointerEvents="none" />
+              <circle className="sm-station-focus" cx={spec.x} cy={spec.y} r={13.5} aria-hidden="true" />
+
+              {isAct ? (
+                <>
+                  {shouldSonar && (
+                    <circle
+                      className="sm-station-sonar"
+                      cx={spec.x}
+                      cy={spec.y}
+                      r={8}
+                      stroke={accent.color}
+                      vectorEffect="non-scaling-stroke"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <circle
+                    className="sm-station-ring"
+                    cx={spec.x}
+                    cy={spec.y}
+                    r={9.5}
+                    stroke={accent.color}
+                    strokeWidth={2}
+                  />
+                  <circle cx={spec.x} cy={spec.y} r={4.5} fill={accent.color} />
+                </>
+              ) : visual === 'done' ? (
+                <>
+                  <circle className="sm-station-done" cx={spec.x} cy={spec.y} r={7.5} fill={doneRingColor} />
+                  <path
+                    d={`M ${spec.x - 3} ${spec.y} L ${spec.x - 0.8} ${spec.y + 2.3} L ${spec.x + 3.3} ${spec.y - 2.3}`}
+                    fill="none"
+                    stroke="var(--background)"
+                    strokeWidth={1.8}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  />
+                </>
+              ) : visual === 'origin' ? (
+                <circle
+                  className="sm-station-ring"
+                  cx={spec.x}
+                  cy={spec.y}
+                  r={8}
+                  stroke={originRingColor}
+                  strokeWidth={2}
+                />
+              ) : (
+                <circle
+                  className="sm-station-ring"
+                  cx={spec.x}
+                  cy={spec.y}
+                  r={6}
+                  stroke={visual === 'idle' || visual === 'upcoming' ? 'var(--sm-st-ready-stroke)' : 'var(--sm-st-dim-stroke)'}
+                  strokeWidth={1.6}
+                />
+              )}
+
+              {spec.labelPos === 'right' ? (
+                <>
+                  <text
+                    className="sm-station-tag"
+                    x={spec.x + 19}
+                    y={spec.y - 2}
+                    style={visual === 'origin' ? { fill: originTextColor } : undefined}
+                  >
+                    {spec.tag}
+                    {badge && <tspan className="sm-station-badge" fill={accent.color}> · {badge}</tspan>}
+                  </text>
+                  <text className="sm-station-name" x={spec.x + 19} y={spec.y + 14}>
+                    {spec.label}
+                  </text>
+                </>
+              ) : (
+                <>
+                  <text
+                    className="sm-station-tag"
+                    x={spec.x}
+                    y={spec.y + 30}
+                    textAnchor="middle"
+                    style={visual === 'done' ? { fill: doneTextColor } : visual === 'origin' ? { fill: originTextColor } : undefined}
+                  >
+                    {spec.tag}
+                    {badge && <tspan className="sm-station-badge" fill={accent.color}> · {badge}</tspan>}
+                  </text>
+                  <text className="sm-station-name" x={spec.x} y={spec.y + 46} textAnchor="middle">
+                    {spec.label}
+                  </text>
+                </>
+              )}
+            </g>
+          })}
+        </svg>
+      </div>
+
+      {/* Minimal inline footer legend (adapts hint for touch vs pointer; active dot mirrors SVG double-ring) */}
+      <div className="sm-metro-legend" aria-hidden="true">
+        <span className="sm-legend-hint sm-hint-fine">悬停或点击站点查看实时遥测与流转说明</span>
+        <span className="sm-legend-hint sm-hint-coarse">点击站点查看实时遥测与流转说明</span>
+        <div className="sm-legend-items">
+          {current && (
+            <span>
+              <i className="sm-leg-dot sm-leg-dot-active" style={{ '--leg-accent': activeAccent.color } as React.CSSProperties} />
+              当前站点
+            </span>
+          )}
+          {showOriginLegend && (
+            <span>
+              <i className="sm-leg-dot sm-leg-dot-origin" style={{ '--leg-origin': originLegendColor } as React.CSSProperties} />
+              切换起点
+            </span>
+          )}
+          {showDoneLegend && (
+            <span>
+              <i
+                className="sm-leg-line-done"
+                style={isBreakerActive ? { background: 'var(--sm-rail-breaker-done)' } : undefined}
+              />
+              {isBreakerActive ? '已执行保护' : '已通过轨迹'}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {/* Grouped 3-lane mobile metro fallback (independent steady states + sequential handover/protection tracks) */}
+      <div className="sm-mobile-metro" role="region" aria-label="调度状态阶段">
+        {LANES.map(lane => {
+          const laneStations = STATIONS.filter(s => s.lane === lane.id)
+          const isLaneAct = activeLane === lane.id
+          const ListTag = lane.sequential ? 'ol' : 'ul'
+          return <div key={lane.id} className="sm-mobile-lane" data-sequential={lane.sequential ? 'true' : undefined}>
+            <div className="sm-mobile-lane-head" data-active={isLaneAct ? 'true' : undefined}>
+              <i className="sm-mobile-lane-bar" style={{ background: lane.colorVar }} aria-hidden="true" />
+              <span>{lane.name}</span>
+            </div>
+            <ListTag className="sm-mobile-list">
+              {laneStations.map((spec, idx) => {
+                const visual = classifyStation(spec, current, transition)
+                const nextSpec = laneStations[idx + 1]
+                const nextVisual = nextSpec ? classifyStation(nextSpec, current, transition) : null
+                const isAct = visual === 'active'
+                const accent = activeAccentOf(spec, probeOk)
+                const badge = isAct
+                  ? activeBadgeOf(spec, stale, dutyNode, probeOk, transition)
+                  : visual === 'origin' ? '切换起点' : null
+                const badgeColor = isAct ? accent.color : originTextColorOf(spec.id, isBreakerActive)
+                const doneRingColor = spec.lane === 'protection' ? 'var(--sm-rail-breaker-done)' : 'var(--success)'
+                const doneTextColor = spec.lane === 'protection' ? 'var(--destructive)' : 'var(--success)'
+                const originRingColor = originRingColorOf(spec.id, isBreakerActive)
+                const originTextColor = originTextColorOf(spec.id, isBreakerActive)
+                const tagColor = visual === 'done' ? doneTextColor : visual === 'origin' ? originTextColor : undefined
+                const isOpen = expandedMobile === spec.id
+                const detailId = `sm-mobile-detail-${spec.id}`
+                const dotColor = isAct ? accent.color : visual === 'done' ? doneRingColor : visual === 'origin' ? originRingColor : undefined
+                const segTone = lane.sequential && nextSpec
+                  ? (visual === 'done' && nextVisual === 'active'
+                    ? (spec.lane === 'protection' ? 'danger' : 'active')
+                    : visual === 'done'
+                      ? (spec.lane === 'protection' ? 'done-danger' : 'done')
+                      : (visual === 'active' || visual === 'upcoming') && nextVisual === 'upcoming'
+                        ? 'upcoming'
+                        : 'dim')
+                  : undefined
+                return <li
+                  key={spec.id}
+                  className="sm-mobile-stop"
+                  data-visual={visual}
+                  data-seg={segTone}
+                >
+                  <button
+                    type="button"
+                    className="sm-mobile-trigger"
+                    aria-expanded={isOpen}
+                    aria-controls={detailId}
+                    aria-current={isAct ? 'step' : undefined}
+                    aria-label={`${spec.tag} ${spec.label}，${VISUAL_STATUS_LABEL[visual]}${badge && badge !== VISUAL_STATUS_LABEL[visual] ? `，${badge}` : ''}`}
+                    onClick={() => setExpandedMobile(prev => prev === spec.id ? null : spec.id)}
+                  >
+                    <span className="sm-mobile-dot-slot" aria-hidden="true">
+                      <span
+                        className="sm-mobile-dot"
+                        data-visual={visual}
+                        style={dotColor ? ({ '--dot-accent': dotColor } as React.CSSProperties) : undefined}
+                      >
+                        {visual === 'done' && (
+                          <svg width="8" height="8" viewBox="0 0 8 8" fill="none">
+                            <path d="M1.6 4.1L3.3 5.7L6.5 2.4" stroke="var(--background)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+                          </svg>
+                        )}
+                      </span>
+                    </span>
+                    <span className="sm-mobile-tag mono-meta" style={tagColor ? { color: tagColor } : undefined}>{spec.tag}</span>
+                    <span className="sm-mobile-label">{spec.label}</span>
+                    {badge && <span className="sm-mobile-badge mono-meta" style={{ color: badgeColor }}>{badge}</span>}
+                    <ChevronDown size={13} className="sm-mobile-chev" data-open={isOpen ? 'true' : undefined} aria-hidden="true" />
+                  </button>
+                  {isOpen && (
+                    <div id={detailId} className="sm-mobile-detail">
+                      <StationDetailContent
+                        spec={spec}
+                        visual={visual}
+                        stale={stale}
+                        dutyNode={dutyNode}
+                        probeOk={probeOk}
+                        transition={transition}
+                        elapsed={elapsed}
+                        accountNameOf={accountNameOf}
+                      />
+                    </div>
+                  )}
+                </li>
+              })}
+            </ListTag>
+          </div>
+        })}
       </div>
     </div>
 
-    {/* Compact mobile fallback */}
-    <div className="sm-mobile-list" aria-label="调度状态阶段">
-      {NODES.map(spec => {
-        const visual = classifyNode(spec, current)
-        const tone: NodeTone = visual !== 'active' ? undefined
-          : spec.lane === 'protection' ? 'rose'
-          : spec.id === 'zero' || spec.id === 'multi' ? 'amber'
-          : 'active'
-        const Icon = spec.icon
-        return <div key={spec.id} className="av-node av-node-mobile" data-visual={visual} data-tone={tone}>
-          <span className="av-rail" aria-hidden="true" />
-          <div className="av-body">
-            <div className="av-row-top">
-              <span className="av-icon"><Icon size={12} strokeWidth={1.75} /></span>
-              <span className="av-tag mono-meta">{spec.tag}</span>
-              <div className="av-status-end">
-                {visual === 'done' && <Check size={12} strokeWidth={2.1} className="av-check" />}
-                {visual === 'active' && <i className="av-live-dot" data-tone={tone} />}
+    {/* Magnetic Portal HoverCard (consistent with PoolQuotaBar + ResizeObserver auto-reposition) */}
+    {typeof document !== 'undefined' && createPortal(
+      <AnimatePresence>
+        {hovered && hoveredSpec && hoveredVisual && (() => {
+          const statusColor = hoveredVisual === 'active'
+            ? activeAccentOf(hoveredSpec, probeOk).color
+            : hoveredVisual === 'done'
+              ? (hoveredSpec.lane === 'protection' ? 'var(--destructive)' : 'var(--success)')
+            : hoveredVisual === 'origin'
+              ? originTextColorOf(hoveredSpec.id, isBreakerActive)
+            : 'var(--muted-foreground)'
+
+          const cardH = hovered.cardH
+          const rawTop = hovered.above
+            ? hovered.anchorTop - HOVER_CARD_GAP - cardH
+            : hovered.anchorBottom + HOVER_CARD_GAP
+          const clampedTop = cardH > 0
+            ? Math.max(HOVER_CARD_PAD, Math.min(Math.max(HOVER_CARD_PAD, window.innerHeight - cardH - HOVER_CARD_PAD), rawTop))
+            : null
+
+          return <m.div
+            ref={cardRef}
+            id="sm-station-hover-card"
+            role="region"
+            aria-label={`${hoveredSpec.tag} ${hoveredSpec.label} 详情`}
+            key="sm-hover-card"
+            className="sm-hover-card"
+            data-placement={hovered.above ? 'top' : 'bottom'}
+            data-pinned={hovered.pinned ? 'true' : undefined}
+            style={clampedTop != null
+              ? { top: clampedTop, left: 0 }
+              : hovered.above
+                ? { bottom: Math.max(HOVER_CARD_PAD, window.innerHeight - (hovered.anchorTop - HOVER_CARD_GAP)), left: 0 }
+                : { top: Math.max(HOVER_CARD_PAD, hovered.anchorBottom + HOVER_CARD_GAP), left: 0 }}
+            initial={reduced ? { opacity: 1, x: hovered.x } : { opacity: 0, y: hovered.above ? 4 : -4, x: hovered.x }}
+            animate={{ opacity: 1, y: 0, x: hovered.x }}
+            exit={reduced ? { opacity: 0 } : { opacity: 0, y: hovered.above ? 3 : -3 }}
+            transition={reduced ? { duration: 0 } : { x: SPRING_CARD, opacity: { duration: 0.12 }, y: { duration: 0.14 } }}
+          >
+            <div className="sm-hc-head">
+              <div className="sm-hc-title-group">
+                <span className="sm-hc-tag mono-meta">{hoveredSpec.tag}</span>
+                <span className="sm-hc-title">{hoveredSpec.label}</span>
               </div>
+              <span className="sm-hc-status" style={{ color: statusColor }}>
+                {VISUAL_STATUS_LABEL[hoveredVisual]}
+              </span>
             </div>
-            <div className="av-row-bottom">
-              <span className="av-label">{spec.label}</span>
-            </div>
-          </div>
-        </div>
-      })}
-    </div>
-  </ViewportFrame>
+            <StationDetailContent
+              spec={hoveredSpec}
+              visual={hoveredVisual}
+              stale={stale}
+              dutyNode={dutyNode}
+              probeOk={probeOk}
+              transition={transition}
+              elapsed={elapsed}
+              accountNameOf={accountNameOf}
+            />
+          </m.div>
+        })()}
+      </AnimatePresence>,
+      document.body,
+    )}
+  </LazyMotion>
 }
 
 export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
@@ -802,7 +1180,7 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
   const strategy = snapshot?.scheduling_strategy ? STRATEGY_LABELS[snapshot.scheduling_strategy] || snapshot.scheduling_strategy : null
 
   const headerTone = !state ? 'slate'
-    : state.id === 'steady' ? 'emerald'
+    : state.id === 'steady' ? (probe?.ok === false ? 'rose' : 'emerald')
     : state.lane === 'protection' ? 'rose'
     : state.id === 'zero' || state.id === 'multi' ? 'amber'
     : state.lane === 'handover' ? 'active'
@@ -813,9 +1191,8 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
   let footerItems: MetricStripItem[] | null = null
   if (!isStale && transition && state) {
     const targetAcc = accountOf(transition.to)
-    const targetEndpoint = targetAcc
-      ? [targetAcc.region, targetAcc.eip ? targetAcc.eip + (targetAcc.service_port ? ':' + targetAcc.service_port : '') : ''].filter(Boolean).join(' · ')
-      : '待分配'
+    const targetAddr = targetAcc?.eip ? targetAcc.eip + (targetAcc.service_port ? ':' + targetAcc.service_port : '') : ''
+    const targetMeta = [targetAddr, targetAcc?.region].filter(Boolean).join(' · ')
     footerItems = [
       {
         key: 'route',
@@ -828,8 +1205,12 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
       },
       {
         key: 'endpoint',
-        label: '目标端点',
-        value: transition.breaker ? `${snapshot?.accounts.length ?? 0} 节点受管实例` : targetEndpoint,
+        label: transition.breaker ? '影响范围' : '目标节点',
+        mono: transition.breaker,
+        value: transition.breaker
+          ? `${snapshot?.accounts.length ?? 0} 节点受管实例`
+          : targetAcc ? nodeName(targetAcc) : '待分配',
+        note: !transition.breaker && targetMeta ? <span className="mono-meta">{targetMeta}</span> : undefined,
       },
       {
         key: 'reason',
@@ -839,9 +1220,16 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
       },
     ]
   } else if (!isStale && state?.id === 'steady' && duty) {
-    const endpoint = [duty.region, duty.eip ? duty.eip + (duty.service_port ? ':' + duty.service_port : '') : ''].filter(Boolean).join(' · ')
+    const addr = duty.eip ? duty.eip + (duty.service_port ? ':' + duty.service_port : '') : ''
+    const dutyMeta = [addr, duty.region].filter(Boolean).join(' · ')
     footerItems = [
-      { key: 'endpoint', label: '当班端点', value: endpoint || nodeName(duty) },
+      {
+        key: 'duty',
+        label: '当班节点',
+        mono: false,
+        value: nodeName(duty),
+        note: dutyMeta ? <span className="mono-meta">{dutyMeta}</span> : undefined,
+      },
       {
         key: 'probe',
         label: '服务探测',
@@ -881,7 +1269,7 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
       </div>
     } />
     <section className="scheduler-board">
-      <SchedulerMap current={state} snapshot={snapshot} stale={isStale} probeOk={probe?.ok} />
+      <SchedulerMetro current={state} snapshot={snapshot} stale={isStale} probeOk={probe?.ok} now={now} />
       {footerItems && <div className="scheduler-details"><MetricStrip items={footerItems} columns={3} /></div>}
     </section>
   </>
