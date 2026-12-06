@@ -89,6 +89,7 @@ class Rotator:
         self.intents: "queue.Queue" = queue.Queue(maxsize=self.MAX_INTENT_QUEUE_SIZE)
         self._pending: list = []          # 已出队的待处理意图
         self._probe_fails: dict = {}      # 账号 -> 连续服务探测失败次数
+        self._service_probes: dict[str, tuple[bool, float]] = {}
         self._observation_fails: dict[str, int] = {}  # 每账号连续实例观测失败次数
         self._last_obs: dict[str, InstanceObs] = {}
         self._arrears: set = set()        # 欠费账号（内存态，月重置清空）
@@ -799,6 +800,8 @@ class Rotator:
             self._observation_fails[name] = self._observation_fails.get(name, 0) + 1
         else:
             self._observation_fails[name] = 0
+            if observed.obs != OBS_RUNNING:
+                self._service_probes.pop(name, None)
         if observed.instance_name and not self.cfg.accounts[name].instance_name:
             self._instance_names[name] = observed.instance_name
         self._observed_at[name] = datetime.now(clock.APP_TZ).isoformat(timespec="seconds")
@@ -2241,13 +2244,17 @@ class Rotator:
         cfg = self.cfg.accounts[account]
         try:
             with socket.create_connection((cfg.eip, cfg.service_port), timeout=3):
-                return True
+                pass
         except OSError as exc:
             LOGGER.info(
                 "TCP 连接失败 account=%s endpoint=%s:%s error=%s: %s",
                 account, cfg.eip, cfg.service_port, type(exc).__name__, exc,
             )
-            return False
+            ok = False
+        else:
+            ok = True
+        self._service_probes[account] = (ok, time.time())
+        return ok
 
     _CRITICAL_NOTIFY_KINDS = frozenset({
         "全局熔断", "切换异常", "超限停机", "抢占恢复", "抢占预警",

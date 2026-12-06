@@ -26,8 +26,8 @@ export const OBS_STATUS_META: Record<string, BadgeMeta> = {
 }
 
 export const STRATEGY_LABELS: Record<string, string> = {
-  balanced: '均衡轮换 (balanced)',
-  priority: '优先级优先 (priority)',
+  balanced: '均衡轮换',
+  priority: '优先级优先',
 }
 
 export const TRANSITION_STEPS = [
@@ -38,16 +38,17 @@ export const TRANSITION_STEPS = [
   { key: 'T5', title: '标签收尾', desc: '更新 duty 当班标签' },
 ] as const
 
-export const CHART_COLORS = [
-  '#0284c7', // sky-600
-  '#10b981', // emerald-500
-  '#f59e0b', // amber-500
-  '#8b5cf6', // violet-500
-  '#ec4899', // pink-500
-  '#14b8a6', // teal-500
-  '#f97316', // orange-500
-  '#6366f1', // indigo-500
+const NODE_COLORS = [
+  'var(--chart-primary)',
+  'var(--chart-secondary)',
+  'var(--chart-tertiary)',
+  'var(--chart-quaternary)',
+  'var(--chart-quinary)',
 ]
+
+export function nodeColor(index: number): string {
+  return NODE_COLORS[index % NODE_COLORS.length]
+}
 
 export function getGlobalStateMeta(state: GlobalState): BadgeMeta {
   return GLOBAL_STATE_META[state] ?? { label: state || '未知状态', tone: 'slate' }

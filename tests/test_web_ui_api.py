@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cdt_switcher as m
 from cdt_switcher import app, billing as bq, clock
 from cdt_switcher.web.log_buffer import LogRingBuffer
+from cdt_switcher.web.queries import build_monthly_analytics, build_traffic_analytics
 from cdt_switcher.web.server import start_web_server
 from cdt_switcher.web.snapshot import StatusSnapshotStore, build_snapshot, collect_secrets
 from tests.mock_e2e import make_world, ticks
@@ -111,6 +112,109 @@ class SnapshotAndRedactionTests(unittest.TestCase):
         self.assertEqual(acc_a["region"], "cn-hongkong")
         self.assertEqual(acc_a["instance_id"], "i-a")
         self.assertTrue(acc_a["duty_on"])
+        self.assertIsNone(acc_a["service_probe"])
+        self.assertIsNone(acc_a["quota_grace_until"])
+
+    def test_status_projects_recent_tcp_checks_without_probing_again(self):
+        r, clients, _, _, _ = self._world()
+        checked = datetime(2026, 12, 1, 0, 0, 5, tzinfo=clock.APP_TZ)
+        r._last_obs["A"] = m.InstanceObs(exists=True, obs=m.OBS_RUNNING, duty_on=True)
+        r._last_obs["B"] = m.InstanceObs(exists=True, obs=m.OBS_STOPPED_SC)
+        exact_probe = type(r)._probe_service
+
+        with patch("cdt_switcher.rotator.socket.create_connection") as connect:
+            with patch("cdt_switcher.rotator.time.time", return_value=checked.timestamp()):
+                self.assertTrue(exact_probe(r, "A"))
+            connect.assert_called_once_with((r.cfg.accounts["A"].eip, 443), timeout=3)
+            snap = build_snapshot(r, generated_at=checked.isoformat())
+            self.assertEqual(snap["accounts"][0]["service_probe"], {
+                "ok": True, "checked_at": checked.isoformat(),
+            })
+            self.assertIsNone(snap["accounts"][1]["service_probe"])
+            self.assertEqual(connect.call_count, 1)
+
+            checked += timedelta(seconds=1)
+            connect.side_effect = OSError("test failure")
+            with patch("cdt_switcher.rotator.time.time", return_value=checked.timestamp()):
+                self.assertFalse(exact_probe(r, "A"))
+            snap = build_snapshot(r, generated_at=checked.isoformat())
+            self.assertEqual(snap["accounts"][0]["service_probe"], {
+                "ok": False, "checked_at": checked.isoformat(),
+            })
+            expired = checked + timedelta(seconds=snap["stale_after_sec"] + 1)
+            stale = build_snapshot(r, generated_at=expired.isoformat())
+            self.assertIsNone(stale["accounts"][0]["service_probe"])
+            self.assertEqual(connect.call_count, 2)
+
+        clients["A"].get_instance_obs = Mock(return_value=m.InstanceObs(
+            exists=True, obs=m.OBS_STOPPED_SC,
+        ))
+        r._last_obs["A"] = r._observe_one("A")
+        r._last_obs["A"] = m.InstanceObs(exists=True, obs=m.OBS_RUNNING)
+        restarted = build_snapshot(r, generated_at=checked.isoformat())
+        self.assertIsNone(restarted["accounts"][0]["service_probe"])
+
+    def test_status_projects_only_current_matching_quota_stop_deadlines(self):
+        r, _, _, j, _ = self._world(account_names=("A", "B", "C", "D", "E", "F", "G"))
+        ref = datetime(2026, 12, 1, 0, 0, 5, tzinfo=clock.APP_TZ)
+        deadline = ref - timedelta(seconds=2)
+        j.save({"quota_deadlines": {
+            "A": {"month": "2026-12", "instance_id": "i-a", "deadline": deadline.timestamp()},
+            "B": {"month": "2026-11", "instance_id": "i-b", "deadline": deadline.timestamp()},
+            "C": {"month": "2026-12", "instance_id": "i-other", "deadline": deadline.timestamp()},
+            "D": {"month": "2026-12", "instance_id": "i-d", "deadline": deadline.timestamp()},
+            "E": {"month": "2026-12", "instance_id": "i-e", "deadline": 10 ** 400},
+            "F": {"month": "2026-12", "instance_id": "i-f", "deadline": deadline.timestamp()},
+            "G": {"month": "2026-12", "instance_id": "i-g", "deadline": "invalid"},
+        }})
+        for key in r.cfg.accounts:
+            r._last_obs[key] = m.InstanceObs(exists=True, obs=m.OBS_RUNNING)
+        r._last_obs["D"] = m.InstanceObs(exists=True, obs=m.OBS_STOPPED_SC)
+        r._last_obs["F"] = m.InstanceObs(exists=False, obs=m.OBS_NOT_FOUND)
+        before = j.load()
+
+        snap = build_snapshot(r, generated_at=ref.isoformat())
+
+        self.assertEqual(snap["accounts"][0]["quota_grace_until"], deadline.isoformat())
+        for acc in snap["accounts"][1:]:
+            self.assertIsNone(acc["quota_grace_until"], acc["key"])
+        self.assertEqual(j.load(), before)
+
+    def test_analytics_gaps_use_raw_sampling_before_downsampling(self):
+        r, _, s, _, _ = self._world(seed_traffic=False)
+        start = datetime.now(clock.APP_TZ).replace(microsecond=0) - timedelta(hours=5)
+
+        def stamp(offset):
+            return (start + timedelta(minutes=offset)).isoformat()
+
+        def row(account, offset, value):
+            return stamp(offset), account, value
+
+        r.cfg.th.traffic_interval_min = 20
+        with patch.object(s, "query_traffic_series", return_value=[
+            row("A", 0, 1), row("A", 20, 3), row("A", 40, 10), row("A", 60, 1),
+            row("A", 140, 1), row("A", 160, 2), row("A", 180, 1),
+            row("B", 60, 3), row("B", 0, 1), row("B", 120, 2),
+        ]) as query:
+            analytics = build_traffic_analytics(s, r.cfg, max_points=3)
+
+        query.assert_called_once()
+        first, second = analytics["series"]
+        self.assertEqual([point["ts"] for point in first["points"]], [stamp(0), stamp(40), stamp(180)])
+        self.assertEqual(first["gaps"], [{"from": stamp(60), "to": stamp(140)}])
+        self.assertEqual(second["gaps"], [])
+
+    def test_monthly_analytics_distinguishes_missing_runtime_from_zero(self):
+        r, _, s, _, _ = self._world(seed_traffic=False)
+        s.set_runtime("A", 0)
+        result = build_monthly_analytics(s, r.cfg, months=3)
+        first, _, latest = result["months"]
+
+        self.assertTrue(result["data"][latest]["A"]["runtime_sampled"])
+        self.assertFalse(result["data"][latest]["B"]["runtime_sampled"])
+        self.assertFalse(result["data"][first]["A"]["runtime_sampled"])
+        self.assertEqual(result["data"][latest]["A"]["runtime_hours"], 0)
+        self.assertEqual(result["data"][latest]["B"]["runtime_hours"], 0)
 
     def test_enriched_transition_billing_products_and_summary(self):
         r, f, s, j, tg = self._world()

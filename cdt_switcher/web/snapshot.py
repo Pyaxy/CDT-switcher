@@ -126,9 +126,9 @@ def _format_epoch_or_iso(value: Any) -> str | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
-        if not math.isfinite(value) or value <= 0:
-            return None
         try:
+            if not math.isfinite(value) or value <= 0:
+                return None
             return datetime.fromtimestamp(float(value), tz=APP_TZ).isoformat(timespec="seconds")
         except (OSError, OverflowError, ValueError):
             return None
@@ -474,6 +474,9 @@ def build_snapshot(
     instance_names = dict(getattr(rotator, "_instance_names", {}) or {})
     arrears = set(getattr(rotator, "_arrears", ()) or ())
     target_backoff = dict(getattr(rotator, "_target_backoff", {}) or {})
+    service_probes = dict(getattr(rotator, "_service_probes", {}) or {})
+    read_quota_deadlines = getattr(rotator, "_quota_deadline_entries", None)
+    quota_deadlines = read_quota_deadlines(state_data) if callable(read_quota_deadlines) else {}
     now_epoch = time.time()
 
     current_month = ref_dt.strftime("%Y-%m")
@@ -524,6 +527,25 @@ def build_snapshot(
         eip_bound = bool(getattr(ob, "eip_bound", False)) if ob is not None else False
         duty_on = bool(getattr(ob, "duty_on", False)) if ob is not None else False
         obs_ts = _format_iso(observed_map.get(key))
+
+        service_probe = None
+        last_probe = service_probes.get(key)
+        if status == OBS_RUNNING and last_probe is not None:
+            ok, checked_epoch = last_probe
+            checked_at = _format_epoch_or_iso(checked_epoch)
+            checked_dt = _parse_dt(checked_at)
+            if checked_dt is not None and 0 <= (ref_dt - checked_dt).total_seconds() <= stale_after_sec:
+                service_probe = {"ok": ok, "checked_at": checked_at}
+
+        quota_grace_until = None
+        deadline = quota_deadlines.get(key)
+        if (
+            deadline is not None
+            and deadline.get("month") == current_month
+            and deadline.get("instance_id") == getattr(ac, "instance_id", None)
+            and status not in (OBS_STOPPED_SC, OBS_NOT_FOUND)
+        ):
+            quota_grace_until = _format_epoch_or_iso(deadline["deadline"])
 
         if status == OBS_STOPPED_KM:
             has_stopped_km = True
@@ -645,6 +667,8 @@ def build_snapshot(
             "lock_recycling": lock_recycling,
             "backoff_until": backoff_until_iso,
             "observed_at": obs_ts,
+            "service_probe": service_probe,
+            "quota_grace_until": quota_grace_until,
             "traffic_gb": traffic_gb,
             "traffic_updated_at": traffic_updated_at,
             "traffic_current_month": traffic_current_month,

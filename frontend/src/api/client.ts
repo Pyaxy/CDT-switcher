@@ -34,7 +34,7 @@ export class ApiError extends Error {
 type UnauthorizedHandler = () => void
 let unauthorizedHandler: UnauthorizedHandler | null = null
 
-export function setUnauthorizedHandler(fn: UnauthorizedHandler) {
+export function setUnauthorizedHandler(fn: UnauthorizedHandler | null) {
   unauthorizedHandler = fn
 }
 
@@ -133,8 +133,8 @@ export const api = {
     })
   },
 
-  getStatus() {
-    return request<StatusResponse>('/api/status')
+  getStatus(options?: { signal?: AbortSignal }) {
+    return request<StatusResponse>('/api/status', options)
   },
 
   getTrafficAnalytics(range: '7d' | '30d' | 'month') {

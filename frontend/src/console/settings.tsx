@@ -1,0 +1,113 @@
+import { useRef, useState } from 'react'
+import { ArrowRight, LogOut } from 'lucide-react'
+import { toast } from 'sonner'
+import { api } from '@/api/client'
+import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
+import { Button } from '@/components/ui/button'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import type { AuthMeResponse } from '@/types/api'
+import { STRATEGY_LABELS } from '@/utils/format'
+import { Empty, NodeMark, PageHeader, Panel, PanelHead, Pending, StatusBadge } from './shared'
+import { colorFor, messageOf, useRequest } from './state'
+
+const labels: Record<string, [string, string?]> = {
+  traffic_threshold_gb: ['月度流量保护阈值', 'GB'], tmax_hours: ['月度运行时长上限', 'h'],
+  auto_switch_on_service_down: ['服务中断自动切换'], quota_handover_grace_sec: ['额度交接宽限期', 's'],
+  observation_failure_threshold: ['连续观测失败阈值'], patrol_interval_sec: ['巡检间隔', 's'],
+  traffic_interval_min: ['流量采样间隔', 'min'], traffic_stale_sec: ['流量采样过期阈值', 's'],
+  start_timeout_sec: ['实例启动超时', 's'], probe_interval_sec: ['服务探测间隔', 's'],
+  probe_required_success: ['连续探测成功次数'], probe_timeout_sec: ['探测超时', 's'], stop_timeout_sec: ['停机确认超时', 's'],
+  nostock_backoff_sec: ['库存退避序列', 's'], traffic_retention_days: ['流量历史保留', '天'], event_retention_days: ['事件历史保留', '天'],
+  runtime_retention_months: ['运行记录保留', '个月'], enabled: ['启用'], guard_enabled: ['额度保护'],
+  threshold_usd: ['账单阈值', 'USD'], refresh_interval_min: ['刷新间隔', 'min'], stale_sec: ['过期阈值', 's'],
+  provider: ['数据来源'], base_url: ['服务地址'], api_key_configured: ['API 凭据'], interval_sec: ['采样间隔', 's'],
+  max_rate_mbps: ['线路速率上限', 'Mbps'], counter_timezone: ['计量时区'],
+}
+
+function valueText(value: unknown): string {
+  if (value == null || value === '') return '—'
+  if (typeof value === 'boolean') return value ? '已启用' : '未启用'
+  if (Array.isArray(value)) return value.join(' / ') || '—'
+  if (typeof value === 'object') return JSON.stringify(value)
+  return String(value)
+}
+
+function Facts({ fields, scope, overrides }: { fields: Record<string, unknown>; scope?: string; overrides?: Record<string, string> }) {
+  return <dl className="config-facts">{Object.entries(fields).map(([key, value]) => {
+    const [name, unit] = labels[key] || [key]
+    const override = overrides?.[scope + '.' + key]
+    return <div key={key}><dt>{name}{override && <small title="由环境变量覆盖">{override}</small>}</dt><dd>{valueText(value)}{value != null && unit ? ' ' + unit : ''}</dd></div>
+  })}</dl>
+}
+
+export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResponse; order: string[]; onAuth: () => Promise<void>; onTelegram: () => void }) {
+  const config = useRequest('config', () => api.getConfig())
+  const [confirm, setConfirm] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const trigger = useRef<HTMLButtonElement>(null)
+
+  async function logout(all = false) {
+    if (busy || !auth.auth_required) return
+    setBusy(true)
+    try {
+      const result = await api.logout(all)
+      if (!result.ok) throw new Error(result.error || result.message || '注销失败')
+      setConfirm(false)
+      toast.success(all ? '已注销所有设备' : '已退出登录')
+      await onAuth()
+    } catch (error) { toast.error(messageOf(error)) }
+    finally { setBusy(false) }
+  }
+
+  const data = config.data
+  const rawAccounts = data?.accounts
+  const accounts = Array.isArray(rawAccounts) ? rawAccounts : Object.entries(rawAccounts || {}).map(([key, value]) => ({ key, ...value } as Record<string, unknown>))
+  const strategy = String(data?.scheduling?.strategy || '')
+  return <>
+    <PageHeader title="系统" />
+    <div className="view-stack">
+      <Panel><PanelHead title="运行环境" />
+        <div className="system-facts">
+          <div><span>服务版本</span><strong>{auth.version || '—'}</strong></div>
+          <div><span>管理权限</span><StatusBadge tone={auth.read_only ? 'amber' : 'emerald'}>{auth.read_only ? '只读' : '可操作'}</StatusBadge></div>
+          <div><span>进程托管</span><strong>{auth.managed_by_systemd ? 'systemd' : '独立运行'}</strong></div>
+          <div><span>访问认证</span><strong>{auth.auth_required ? '密码认证' : '未启用密码认证'}</strong></div>
+        </div>
+      </Panel>
+      {auth.auth_required && <Panel><PanelHead title="登录会话" /><div className="settings-session">
+        <Button variant="outline" disabled={busy} onClick={() => logout()}><LogOut size={15} />退出当前设备</Button>
+        <Button ref={trigger} variant="destructive" disabled={busy} onClick={() => setConfirm(true)}>注销所有设备</Button>
+      </div></Panel>}
+      <div className="system-section-heading">
+        <h2>生效配置</h2>
+        {auth.telegram_enabled && <Button variant="ghost" size="sm" onClick={onTelegram}>Telegram 发件箱 <ArrowRight size={15} /></Button>}
+      </div>
+      {config.error ? <Panel><Empty text={config.error} retry={config.reload} /></Panel> : !data ? <Panel><Pending /></Panel> : <>
+        <Panel><PanelHead title="调度策略与运行阈值"><StatusBadge dot={false}>{STRATEGY_LABELS[strategy] || strategy || '策略未知'}</StatusBadge></PanelHead>
+          <Facts fields={data.thresholds || {}} scope="thresholds" overrides={data.env_overrides} />
+        </Panel>
+        {accounts.length > 0 && <Panel><PanelHead title="节点配置" />
+          <Table><TableHeader><TableRow>{['节点', '实例', '区域', '弹性公网 IP', '优先级'].map(name => <TableHead key={name}>{name}</TableHead>)}</TableRow></TableHeader>
+            <TableBody>{accounts.map((node, index) => {
+              const key = String(node.key ?? index)
+              return <TableRow key={key}><TableCell><NodeMark color={colorFor(key, order)}>{String(node.instance_name || node.name || key)}</NodeMark></TableCell>
+                <TableCell>{valueText(node.instance_id)}</TableCell><TableCell>{valueText(node.region_id || node.region)}</TableCell>
+                <TableCell>{valueText(node.eip)}</TableCell><TableCell>{valueText(node.priority)}</TableCell></TableRow>
+            })}</TableBody>
+          </Table>
+        </Panel>}
+        <div className="settings-integrations">
+          <Panel><PanelHead title="账单采集" /><Facts fields={data.billing || { enabled: auth.billing_enabled }} scope="billing" overrides={data.env_overrides} /></Panel>
+          <Panel><PanelHead title="实时流量" /><Facts fields={data.realtime_traffic || { enabled: auth.realtime_traffic_enabled }} scope="realtime_traffic" overrides={data.env_overrides} /></Panel>
+          <Panel><PanelHead title="Telegram 通知" /><Facts fields={data.telegram || { enabled: auth.telegram_enabled }} scope="telegram" overrides={data.env_overrides} /></Panel>
+        </div>
+      </>}
+    </div>
+    <AlertDialog open={confirm} onOpenChange={open => { if (!busy) setConfirm(open) }}>
+      <AlertDialogContent onCloseAutoFocus={event => { event.preventDefault(); trigger.current?.focus() }}>
+        <AlertDialogHeader><AlertDialogTitle>注销所有设备</AlertDialogTitle><AlertDialogDescription>包括当前设备在内，所有会话均需重新登录。</AlertDialogDescription></AlertDialogHeader>
+        <AlertDialogFooter><AlertDialogCancel disabled={busy}>取消</AlertDialogCancel><Button variant="destructive" disabled={busy} onClick={() => logout(true)}>{busy ? '正在注销…' : '确认注销'}</Button></AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  </>
+}

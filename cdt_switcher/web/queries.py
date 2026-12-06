@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from ..clock import APP_TZ
-from .snapshot import _format_epoch_or_iso, _format_iso, _scrub_text
+from .snapshot import _format_epoch_or_iso, _format_iso, _parse_dt, _scrub_text
 
 VALID_TRAFFIC_RANGES = frozenset({"7d", "30d", "month"})
 DEFAULT_MAX_SERIES_POINTS = 240
@@ -45,6 +45,32 @@ def _downsample_points(
         sampled.append(best)
     sampled.append(last)
     return sampled
+
+
+def _traffic_gaps(
+    points: list[dict[str, Any]],
+    sampled: list[dict[str, Any]],
+    max_interval: timedelta,
+) -> list[dict[str, str]]:
+    """Return a real missing interval per affected plotted segment."""
+    kept = iter(sampled)
+    next_kept = next(kept, None)
+    gaps: list[dict[str, str]] = []
+    previous_stamp = ""
+    previous_time = None
+    has_gap = False
+    for point in points:
+        stamp = point["ts"]
+        current_time = _parse_dt(stamp)
+        if current_time is not None:
+            if previous_time is not None and not has_gap and current_time - previous_time > max_interval:
+                gaps.append({"from": previous_stamp, "to": stamp})
+                has_gap = True
+            previous_stamp, previous_time = stamp, current_time
+        if point is next_kept:
+            next_kept = next(kept, None)
+            has_gap = False
+    return gaps
 
 
 def build_traffic_analytics(
@@ -84,14 +110,18 @@ def build_traffic_analytics(
             "gb": round(val, 4),
         })
 
-    series = [
-        {
+    max_interval = timedelta(minutes=3 * cfg.th.traffic_interval_min)
+    series = []
+    for acc, ac in cfg.accounts.items():
+        points = grouped[acc]
+        points.sort(key=lambda point: point["ts"])
+        sampled = _downsample_points(points, max_points=max_points)
+        series.append({
             "account": acc,
             "name": _account_display_name(acc, ac),
-            "points": _downsample_points(grouped.get(acc, []), max_points=max_points),
-        }
-        for acc, ac in cfg.accounts.items()
-    ]
+            "points": sampled,
+            "gaps": _traffic_gaps(points, sampled, max_interval),
+        })
     return {
         "range": key_norm,
         "threshold_gb": float(cfg.th.traffic_threshold_gb),
@@ -141,8 +171,8 @@ def build_monthly_analytics(
         m_bl = bills.get(month) or {}
         month_entry: dict[str, dict[str, Any]] = {}
         for acc in cfg.accounts:
-            sec = _to_finite_float(m_rt.get(acc, 0)) or 0.0
-            runtime_hours = round(sec / 3600.0, 2)
+            sec = _to_finite_float(m_rt.get(acc))
+            runtime_hours = round((sec or 0.0) / 3600.0, 2)
 
             peak_val = _to_finite_float(m_pk.get(acc))
             peak_gb = round(peak_val, 2) if peak_val is not None else None
@@ -161,6 +191,7 @@ def build_monthly_analytics(
 
             month_entry[acc] = {
                 "runtime_hours": runtime_hours,
+                "runtime_sampled": sec is not None,
                 "peak_traffic_gb": peak_gb,
                 "billing_usd": billing_usd,
             }

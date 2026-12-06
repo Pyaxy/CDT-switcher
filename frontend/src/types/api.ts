@@ -19,7 +19,7 @@ export type ObsStatus =
 
 export type TransitionStep = 'T1' | 'T2' | 'T3' | 'T4' | 'T5' | string
 
-export type NavTab = 'overview' | 'nodes' | 'analytics' | 'activity' | 'settings'
+export type NavTab = 'overview' | 'state' | 'nodes' | 'analytics' | 'activity' | 'settings'
 
 export interface AuthMeResponse {
   authenticated: boolean
@@ -100,6 +100,8 @@ export interface AccountStatus {
   name: string
   status: ObsStatus
   observed_at: string | null
+  service_probe?: { ok: boolean; checked_at: string } | null
+  quota_grace_until?: string | null
   region?: string | null
   instance_id?: string | null
   eip?: string | null
@@ -151,6 +153,7 @@ export interface TrafficSeries {
   account: string
   name: string
   points: TrafficPoint[]
+  gaps?: Array<{ from: string; to: string }>
 }
 
 export interface TrafficAnalyticsResponse {
@@ -161,6 +164,7 @@ export interface TrafficAnalyticsResponse {
 
 export interface MonthlyMetricEntry {
   runtime_hours: number
+  runtime_sampled?: boolean
   peak_traffic_gb: number | null
   billing_usd: number | null
 }

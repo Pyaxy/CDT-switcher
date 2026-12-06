@@ -130,7 +130,7 @@ python -m cdt_switcher.web hash-password
 - `cdt_switcher/rotator.py`：节点选择、切换状态机、保护逻辑和报告。
 - `cdt_switcher/app.py`：进程锁、调度器、HTTP 服务与启动退出。
 - `cdt_switcher/web/`：Web 管理台后端，包含 `auth.py`（单密码鉴权、SQLite 会话与限流）、`snapshot.py`（脱敏状态快照）、`queries.py`（趋势/事件/发件箱查询）、`log_buffer.py`（内存脱敏日志缓冲）、`server.py`（HTTP/API 服务）、`__main__.py`（密码哈希 CLI）及预构建单文件页面 `management.html`。
-- `frontend/`：Web 管理台前端源码（Vue 3 + TypeScript + Vite + Tailwind CSS + `vite-plugin-singlefile`），构建产物直接输出到 `cdt_switcher/web/management.html`（生产部署无需安装 Node.js）。
+- `frontend/`：Web 管理台前端源码（React + TypeScript + Vite + Tailwind CSS 4 + shadcn/ui），构建产物直接输出到 `cdt_switcher/web/management.html`（生产部署无需安装 Node.js）。
 - `pyproject.toml`、`requirements.txt`、`cdt-switcher.service`：包元数据、依赖清单与 systemd 服务定义。
 
 部署时保留完整仓库；从早期根目录 `cdt_switcher.py` 启动方式升级时，需按[部署指南](docs/deploy.md#7-更新代码与配置)重新安装 `cdt-switcher.service` 并执行 `systemctl daemon-reload`。

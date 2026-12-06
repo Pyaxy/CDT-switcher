@@ -1,0 +1,241 @@
+.usage-stack {
+  display: grid;
+  min-width: 0;
+  gap: 26px;
+}
+
+.panel.usage-panel {
+  --usage-plot-height: clamp(244px, 30.5vh, 335px);
+  min-width: 0;
+  box-shadow: none;
+}
+
+.usage-chart-stage > .empty {
+  min-height: calc(var(--usage-plot-height) + 65px);
+}
+
+.usage-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 20px;
+  padding: 17px 22px 0;
+}
+
+.usage-panel-head h2, .usage-history h2 {
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -.025em;
+}
+
+.usage-filters {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 7px;
+}
+
+.usage-node-choice[data-slot="button"] { width: min(188px, 100%); }
+
+.usage-chart-stage { position: relative; min-width: 0; }
+.usage-readout { display: flex; align-items: center; min-height: 40px; }
+.usage-switch-progress {
+  position: absolute;
+  top: 15px;
+  right: 24px;
+  color: var(--muted-foreground);
+  font-size: 11px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 2px 6px;
+  pointer-events: none;
+}
+.usage-load-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 16px;
+  border-top: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.usage-filters .segments-root {
+  flex: none;
+}
+
+.usage-visual {
+  padding: 12px 15px 12px 11px;
+  min-width: 0;
+}
+
+.usage-reading {
+  margin-inline: 11px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 16px;
+  row-gap: 2px;
+}
+
+.usage-value {
+  font-size: clamp(27px, 3vw, 36px);
+  font-weight: 655;
+  line-height: 1.1;
+  letter-spacing: -.05em;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-value span {
+  font-size: 13px;
+  font-weight: 550;
+  letter-spacing: 0;
+}
+
+.usage-reading time {
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-plot[data-slot="chart"] {
+  width: 100%;
+  min-width: 0;
+  height: var(--usage-plot-height, 260px);
+  aspect-ratio: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-plot .chart-annotation {
+  fill: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 550;
+  paint-order: stroke;
+  stroke: var(--card);
+  stroke-linejoin: round;
+  stroke-width: 4px;
+}
+
+.usage-plot .chart-tip {
+  display: grid;
+  gap: 5px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 4px 16px rgb(0 0 0 / .12);
+  font-size: 12px;
+}
+
+.usage-plot .chart-tip > strong { color: var(--muted-foreground); }
+.usage-plot .chart-tip > div {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 22px minmax(52px, 1fr) auto;
+  gap: 6px;
+}
+.usage-plot .chart-tip > div b {
+  margin-left: 5px;
+  white-space: nowrap;
+}
+
+.usage-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 17px;
+  margin-inline: 11px;
+  list-style: none;
+}
+
+.usage-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.usage-legend li span {
+  color: var(--muted-foreground);
+  overflow-wrap: anywhere;
+}
+
+.usage-legend strong {
+  font-weight: 600;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-history {
+  display: grid;
+  min-width: 0;
+  gap: 12px;
+}
+
+.usage-history-table {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.usage-months {
+  table-layout: fixed;
+}
+
+.usage-months th:first-child {
+  width: 31%;
+}
+
+.usage-month-node {
+  padding: 10px 17px;
+  font-weight: 550;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.usage-months td {
+  padding-block: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: normal;
+}
+
+.usage-month-hours, .usage-month-bill {
+  display: block;
+}
+
+.usage-month-bill {
+  color: var(--muted-foreground);
+  font-size: 11px;
+  margin-top: 3px;
+}
+
+@media (max-width: 560px) {
+  .usage-stack { gap: 24px; }
+  .panel.usage-panel { --usage-plot-height: 230px; }
+  .usage-panel-head {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 13px 12px 0;
+  }
+  .usage-filters { width: 100%; }
+  .usage-node-choice[data-slot="button"] { flex: 1; width: auto; }
+  .usage-readout { min-height: 34px; }
+  .usage-switch-progress { top: auto; right: 13px; bottom: 37px; }
+  .usage-visual { padding: 11px 0 8px; }
+  .usage-reading, .usage-legend { margin-inline: 12px; }
+  .usage-reading time { font-size: 11px; }
+  .usage-legend { gap: 5px 11px; }
+  .usage-month-node, .usage-months th, .usage-months td { padding-inline: 8px; }
+}
+
+.usage-back[data-slot="button"] { margin: -8px 0 8px -9px; color: var(--muted-foreground); }
+.usage-month-hours { font-weight: 600; }
+.usage-measure { min-width: 0; }
+.usage-plot .end-readings text { fill: var(--foreground); font-size: 11px; }
+.usage-plot .end-name { fill: var(--muted-foreground); }
+.usage-plot .end-value { font-weight: 650; }

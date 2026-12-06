@@ -1,0 +1,294 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
+import { ArrowRight, Eye, EyeOff, Monitor, Moon, RefreshCw, Settings2, SquareTerminal, Sun } from 'lucide-react'
+import { toast } from 'sonner'
+import { api, ApiError } from '@/api/client'
+import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
+import { Button } from '@/components/ui/button'
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import { Toaster } from '@/components/ui/sonner'
+import type { AuthMeResponse, NavTab } from '@/types/api'
+import { formatDateTime } from '@/utils/format'
+import { ActivityView, TelegramView } from './activity'
+import { Analytics } from './charts'
+import { ChoiceMenu } from './choice-menu'
+import { Nodes, NodeSheet } from './nodes'
+import { Overview, type OperationRequest } from './overview'
+import { Settings } from './settings'
+import { SchedulerStatus } from './scheduler-status'
+import { useLastPresent, useMotionInput, useSelectionMarker } from './motion'
+import { Brand, Empty, Notice, Pending } from './shared'
+import { messageOf, nextCandidates, nodeName, restoreFocus, useSession, useSnapshot, useTheme } from './state'
+
+type ConsoleScreen = NavTab | 'telegram'
+
+const navigation = [
+  { id: 'overview', label: '总览' },
+  { id: 'state', label: '状态' },
+  { id: 'nodes', label: '节点' },
+  { id: 'activity', label: '活动' },
+] as const
+
+const themes = [
+  { value: 'light', label: '浅色', icon: <Sun size={16} aria-hidden="true" /> },
+  { value: 'dark', label: '深色', icon: <Moon size={16} aria-hidden="true" /> },
+  { value: 'system', label: '跟随系统', icon: <Monitor size={16} aria-hidden="true" /> },
+] as const
+
+function Login({ checkAuth, theme }: { checkAuth: () => Promise<void>; theme: ReactNode }) {
+  const [password, setPassword] = useState('')
+  const [visible, setVisible] = useState(false)
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  const [deadline, setDeadline] = useState(0)
+  const [now, setNow] = useState(Date.now)
+  const seconds = Math.max(0, Math.ceil((deadline - now) / 1000))
+
+  useEffect(() => {
+    if (!seconds) return
+    const timer = window.setTimeout(() => setNow(Date.now()), 350)
+    return () => window.clearTimeout(timer)
+  }, [now, seconds])
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!password || pending || seconds) return
+    setPending(true)
+    setError('')
+    try {
+      const result = await api.login(password)
+      if (!result.ok) throw new ApiError(result.message || result.error || '登录失败', 400, { retryAfterSec: result.retry_after_sec })
+      await checkAuth()
+    } catch (error) {
+      setError(messageOf(error))
+      if (error instanceof ApiError && error.retryAfterSec) {
+        const time = Date.now()
+        setNow(time)
+        setDeadline(time + error.retryAfterSec * 1000)
+      }
+    } finally { setPending(false) }
+  }
+
+  return <div className="login-page">
+    <header className="login-header"><Brand />{theme}</header>
+    <main className="login-main">
+      <section className="login-card">
+        <div className="login-title"><h1>登录</h1></div>
+        <form onSubmit={submit}>
+          <div className="login-field"><Label htmlFor="management-password">管理密码</Label>
+            <div className="login-input"><Input id="management-password" autoComplete="current-password" autoFocus
+              type={visible ? 'text' : 'password'} value={password} onChange={event => setPassword(event.target.value)} disabled={pending} />
+              <Button variant="ghost" size="icon-sm" aria-label={visible ? '隐藏密码' : '显示密码'} type="button" onClick={() => setVisible(!visible)}>
+                {visible ? <EyeOff size={16} /> : <Eye size={16} />}
+              </Button>
+            </div>
+          </div>
+          {error && <Notice tone="rose">{error}</Notice>}
+          <Button className="login-submit" size="lg" type="submit" disabled={pending || seconds > 0 || !password}>
+            {seconds ? seconds + ' 秒后重试' : pending ? '正在验证…' : '登录'}
+          </Button>
+        </form>
+      </section>
+    </main>
+  </div>
+}
+
+function currentRoute() {
+  const [id, query] = window.location.hash.slice(1).split('?')
+  const screens: ConsoleScreen[] = ['overview', 'state', 'nodes', 'activity', 'analytics', 'settings', 'telegram']
+  const screen = screens.find(item => item === id) ?? 'overview'
+  return { screen, account: screen === 'analytics' ? new URLSearchParams(query).get('node') ?? undefined : undefined, animate: false }
+}
+
+function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stale, error, refresh, refreshing }: {
+  auth: AuthMeResponse; children: ReactNode; active: ConsoleScreen; navigate: (tab: ConsoleScreen) => void; themeNode: ReactNode;
+  snapshotTime?: string | null; stale: boolean; error: string; refresh: () => void; refreshing: boolean
+}) {
+  const { track, marker } = useSelectionMarker<HTMLElement>(active)
+  return <div className="console-layout">
+    <a className="skip-link" href="#main-content" onClick={event => {
+      event.preventDefault()
+      document.getElementById('main-content')?.focus()
+    }}>跳至主内容</a>
+    <header className="console-top">
+      <div className="console-top-inner">
+        <a className="brand-home" href="#overview" aria-label="CDT-switcher 总览" onClick={event => { event.preventDefault(); navigate('overview') }}><Brand /></a>
+        <nav ref={track} aria-label="主导航" className="console-nav"><span ref={marker} className="selection-marker" aria-hidden="true" />{navigation.map(entry => <a key={entry.id}
+          href={'#' + entry.id} aria-current={active === entry.id ? 'page' : undefined}
+          onClick={event => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+            event.preventDefault()
+            navigate(entry.id)
+          }}>{entry.label}</a>)}</nav>
+        <div className="console-tools">
+          <Button variant="ghost" size="icon" onClick={refresh} aria-label="刷新状态快照" aria-busy={refreshing || undefined}
+            title={snapshotTime ? '快照更新于 ' + formatDateTime(snapshotTime) : '刷新状态快照'}><RefreshCw className="snapshot-refresh-icon" size={16} /></Button>
+          {themeNode}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" aria-label="系统菜单" title="系统菜单"><Settings2 size={17} /></Button></DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => navigate('settings')}><Settings2 size={16} />系统</DropdownMenuItem>
+              {auth.telegram_enabled && <DropdownMenuItem onSelect={() => navigate('telegram')}><SquareTerminal size={16} />Telegram 发件箱</DropdownMenuItem>}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </div>
+    </header>
+    <main className="page-frame console-page" data-view={active} id="main-content" tabIndex={-1}>
+      {(stale || (error && snapshotTime) || auth.read_only) && <Notice tone="amber">
+        {[stale ? '状态快照已过期' : error && snapshotTime ? '状态快照暂时无法更新' : '', auth.read_only ? '只读模式' : ''].filter(Boolean).join(' · ')}
+      </Notice>}
+      {children}
+    </main>
+  </div>
+}
+
+const actionText = {
+  switch: { title: '确认节点轮换', description: '接替节点通过 TCP 探测后，才会停止原节点。', button: '确认轮换' },
+  resume: { title: '恢复自动调度', description: '解除保护停机，尝试启动符合资格的节点并恢复转发。', button: '确认恢复' },
+  breaker: { title: '全局保护停机', description: '所有受管实例将进入节省停机，转发服务会中断。', button: '立即全局熔断' },
+}
+
+function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; checkAuth: () => Promise<void>; themeNode: ReactNode }) {
+  const [route, setRoute] = useState(currentRoute)
+  const active = route.screen === 'telegram' && !auth.telegram_enabled ? 'activity' : route.screen
+  const { snapshot, error, stale, now, refresh, refreshing } = useSnapshot(active === 'state')
+  const [nodeKey, setNodeKey] = useState<string>()
+  const [operation, setOperation] = useState<OperationRequest>()
+  const [token, setToken] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [settling, setSettling] = useState(false)
+  const settleTimer = useRef<number | undefined>(undefined)
+  const detailAnchor = useRef<HTMLElement | null>(null)
+  const actionAnchor = useRef<HTMLElement | null>(null)
+  const previousOrder = useRef<string[]>([])
+  useEffect(() => {
+    const sync = () => { setRoute(currentRoute()); setNodeKey(undefined) }
+    window.addEventListener('popstate', sync)
+    window.addEventListener('hashchange', sync)
+    return () => {
+      window.removeEventListener('popstate', sync)
+      window.removeEventListener('hashchange', sync)
+      window.clearTimeout(settleTimer.current)
+    }
+  }, [])
+
+  const keys = snapshot?.accounts.map(node => node.key).join('\0') ?? ''
+  const order = useMemo(() => {
+    const incoming = keys ? keys.split('\0') : []
+    if (!previousOrder.current.length) previousOrder.current = incoming
+    else previousOrder.current = [...previousOrder.current, ...incoming.filter(key => !previousOrder.current.includes(key))]
+    return previousOrder.current
+  }, [keys])
+  const node = snapshot?.accounts.find(account => account.key === nodeKey)
+  const duty = snapshot?.accounts.find(item => item.key === snapshot.duty)
+  const moving = snapshot?.state === 'TRANSITION' || Boolean(snapshot?.transition?.step)
+  const locked = Boolean(auth.read_only || stale || error || !snapshot || moving || busy || settling)
+  const candidate = snapshot && nextCandidates(snapshot)[0]
+  const target = operation?.target ? snapshot?.accounts.find(account => account.key === operation.target) : candidate
+  const display = useLastPresent(operation ? { request: operation, target, duty, token } : undefined)
+  const confirm = display && actionText[display.request.kind]
+  const cannotSubmit = !operation || locked || (operation?.kind === 'breaker' && token !== 'CONFIRM') ||
+    (operation?.kind === 'switch' && (!target || target.eligibility_reasons.length > 0 || snapshot?.state === 'BREAKER'))
+
+  function navigate(screen: ConsoleScreen, account?: string) {
+    if (screen !== route.screen || account !== route.account) {
+      setRoute({ screen, account, animate: document.documentElement.dataset.input === 'pointer' })
+      setNodeKey(undefined)
+      const hash = '#' + screen + (account ? '?' + new URLSearchParams({ node: account }) : '')
+      window.history.pushState(null, '', hash)
+      window.scrollTo(0, 0)
+      restoreFocus(document.getElementById('main-content'))
+    }
+  }
+  function openNode(key: string, anchor?: HTMLElement) {
+    detailAnchor.current = anchor ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+    setNodeKey(key)
+  }
+  function openOperation(request: OperationRequest) {
+    if (locked) return
+    const element = document.activeElement
+    actionAnchor.current = element instanceof HTMLElement && element.getAttribute('role') !== 'menuitem' ? element :
+      document.querySelector<HTMLButtonElement>('.page-actions [aria-haspopup="menu"]')
+    setToken('')
+    setOperation(request)
+  }
+
+  async function runOperation() {
+    if (!operation || cannotSubmit) return
+    setBusy(true)
+    try {
+      const result = operation.kind === 'switch' ? await api.actionSwitch(operation.target)
+        : operation.kind === 'resume' ? await api.actionResume() : await api.actionBreaker()
+      if (!result.ok) throw new Error(result.error || result.message || '操作失败')
+      setOperation(undefined)
+      setSettling(true)
+      window.clearTimeout(settleTimer.current)
+      settleTimer.current = window.setTimeout(() => setSettling(false), 2500)
+      refresh(true)
+      toast.success(operation.kind === 'switch' ? '轮换请求已提交' : operation.kind === 'resume' ? '恢复请求已提交' : '保护停机请求已提交')
+    } catch (error) { toast.error(messageOf(error)) }
+    finally { setBusy(false) }
+  }
+
+  function confirmOnEnter(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'Enter' && !cannotSubmit) void runOperation()
+  }
+
+  return <Shell auth={auth} active={active} navigate={navigate} themeNode={themeNode} snapshotTime={snapshot?.generated_at}
+    stale={stale} error={error} refresh={() => refresh(false, true)} refreshing={refreshing}>
+    <div key={active} className="console-view" data-route-enter={route.animate || undefined}>{active === 'analytics' ? <Analytics key={route.account ?? 'usage-default'} order={order} billing={auth.billing_enabled}
+        snapshot={snapshot} initialAccount={route.account} locked={locked} onRefresh={() => refresh(true)} onBack={route.account ? () => navigate('nodes') : () => navigate('overview')} backLabel={route.account ? '节点' : '总览'} />
+      : active === 'state' ? <SchedulerStatus snapshot={snapshot} stale={stale} now={now} error={error} retry={() => refresh()} />
+      : active === 'activity' ? <ActivityView />
+      : active === 'settings' ? <Settings auth={auth} order={order} onAuth={checkAuth} onTelegram={() => navigate('telegram')} />
+      : active === 'telegram' ? <TelegramView />
+      : !snapshot ? error ? <Empty text={error} retry={() => refresh()} /> : <Pending text="正在获取调度状态…" />
+      : active === 'overview' ? <Overview snapshot={snapshot} locked={locked} stale={stale || Boolean(error)} now={now}
+        onAction={openOperation} onNode={openNode} onStatus={() => navigate('state')} onNodes={() => navigate('nodes')} onUsage={() => navigate('analytics')} onActivity={() => navigate('activity')} />
+      : <Nodes snapshot={snapshot} stale={stale || Boolean(error)} onDetail={openNode} />}</div>
+    <NodeSheet node={node} current={node?.key === snapshot?.duty && !stale && !error} auth={auth} locked={locked}
+      breaker={snapshot?.state === 'BREAKER'} stale={stale || Boolean(error)} maxAge={snapshot?.stale_after_sec || 180}
+      now={now} refresh={() => refresh(true)} onSwitch={target => openOperation({ kind: 'switch', target })}
+      onUsage={account => navigate('analytics', account)} onClose={() => setNodeKey(undefined)} focusBack={() => restoreFocus(detailAnchor.current)} />
+    <AlertDialog open={Boolean(operation)} onOpenChange={open => { if (!open && !busy) setOperation(undefined) }}>
+      <AlertDialogContent className="operation-dialog" onCloseAutoFocus={event => { event.preventDefault(); restoreFocus(actionAnchor.current) }}>
+        {display && confirm && <>
+          <AlertDialogHeader className="operation-heading">
+            <AlertDialogTitle>{display.request.target ? '切换到目标节点' : confirm.title}</AlertDialogTitle>
+          </AlertDialogHeader>
+          {display.request.kind === 'switch' && display.target &&
+            <dl className="confirm-route">
+              <div><dt>原节点</dt><dd>{nodeName(display.duty, '暂无当班')}</dd></div>
+              <ArrowRight size={17} aria-hidden="true" />
+              <div><dt>{display.request.target ? '接替节点' : '预计接替'}</dt><dd>{nodeName(display.target)}</dd></div>
+            </dl>}
+          <AlertDialogDescription className="operation-description">
+            {display.request.kind === 'switch' && !display.duty ? '调度器将启动符合接管条件的节点并探测 TCP 端口。' : confirm.description}
+          </AlertDialogDescription>
+          {display.request.kind === 'breaker' && <div className="confirm-field"><Label htmlFor="breaker-token">输入 CONFIRM 确认操作</Label><Input id="breaker-token" autoComplete="off" value={display.token}
+            onChange={event => setToken(event.target.value)} onKeyDown={confirmOnEnter} /></div>}
+          <AlertDialogFooter className="operation-actions"><AlertDialogCancel variant="ghost" disabled={busy}>取消</AlertDialogCancel>
+            <Button className={display.request.kind === 'breaker' ? 'danger-solid' : ''} disabled={cannotSubmit} onClick={runOperation}>{busy ? '提交中…' : confirm.button}</Button>
+          </AlertDialogFooter>
+        </>}
+      </AlertDialogContent>
+    </AlertDialog>
+  </Shell>
+}
+
+export function App() {
+  useMotionInput()
+  const session = useSession()
+  const { theme, setTheme } = useTheme()
+  const themeNode = <ChoiceMenu label="切换外观" value={theme} onChange={setTheme} choices={themes} align="end" iconOnly />
+  return <>
+    {session.checking ? <div className="boot-screen"><Brand /><Pending text="正在连接管理服务…" /></div>
+      : session.authError ? <div className="boot-screen"><Brand /><Empty text={session.authError} retry={session.checkAuth} /></div>
+      : !session.ready || !session.auth ? <Login checkAuth={session.checkAuth} theme={themeNode} />
+        : <Workspace auth={session.auth} checkAuth={session.checkAuth} themeNode={themeNode} />}
+    <Toaster theme={theme} position="bottom-right" />
+  </>
+}
