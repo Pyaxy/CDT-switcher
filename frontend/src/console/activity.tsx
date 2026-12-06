@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowDownToLine, ChevronLeft, ChevronRight, Clipboard, RefreshCw, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/api/client'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -167,12 +166,13 @@ function Logs() {
     <div className="table-tools">
       <SearchInput label="搜索日志" value={search} onChange={setSearch} />
       <div className="toolbar">
+        <span className="log-live-indicator"><i aria-hidden="true" />每 3s 同步</span>
         <ChoiceMenu label="日志级别" value={level} onChange={setLevel}
           choices={['ALL', 'INFO', 'WARNING', 'ERROR'].map(item => ({ value: item, label: item === 'ALL' ? '全部级别' : item }))} />
         <label className="inline-check"><input type="checkbox" checked={follow} onChange={event => setFollow(event.target.checked)} />自动滚动</label>
-        <Button size="icon" variant="outline" className="action-secondary" aria-label="刷新日志" onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} /></Button>
-        <Button size="icon" variant="outline" className="action-secondary" aria-label="复制日志" disabled={!logs.length} onClick={() => copy(plainText())}><Clipboard size={14} /></Button>
-        <Button size="icon" variant="outline" className="action-secondary" aria-label="下载日志" disabled={!logs.length} onClick={download}><ArrowDownToLine size={14} /></Button>
+        <Button size="icon" variant="outline" className="action-secondary" aria-label="刷新日志" title="刷新日志" onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} /></Button>
+        <Button size="icon" variant="outline" className="action-secondary" aria-label="复制日志" title="复制日志" disabled={!logs.length} onClick={() => copy(plainText())}><Clipboard size={14} /></Button>
+        <Button size="icon" variant="outline" className="action-secondary" aria-label="下载日志" title="下载日志" disabled={!logs.length} onClick={download}><ArrowDownToLine size={14} /></Button>
       </div>
     </div>
     {reset && <Notice tone="amber">检测到服务重启，日志游标已重置。</Notice>}
@@ -182,7 +182,7 @@ function Logs() {
         {logs.map(log => {
           const shortLevel = log.level === 'WARNING' ? 'WARN' : log.level === 'ERROR' ? 'ERR' : log.level
           return <div key={log.seq} className="log-row">
-            <EventTime iso={log.ts} seconds /><Badge variant="outline" className="log-level-badge" data-tone={log.level === 'ERROR' ? 'rose' : log.level === 'WARNING' ? 'amber' : 'slate'}>{shortLevel}</Badge>
+            <EventTime iso={log.ts} seconds /><span className="log-level-token" data-tone={log.level === 'ERROR' ? 'rose' : log.level === 'WARNING' ? 'amber' : 'slate'}>{shortLevel}</span>
             <span className="logger-name">{log.logger}</span><span>{log.message}</span>
           </div>
         })}
@@ -215,7 +215,7 @@ export function ActivityView() {
   const [tab, setTab] = useState<(typeof activityTabs)[number][0]>('events')
   return <>
     <PageHeader title="活动" />
-    <div className="view-stack">
+    <div className="activity-stack">
       <Segmented value={tab} label="活动分类" options={activityTabs} onChange={setTab} variant="underlined" />
       {tab === 'events' ? <Events /> : <Logs />}
     </div>

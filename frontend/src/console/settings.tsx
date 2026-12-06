@@ -7,10 +7,11 @@ import { Button } from '@/components/ui/button'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { AuthMeResponse } from '@/types/api'
 import { STRATEGY_LABELS } from '@/utils/format'
-import { Empty, NodeMark, PageHeader, Panel, PanelHead, Pending } from './shared'
+import { Empty, NodeMark, PageHeader, Pending } from './shared'
 import { colorFor, messageOf, useRequest } from './state'
 
 const labels: Record<string, [string, string?]> = {
+  scheduling_strategy: ['调度策略'],
   traffic_threshold_gb: ['月度流量保护阈值', 'GB'], tmax_hours: ['月度运行时长上限', 'h'],
   auto_switch_on_service_down: ['服务中断自动切换'], quota_handover_grace_sec: ['额度交接宽限期', 's'],
   observation_failure_threshold: ['连续观测失败阈值', '次'], patrol_interval_sec: ['巡检间隔', 's'],
@@ -80,40 +81,44 @@ export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResp
   const rawAccounts = data?.accounts
   const accounts = Array.isArray(rawAccounts) ? rawAccounts : Object.entries(rawAccounts || {}).map(([key, value]) => ({ key, ...value } as Record<string, unknown>))
   const strategy = String(data?.scheduling?.strategy || '')
+  const thresholdFields = data ? {
+    scheduling_strategy: STRATEGY_LABELS[strategy] || strategy || '策略未知',
+    ...(data.thresholds || {}),
+  } : {}
   return <>
     <PageHeader title="系统" />
     <div className="view-stack">
-      <Panel><PanelHead title="运行环境" />
+      <section>
+        <div className="settings-major-head"><h2>运行环境</h2></div>
         <div className="system-facts">
           <div><span>服务版本</span><strong className="mono-meta">{auth.version || '—'}</strong></div>
           <div><span>管理权限</span><span className="node-state" data-tone={auth.read_only ? 'amber' : 'emerald'}><i className="signal-dot" aria-hidden="true" /><strong>{auth.read_only ? '只读' : '可操作'}</strong></span></div>
           <div><span>进程托管</span><strong className="mono-meta">{auth.managed_by_systemd ? 'systemd' : '独立运行'}</strong></div>
           <div><span>访问认证</span><strong>{auth.auth_required ? '密码认证' : '免密'}</strong></div>
         </div>
-      </Panel>
-      {auth.auth_required && <Panel>
-        <div className="settings-session-bar">
-          <div className="settings-session-copy">
-            <h2>登录会话</h2>
-          </div>
-          <div className="settings-session-actions">
-            <Button variant="outline" className="action-secondary" disabled={busy} onClick={() => logout()}><LogOut size={14} />退出当前设备</Button>
-            <Button ref={trigger} variant="outline" className="action-danger-fuse" disabled={busy} onClick={() => setConfirm(true)}><ShieldAlert size={14} />注销所有设备</Button>
-          </div>
+      </section>
+      {auth.auth_required && <section className="settings-session-bar">
+        <div className="settings-session-copy">
+          <h2>登录会话</h2>
         </div>
-      </Panel>}
+        <div className="settings-session-actions">
+          <Button variant="outline" className="action-secondary" disabled={busy} onClick={() => logout()}><LogOut size={14} />退出当前设备</Button>
+          <Button ref={trigger} variant="outline" className="action-danger-fuse" disabled={busy} onClick={() => setConfirm(true)}><ShieldAlert size={14} />注销所有设备</Button>
+        </div>
+      </section>}
       <div className="system-section-heading">
         <h2>生效配置</h2>
         <div className="toolbar">
-          {auth.telegram_enabled && <Button variant="ghost" size="sm" onClick={onTelegram}>Telegram 发件箱 <ArrowRight size={14} /></Button>}
           <Button variant="outline" className="action-secondary" disabled={config.busy} onClick={config.reload}><RefreshCw size={14} />重载配置</Button>
         </div>
       </div>
-      {config.error ? <Panel><Empty text={config.error} retry={config.reload} /></Panel> : !data ? <Panel><Pending /></Panel> : <>
-        <Panel><PanelHead title="调度策略与运行阈值"><span className="readonly-strategy-tag">{STRATEGY_LABELS[strategy] || strategy || '策略未知'}</span></PanelHead>
-          <Facts fields={data.thresholds || {}} scope="thresholds" overrides={data.env_overrides} />
-        </Panel>
-        {accounts.length > 0 && <Panel><PanelHead title="节点配置" />
+      {config.error ? <Empty text={config.error} retry={config.reload} /> : !data ? <Pending /> : <>
+        <section>
+          <div className="settings-sub-head"><h3>调度策略与运行阈值</h3></div>
+          <Facts fields={thresholdFields} scope="thresholds" overrides={data.env_overrides} />
+        </section>
+        {accounts.length > 0 && <section>
+          <div className="settings-sub-head"><h3>节点配置</h3></div>
           <Table><TableHeader><TableRow>{['节点', '实例', '区域', '弹性公网 IP', '优先级'].map(name => <TableHead key={name}>{name}</TableHead>)}</TableRow></TableHeader>
             <TableBody>{accounts.map((node, index) => {
               const key = String(node.key ?? index)
@@ -122,15 +127,22 @@ export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResp
                 <TableCell className="mono-meta">{valueText(node.eip)}</TableCell><TableCell className="mono-meta">{valueText(node.priority)}</TableCell></TableRow>
             })}</TableBody>
           </Table>
-        </Panel>}
+        </section>}
         <div className="settings-integrations">
-          <Panel><PanelHead title="账单采集" /><Facts fields={data.billing || { enabled: auth.billing_enabled }} scope="billing" overrides={data.env_overrides} /></Panel>
-          <Panel><PanelHead title="实时流量" /><Facts fields={data.realtime_traffic || { enabled: auth.realtime_traffic_enabled }} scope="realtime_traffic" overrides={data.env_overrides} /></Panel>
-          <Panel><PanelHead title="Telegram 通知" /><Facts fields={data.telegram || { enabled: auth.telegram_enabled }} scope="telegram" overrides={data.env_overrides} /></Panel>
+          <section><div className="settings-sub-head"><h3>账单采集</h3></div><Facts fields={data.billing || { enabled: auth.billing_enabled }} scope="billing" overrides={data.env_overrides} /></section>
+          <section><div className="settings-sub-head"><h3>实时流量</h3></div><Facts fields={data.realtime_traffic || { enabled: auth.realtime_traffic_enabled }} scope="realtime_traffic" overrides={data.env_overrides} /></section>
+          <section>
+            <div className="settings-sub-head">
+              <h3>Telegram 通知</h3>
+              {auth.telegram_enabled && <Button variant="ghost" size="sm" onClick={onTelegram}>发件箱 <ArrowRight size={13} /></Button>}
+            </div>
+            <Facts fields={data.telegram || { enabled: auth.telegram_enabled }} scope="telegram" overrides={data.env_overrides} />
+          </section>
         </div>
-        {data.web_ui && <Panel><PanelHead title="Web 控制台安全" />
+        {data.web_ui && <section>
+          <div className="settings-sub-head"><h3>Web 控制台安全</h3></div>
           <Facts fields={data.web_ui} scope="web_ui" overrides={data.env_overrides} />
-        </Panel>}
+        </section>}
       </>}
     </div>
     <AlertDialog open={confirm} onOpenChange={open => { if (!busy) setConfirm(open) }}>

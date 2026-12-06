@@ -282,13 +282,14 @@ const AvionicsNode = memo(function AvionicsNode({ data }: NodeProps<Node<Avionic
   )
 })
 
-const SwimlaneBandNode = memo(function SwimlaneBandNode({ data }: NodeProps<Node<SwimlaneNodeData, 'swimlane'>>) {
-  return <div className="av-lane-band" data-active={data.active || undefined} aria-hidden="true" />
+const SwimlaneBandNode = memo(function SwimlaneBandNode() {
+  return <div className="av-lane-divider" aria-hidden="true" />
 })
 
 const LaneLabelNode = memo(function LaneLabelNode({ data }: NodeProps<Node<LaneLabelNodeData, 'laneLabel'>>) {
   return (
     <div className="av-lane-gutter" data-active={data.active || undefined} aria-hidden="true">
+      <span className="av-lane-pill" aria-hidden="true" />
       <span className="av-lane-label">{data.label}</span>
     </div>
   )
@@ -402,15 +403,13 @@ function buildFlowElements(
 
   const activeLane: LaneId | null = current?.lane ?? null
   const laneLabels: Node<LaneLabelNodeData, 'laneLabel'>[] = [
-    { id: 'label-running', type: 'laneLabel', position: { x: 0, y: BAND_Y[1] }, data: { label: '稳态', active: activeLane === 'running' }, style: { width: 38, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
-    { id: 'label-handover', type: 'laneLabel', position: { x: 0, y: BAND_Y[2] }, data: { label: '交接', active: activeLane === 'handover' }, style: { width: 38, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
-    { id: 'label-protection', type: 'laneLabel', position: { x: 0, y: BAND_Y[3] }, data: { label: '保护', active: activeLane === 'protection' }, style: { width: 38, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
+    { id: 'label-running', type: 'laneLabel', position: { x: 0, y: BAND_Y[1] }, data: { label: '稳态', active: activeLane === 'running' }, style: { width: 46, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
+    { id: 'label-handover', type: 'laneLabel', position: { x: 0, y: BAND_Y[2] }, data: { label: '交接', active: activeLane === 'handover' }, style: { width: 46, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
+    { id: 'label-protection', type: 'laneLabel', position: { x: 0, y: BAND_Y[3] }, data: { label: '保护', active: activeLane === 'protection' }, style: { width: 46, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
   ]
-  const laneBandWidth = (maxCol: number) => COL_1_X + (maxCol - 1) * COL_PITCH + NODE_W + 16 - BAND_X
   const laneBands: Node<SwimlaneNodeData, 'swimlane'>[] = [
-    { id: 'lane-running', type: 'swimlane', position: { x: BAND_X, y: BAND_Y[1] }, data: { label: '稳态', active: activeLane === 'running' }, style: { width: laneBandWidth(4), height: BAND_H }, zIndex: -10, draggable: false, selectable: false, focusable: false },
-    { id: 'lane-handover', type: 'swimlane', position: { x: BAND_X, y: BAND_Y[2] }, data: { label: '交接', active: activeLane === 'handover' }, style: { width: BAND_W, height: BAND_H }, zIndex: -10, draggable: false, selectable: false, focusable: false },
-    { id: 'lane-protection', type: 'swimlane', position: { x: BAND_X, y: BAND_Y[3] }, data: { label: '保护', active: activeLane === 'protection' }, style: { width: laneBandWidth(3), height: BAND_H }, zIndex: -10, draggable: false, selectable: false, focusable: false },
+    { id: 'divider-12', type: 'swimlane', position: { x: 0, y: MID_12_Y }, data: { label: '', active: false }, style: { width: BAND_X + BAND_W, height: 1 }, zIndex: -10, draggable: false, selectable: false, focusable: false },
+    { id: 'divider-23', type: 'swimlane', position: { x: 0, y: MID_23_Y }, data: { label: '', active: false }, style: { width: BAND_X + BAND_W, height: 1 }, zIndex: -10, draggable: false, selectable: false, focusable: false },
   ]
 
   const topAnchor: Node = {
@@ -653,7 +652,7 @@ function formatClockElapsed(startedAt: string | null | undefined, now: number): 
   const totalSec = Math.max(0, Math.floor((now - ms) / 1000))
   const m = Math.floor(totalSec / 60)
   const s = totalSec % 60
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
+  return m > 0 ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`
 }
 
 export function TransitionDetails({ snapshot, now }: { snapshot: StatusResponse; now?: number }) {

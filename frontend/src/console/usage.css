@@ -1,12 +1,17 @@
 .usage-stack {
   display: grid;
   min-width: 0;
-  gap: 18px;
+  gap: 24px;
 }
 
 .panel.usage-panel {
-  --usage-plot-height: 252px;
+  --usage-plot-height: 232px;
   min-width: 0;
+}
+
+.panel.usage-history-panel {
+  padding-top: 22px;
+  border-top: 1px solid var(--rule-section);
 }
 
 .usage-chart-stage > .empty {
@@ -18,18 +23,19 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px 20px;
-  padding: 14px 22px 0;
+  padding: 0 0 10px 0;
 }
 
 .usage-history-head {
-  padding: 13px 22px;
-  border-bottom: 1px solid var(--border);
+  padding: 0 0 12px 0;
+  border-bottom: 0;
 }
 
 .usage-panel-head h2 {
-  font-size: 14.5px;
-  font-weight: 640;
-  letter-spacing: -.018em;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: -.022em;
+  color: var(--foreground);
 }
 
 .usage-filters {
@@ -74,13 +80,13 @@
 }
 
 .usage-visual {
-  padding: 8px 18px 14px 12px;
+  padding: 4px 0 4px 0;
   min-width: 0;
 }
 
 .usage-reading {
   width: 100%;
-  margin-inline: 10px 4px;
+  margin-inline: 0;
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
@@ -99,15 +105,18 @@
 .usage-scope-tag {
   display: inline-flex;
   align-items: center;
-  padding: 1px 7px;
-  border-radius: 5px;
-  border: 1px solid var(--border);
-  background: var(--muted);
+  padding: 0;
+  border: 0;
+  background: transparent;
   color: var(--ink-soft);
-  font-size: 11.5px;
-  font-weight: 540;
-  line-height: 1.45;
-  transform: translateY(-2px);
+  font-size: 13px;
+  font-weight: 560;
+  line-height: 1.4;
+}
+.usage-scope-tag::before {
+  content: '·';
+  color: var(--muted-foreground);
+  margin-right: 8px;
 }
 
 .usage-reading-stamp {
@@ -117,9 +126,9 @@
 }
 
 .usage-value {
-  font-size: clamp(24px, 2.5vw, 30px);
-  font-weight: 660;
-  line-height: 1.1;
+  font-size: clamp(30px, 3vw, 36px);
+  font-weight: 680;
+  line-height: 1.08;
   letter-spacing: -.04em;
   font-variant-numeric: tabular-nums;
 }
@@ -161,7 +170,7 @@
   font-family: var(--font-mono);
   opacity: 0.9;
   paint-order: stroke;
-  stroke: var(--card);
+  stroke: var(--background);
   stroke-linejoin: round;
   stroke-width: 4px;
 }
@@ -238,7 +247,7 @@
 .usage-col-sum {
   padding-left: 24px;
   border-left: 1px solid var(--table-sum-divider);
-  background: color-mix(in srgb, var(--muted) 32%, var(--card));
+  background: transparent;
 }
 
 .month-mtd-tag {
@@ -298,7 +307,7 @@
 .usage-cell-sum {
   padding-left: 24px;
   border-left: 1px solid var(--table-sum-divider);
-  background: color-mix(in srgb, var(--muted) 22%, transparent);
+  background: transparent;
 }
 
 .usage-month-bill {
@@ -308,16 +317,16 @@
 }
 
 .usage-total-row {
-  background: var(--table-footer-bg);
+  background: transparent;
 }
 
 .usage-total-row:hover {
-  background: var(--table-footer-bg);
+  background: transparent;
 }
 
 .usage-total-row td {
   border-top: 1.5px solid var(--table-footer-border);
-  padding-block: 11px;
+  padding-block: 12px;
 }
 
 .usage-total-row .usage-month-node {
@@ -326,7 +335,7 @@
 
 .usage-total-row .usage-cell-sum {
   border-left: 1px solid var(--table-sum-divider);
-  background: color-mix(in srgb, var(--muted) 42%, var(--table-footer-bg));
+  background: transparent;
 }
 
 .usage-total-row .usage-month-hours {

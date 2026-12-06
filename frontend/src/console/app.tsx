@@ -1,11 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
-import { ArrowRight, Eye, EyeOff, Monitor, Moon, RefreshCw, Settings2, SquareTerminal, Sun } from 'lucide-react'
+import { ArrowRight, Eye, EyeOff, Monitor, Moon, RefreshCw, Sun } from 'lucide-react'
 import { toast } from 'sonner'
 import { api, ApiError } from '@/api/client'
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Toaster } from '@/components/ui/sonner'
@@ -30,6 +29,7 @@ const navigation = [
   { id: 'nodes', label: '节点' },
   { id: 'analytics', label: '用量' },
   { id: 'activity', label: '活动' },
+  { id: 'settings', label: '系统' },
 ] as const
 
 const themes = [
@@ -107,7 +107,8 @@ function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stal
   auth: AuthMeResponse; children: ReactNode; active: ConsoleScreen; navigate: (tab: ConsoleScreen) => void; themeNode: ReactNode;
   snapshotTime?: string | null; stale: boolean; error: string; refresh: () => void; refreshing: boolean
 }) {
-  const { track, marker } = useSelectionMarker<HTMLElement>(active, 'underline')
+  const navActive = active === 'telegram' ? 'settings' : active
+  const { track, marker } = useSelectionMarker<HTMLElement>(navActive, 'underline')
   return <div className="console-layout">
     <a className="skip-link" href="#main-content" onClick={event => {
       event.preventDefault()
@@ -117,7 +118,7 @@ function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stal
       <div className="console-top-inner">
         <a className="brand-home" href="#overview" aria-label="CDT-switcher 总览" onClick={event => { event.preventDefault(); navigate('overview') }}><Brand /></a>
         <nav ref={track} aria-label="主导航" className="console-nav"><span ref={marker} className="selection-marker" aria-hidden="true" />{navigation.map(entry => <a key={entry.id}
-          href={'#' + entry.id} aria-current={active === entry.id ? 'page' : undefined}
+          href={'#' + entry.id} aria-current={navActive === entry.id ? 'page' : undefined}
           onClick={event => {
             if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
             event.preventDefault()
@@ -127,13 +128,6 @@ function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stal
           <Button variant="ghost" size="icon" className="tool-icon-btn" onClick={refresh} aria-label="刷新状态快照" aria-busy={refreshing || undefined}
             title={snapshotTime ? '快照更新于 ' + formatDateTime(snapshotTime) : '刷新状态快照'}><RefreshCw className="snapshot-refresh-icon" size={15} strokeWidth={1.5} /></Button>
           {themeNode}
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="tool-icon-btn" data-active={active === 'settings' || active === 'telegram' || undefined} aria-label="系统菜单" title="系统菜单"><Settings2 size={15} strokeWidth={1.5} /></Button></DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem onSelect={() => navigate('settings')}><Settings2 size={15} />系统配置</DropdownMenuItem>
-              {auth.telegram_enabled && <DropdownMenuItem onSelect={() => navigate('telegram')}><SquareTerminal size={15} />Telegram 发件箱</DropdownMenuItem>}
-            </DropdownMenuContent>
-          </DropdownMenu>
         </div>
       </div>
     </header>
@@ -271,7 +265,7 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
           <AlertDialogDescription className="operation-description">
             {display.request.kind === 'switch' && !display.duty ? '调度器将启动符合接管条件的节点并探测 TCP 端口。' : confirm.description}
           </AlertDialogDescription>
-          {display.request.kind === 'breaker' && <div className="confirm-field"><Label htmlFor="breaker-token">输入 CONFIRM 确认操作</Label><Input id="breaker-token" className="mono-meta" placeholder="CONFIRM" autoComplete="off" value={display.token}
+          {display.request.kind === 'breaker' && <div className="confirm-field"><Label htmlFor="breaker-token">输入 <code>CONFIRM</code> 确认操作</Label><Input id="breaker-token" className="mono-meta" placeholder="CONFIRM" autoComplete="off" value={display.token}
             onChange={event => setToken(event.target.value)} onKeyDown={confirmOnEnter} /></div>}
           <AlertDialogFooter className="operation-actions"><AlertDialogCancel variant="outline" className="action-secondary" disabled={busy}>取消</AlertDialogCancel>
             <Button className={display.request.kind === 'breaker' ? 'danger-solid' : 'action-primary'} disabled={cannotSubmit} onClick={runOperation}>{busy ? '提交中…' : confirm.button}</Button>

@@ -1,0 +1,515 @@
+/* Full-Pool Seamless CDT Quota Bar — Cardless Swiss Typography + v5 Seamless Craft */
+.pool-hero {
+  position: relative;
+  z-index: 20;
+  display: grid;
+  gap: 14px;
+}
+
+.pool-hero-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 20px;
+}
+
+.pool-hero-lead {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pool-hero-kicker {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.pool-hero-kicker strong {
+  color: var(--foreground);
+  font-weight: 620;
+}
+
+.pool-hero-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 9px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.pool-hero-number {
+  display: inline-flex;
+  align-items: center;
+  height: 1.12em;
+  overflow: hidden;
+  font-size: clamp(32px, 3.2vw, 38px);
+  font-weight: 690;
+  line-height: 1;
+  letter-spacing: -.04em;
+  color: var(--foreground);
+  mask-image: linear-gradient(transparent, #000 10%, #000 90%, transparent);
+  -webkit-mask-image: linear-gradient(transparent, #000 10%, #000 90%, transparent);
+  --number-flow-mask-height: 0.22em;
+  --number-flow-mask-width: 0.16em;
+}
+.pool-hero-number number-flow-react {
+  line-height: 1;
+}
+
+.pool-hero-cap {
+  font-size: 14px;
+  color: var(--muted-foreground);
+}
+
+.pool-hero-pct {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 1.3em;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 540;
+  color: var(--muted-foreground);
+}
+
+.pool-hero-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.pool-hero-controls [data-slot="button"][data-variant="ghost"] {
+  color: var(--muted-foreground);
+  font-size: 12.5px;
+}
+
+/* Main Seamless Unified Bar Stage (zero triangle pointer headroom, crisp ±5px pin clearance) */
+.pool-bar-stage {
+  position: relative;
+  z-index: 25;
+  padding-block: 6px;
+}
+
+.pool-bar-wrapper {
+  position: relative;
+}
+
+/* Exact v5 Seamless 28px Bar: 4 flush segments divided strictly by 3px dark cutout seams */
+.pool-unified-bar {
+  position: relative;
+  height: 28px;
+  width: 100%;
+  display: flex;
+  align-items: stretch;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--secondary) 88%, var(--background));
+}
+
+.pool-node-seg {
+  position: relative;
+  flex: 1 1 0%;
+  height: 100%;
+  cursor: pointer;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  z-index: 1;
+  transition: opacity 150ms var(--overlay-ease);
+}
+
+.pool-node-seg[data-hovered="true"] {
+  z-index: 12;
+}
+
+.pool-node-seg[data-dimmed="true"] {
+  opacity: .38;
+}
+
+.pool-seg-surface {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--secondary) 92%, var(--background));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border) 72%, transparent);
+  transform-origin: center center;
+  transition:
+    transform 210ms cubic-bezier(.22, 1, .36, 1),
+    box-shadow 170ms var(--overlay-ease),
+    border-radius 170ms var(--overlay-ease);
+}
+
+.pool-node-seg:first-child .pool-seg-surface { border-radius: 7px 0 0 7px; }
+.pool-node-seg:last-child .pool-seg-surface { border-radius: 0 7px 7px 0; }
+.pool-node-seg:only-child .pool-seg-surface { border-radius: 7px; }
+
+/* Hover lifts ONLY the bar surface — AlDente protection pins stay locked to one uniform rail */
+.pool-node-seg[data-hovered="true"] .pool-seg-surface {
+  transform: scaleY(1.16) scaleX(1.008);
+  border-radius: 5px;
+  box-shadow:
+    inset 0 0 0 1px color-mix(in srgb, var(--foreground) 48%, transparent),
+    0 8px 22px rgba(0, 0, 0, 0.36);
+}
+
+/* Monochrome Flush Fills (Crisp Bright Active Duty Bar + Stepped Neutral Standby Grays) */
+.pool-seg-fill {
+  position: absolute;
+  inset: 0;
+  transform-origin: left center;
+  will-change: transform;
+}
+
+.pool-seg-fill[data-tier="duty"] {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--foreground) 96%, transparent) 0%,
+    color-mix(in srgb, var(--foreground) 84%, transparent) 100%
+  );
+}
+
+.pool-seg-fill[data-tier="standby-a"] {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--foreground) 50%, var(--card)) 0%,
+    color-mix(in srgb, var(--foreground) 38%, var(--card)) 100%
+  );
+}
+
+.pool-seg-fill[data-tier="standby-b"] {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--foreground) 38%, var(--card)) 0%,
+    color-mix(in srgb, var(--foreground) 28%, var(--card)) 100%
+  );
+}
+
+.pool-seg-fill[data-tier="capped"] {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--foreground) 32%, var(--card)) 0%,
+    color-mix(in srgb, var(--foreground) 24%, var(--card)) 100%
+  );
+}
+
+.pool-seg-overflow {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: color-mix(in srgb, var(--destructive) 82%, transparent);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.pool-seg-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.pool-seg-duty-tag {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 620;
+  color: var(--background);
+  pointer-events: none;
+  z-index: 5;
+  white-space: nowrap;
+}
+
+/* ================================================================
+   DISTINCT 3-LINE VISUAL GRAMMAR
+   1. Node Divider Seam -> 3px flush cutout notch matching canvas bg
+   2. 85% Warning Line  -> 1.5px dashed amber hairline inside bar
+   3. Protection Pin    -> 3px solid AlDente pill protruding ±5px
+   ================================================================ */
+.pool-seam-divider {
+  position: absolute;
+  right: -2px;
+  top: -1px;
+  bottom: -1px;
+  width: 4px;
+  background: var(--background);
+  box-shadow:
+    inset 1px 0 0 color-mix(in srgb, var(--foreground) 9%, transparent),
+    inset -1px 0 0 color-mix(in srgb, var(--foreground) 9%, transparent);
+  pointer-events: none;
+  z-index: 6;
+  transform-origin: center center;
+}
+
+.pool-node-seg[data-hovered="true"] .pool-seam-divider {
+  opacity: 0 !important;
+}
+
+.pool-warn-line {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 0;
+  border-left: 1.5px dashed color-mix(in srgb, var(--warn) 86%, var(--foreground));
+  pointer-events: none;
+  z-index: 4;
+  transform: translateX(-0.75px);
+  transform-origin: center center;
+}
+
+.pool-protect-pin {
+  position: absolute;
+  top: -5px;
+  bottom: -5px;
+  width: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--foreground) 92%, transparent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.42);
+  pointer-events: none;
+  z-index: 8;
+  transform: translateX(-1.5px);
+  transform-origin: center center;
+}
+
+.pool-protect-pin[data-breached="true"] {
+  background: var(--destructive);
+  box-shadow: 0 1px 5px color-mix(in srgb, var(--destructive) 45%, transparent);
+}
+
+/* Floating Magnetic Gliding HoverCard (Portaled to document.body — elevated surface) */
+.pool-hover-card {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 288px;
+  z-index: 60;
+  pointer-events: none;
+  border-radius: 10px;
+  border: 1px solid var(--control-border-hover);
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.68);
+  padding: 13px 15px;
+}
+
+.pool-hc-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.pool-hc-id {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pool-hc-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.pool-hc-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.pool-hc-name {
+  font-size: 13.5px;
+  font-weight: 640;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+.pool-hc-status {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--muted);
+  font-size: 11px;
+  font-weight: 540;
+  white-space: nowrap;
+}
+
+.pool-hc-region {
+  font-size: 11px;
+  color: var(--muted-foreground);
+  padding-left: 14px;
+  white-space: nowrap;
+}
+
+.pool-hc-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 14px;
+  font-size: 12px;
+}
+
+.pool-hc-grid dt {
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+
+.pool-hc-grid dd {
+  text-align: right;
+  font-weight: 550;
+  color: var(--foreground);
+  white-space: nowrap;
+}
+
+/* Per-Node Bidirectional Legend Strip (Flush on Canvas, Aligned with Bar Segments) */
+.pool-legend-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--pool-cols, 4), minmax(0, 1fr));
+  gap: 4px;
+}
+
+.pool-legend-btn {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  text-align: left;
+  position: relative;
+  transition: background-color 140ms var(--overlay-ease), opacity 150ms var(--overlay-ease);
+}
+
+.pool-legend-btn:first-child {
+  padding-left: 2px;
+}
+
+.pool-legend-btn + .pool-legend-btn::before {
+  content: '';
+  position: absolute;
+  left: -2px;
+  top: 7px;
+  bottom: 7px;
+  width: 1px;
+  background: var(--rule-row);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pool-legend-btn:hover {
+    background: color-mix(in srgb, var(--muted) 64%, transparent);
+  }
+}
+
+.pool-legend-btn[data-dimmed="true"] {
+  opacity: .38;
+}
+
+.pool-legend-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pool-legend-swatch {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  flex: none;
+}
+
+.pool-legend-name {
+  font-weight: 580;
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pool-legend-val {
+  font-size: 12px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+/* Quiet Cardless Meta Row (Line Legend + Cluster Billing & Sample Stamp — single section rule below) */
+.pool-hero-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 18px;
+  padding-top: 2px;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+.pool-footer-meta strong {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.pool-line-legend {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+}
+
+.pool-line-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pool-lg-seam {
+  display: inline-block;
+  width: 3px;
+  height: 11px;
+  border-radius: 1px;
+  background: var(--input);
+}
+
+.pool-lg-warn {
+  display: inline-block;
+  height: 11px;
+  border-left: 1.5px dashed var(--warn);
+}
+
+.pool-lg-pin {
+  display: inline-block;
+  width: 3px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--foreground);
+}
+
+.pool-lg-pin[data-breached="true"] {
+  background: var(--destructive);
+}
+
+.pool-footer-meta {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+@media (max-width: 680px) {
+  .pool-hover-card { display: none; }
+}

@@ -1,9 +1,11 @@
 .scheduler-board {
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--card);
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--foreground) 4.5%, transparent);
-  overflow: hidden;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+  display: grid;
+  gap: 0;
 }
 
 .scheduler-page-meta {
@@ -180,6 +182,9 @@
 
   position: relative;
   background: var(--sm-canvas-bg);
+  border: 1px solid var(--rule-section);
+  border-radius: 8px;
+  overflow: hidden;
 }
 
 .dark .sm-canvas-shell {
@@ -213,11 +218,11 @@
   --av-ready-rail: #3a3a46;
   --av-ready-label: #a0a0ae;
 
-  --av-origin-bg: #131318;
-  --av-origin-border: #343440;
-  --av-origin-rail: #505060;
-  --av-origin-label: #b4b4c0;
-  --av-origin-sub: #7e7e8c;
+  --av-origin-bg: #111514;
+  --av-origin-border: rgba(52, 211, 153, 0.28);
+  --av-origin-rail: rgba(52, 211, 153, 0.56);
+  --av-origin-label: #b8c2be;
+  --av-origin-sub: #7a8a84;
 
   --av-done-bg: #111413;
   --av-done-border: rgba(52, 211, 153, 0.24);
@@ -274,18 +279,11 @@
   z-index: 14 !important;
 }
 
-/* Swimlane Bands (Strictly Wrapping Node Columns) + Independent Left Gutter */
-.av-lane-band {
+/* Precision Hairline Horizontal Lane Dividers (Zero Nested-Box Card Soup) */
+.av-lane-divider {
   width: 100%;
-  height: 100%;
-  border-radius: 7px;
-  border: 1px solid var(--sm-lane-border);
-  background: var(--sm-lane-bg);
-}
-
-.av-lane-band[data-active] {
-  background: var(--sm-lane-bg-active);
-  border-color: color-mix(in srgb, var(--sm-lane-border) 60%, var(--border));
+  height: 1px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.08);
 }
 
 .av-lane-gutter {
@@ -294,7 +292,20 @@
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  padding-left: 6px;
+  gap: 6px;
+  padding-left: 2px;
+}
+
+.av-lane-pill {
+  width: 2px;
+  height: 14px;
+  border-radius: 99px;
+  background: transparent;
+  flex: none;
+}
+
+.av-lane-gutter[data-active] .av-lane-pill {
+  background: var(--av-active-rail);
 }
 
 .av-lane-label {
@@ -615,13 +626,18 @@
   color: var(--sm-edge-danger);
 }
 
-/* Dedicated Legend Bar Outside All Swimlane Containers */
+/* Floating Legend Overlaid Cleanly Inside Dot-Grid Blueprint Viewport */
 .sm-legend-bar {
+  position: absolute;
+  right: 22px;
+  bottom: 14px;
+  z-index: 15;
   display: flex;
   justify-content: flex-end;
   align-items: center;
-  padding: 10px 28px 16px;
-  background: var(--sm-canvas-bg);
+  padding: 0;
+  background: transparent;
+  pointer-events: none;
 }
 
 .sm-legend {
@@ -642,39 +658,25 @@
 .sm-legend-frame {
   position: relative;
   display: inline-block;
-  width: 14px;
+  width: 16px;
   height: 10px;
   border-radius: 2.5px;
-  border: 1.25px solid var(--av-active-border);
+  border: 1.5px solid var(--av-active-border);
   background: var(--av-active-bg);
   box-sizing: border-box;
 }
-.sm-legend-frame::before {
-  content: '';
-  position: absolute;
-  left: 2px;
-  top: 1.5px;
-  bottom: 1.5px;
-  width: 1.75px;
-  border-radius: 99px;
-  background: var(--av-active-rail);
-}
-
 .sm-legend-frame[data-tone="rose"] {
   border-color: var(--sm-edge-danger);
   background: var(--av-rose-bg);
 }
-.sm-legend-frame[data-tone="rose"]::before { background: var(--sm-edge-danger); }
 .sm-legend-frame[data-tone="amber"] {
   border-color: var(--warn);
   background: var(--av-amber-bg);
 }
-.sm-legend-frame[data-tone="amber"]::before { background: var(--warn); }
 .sm-legend-frame[data-tone="slate"] {
   border-color: var(--muted-foreground);
   background: var(--av-dim-bg);
 }
-.sm-legend-frame[data-tone="slate"]::before { background: var(--muted-foreground); }
 
 .sm-legend-check {
   color: var(--av-done-accent);
@@ -690,10 +692,12 @@
   display: none;
 }
 
-/* Structured 3-Column Telemetry Footer */
+/* Cardless Structured 3-Column Telemetry Strip (pure hairlines below blueprint frame) */
 .scheduler-details {
-  border-top: 1px solid var(--border);
-  background: var(--table-footer-bg);
+  margin-top: 20px;
+  padding-top: 0;
+  border-top: 0;
+  background: transparent;
 }
 
 .sm-telemetry {
@@ -702,24 +706,29 @@
 }
 
 .sm-telemetry > div {
-  padding: 14px 22px;
-  border-right: 1px solid var(--border);
+  padding: 2px 24px;
+  border-right: 1px solid var(--rule-row);
   min-width: 0;
+}
+
+.sm-telemetry > div:first-child {
+  padding-left: 0;
 }
 
 .sm-telemetry > div:last-child {
   border-right: 0;
+  padding-right: 0;
 }
 
 .sm-telemetry dt {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--muted-foreground);
-  margin-bottom: 4px;
+  margin-bottom: 5px;
 }
 
 .sm-telemetry dd {
-  font-size: 13px;
-  font-weight: 560;
+  font-size: 14px;
+  font-weight: 600;
   color: var(--foreground);
   overflow-wrap: anywhere;
 }

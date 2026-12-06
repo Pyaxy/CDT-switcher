@@ -314,7 +314,6 @@ const TrafficPlot = memo(function TrafficPlot({ series, threshold, order, endLab
           height={26} padding={{ left: 16, right: 16 }} ticks={ticksX} tickFormatter={value => formatAxisDate(Number(value), showHours)} />
         <YAxis width={38} tick={{ ...axisText, textAnchor: 'end' }} tickLine={false} axisLine={false} tickMargin={8} ticks={valueTicks}
           tickFormatter={value => numberAxis.format(Number(value))} domain={[0, topDomain]} />
-        <text x={34} y={11} textAnchor="end" fill="var(--muted-foreground)" fontSize={10.5} fontFamily="var(--font-mono)">GB</text>
         {quota > 0 && <ReferenceLine y={quota} stroke="var(--warn)" strokeOpacity={0.78} strokeDasharray="4 4" strokeWidth={1.25}
           label={{ content: props => <ThresholdLabel {...props} label={(compare ? '单节点阈值 ' : '阈值 ') + numberAxis.format(quota) + ' GB'} /> }} />}
         {resets.map(time => <ReferenceLine key={time} x={time} stroke="var(--muted-foreground)" strokeDasharray="2 4"

@@ -116,8 +116,8 @@
 }
 @keyframes console-dialog-out { from { opacity: 1; transform: translate3d(0, 0, 0) scale(1); } to { opacity: 0; transform: translate3d(0, 3px, 0) scale(.98); } }
 @keyframes console-menu-in {
-  0% { opacity: .48; transform: scale(.98) translateY(-3px); }
-  35% { opacity: .96; }
+  0% { opacity: .78; transform: scale(.985) translateY(-3px); }
+  45% { opacity: .98; }
   100% { opacity: 1; transform: scale(1) translateY(0); }
 }
 @keyframes console-menu-out { from { opacity: 1; transform: scale(1) translateY(0); } to { opacity: 0; transform: scale(.98) translateY(-2px); } }

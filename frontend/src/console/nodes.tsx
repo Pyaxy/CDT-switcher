@@ -298,7 +298,7 @@ function NodeDetails({ node, current, auth, locked, breaker, stale, maxAge, now,
         {node.eip && <Fact name="公网地址" value={node.eip + (node.service_port ? ':' + node.service_port : '')} mono />}
         {node.eip_bound != null && <Fact name="公网 IP" value={node.eip_bound ? '已绑定' : '未绑定'} />}
         {node.duty_on != null && <Fact name="ECS 当班标签" value={node.duty_on ? 'duty=on' : '未标记'} mono />}
-        <Fact name="接管资格" value={stale ? '待确认' : current ? '—' : reasons.length ? '不可接管' : '可接管'} />
+        <Fact name="接管资格" value={stale ? '待确认' : current ? '当前当班' : reasons.length ? '不可接管' : '可接管'} />
       </dl>
       {!!reasons.length && <ul className="reason-list">{reasons.map(reason => <li key={reason}>{eligibilityReason(node, reason)}</li>)}</ul>}
     </section>
@@ -318,7 +318,7 @@ function NodeDetails({ node, current, auth, locked, breaker, stale, maxAge, now,
       {auth.realtime_traffic_enabled && realtime?.error && <Notice tone="amber">{realtime.error}</Notice>}
     </section>
     {auth.billing_enabled && <section>
-      <div className="detail-section-head"><h3>月度账单</h3><Button variant="outline" className="action-secondary" disabled={locked || refreshing} onClick={billRefresh}><RefreshCw size={14} />刷新账单</Button></div>
+      <div className="detail-section-head"><h3>月度账单</h3><Button variant="outline" size="sm" className="action-secondary" disabled={locked || refreshing} onClick={billRefresh}><RefreshCw size={13} />刷新账单</Button></div>
       <dl className="detail-facts">
         <Fact name="当前账单" value={formatUsd(bill?.amount, bill?.currency ?? undefined) + (bill?.threshold_usd != null ? ' / ' + formatUsd(bill.threshold_usd).replace(/\.00$/, '') : '')} mono />
         <Fact name="最近查询" value={formatCompactStamp(bill?.queried_at)} mono />
