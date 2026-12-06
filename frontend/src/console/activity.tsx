@@ -23,7 +23,7 @@ async function copy(text: string) {
 }
 
 function SearchInput({ label, value, onChange }: { label: string; value: string; onChange: (text: string) => void }) {
-  return <label className="search-control"><Search size={16} /><Input aria-label={label} placeholder={label} value={value} onChange={event => onChange(event.target.value)} /></label>
+  return <label className="search-control"><Search size={14} /><Input aria-label={label} placeholder={label} value={value} onChange={event => onChange(event.target.value)} /></label>
 }
 
 function useDebounced(value: string) {
@@ -47,14 +47,14 @@ function Events() {
   }, [result.data])
   const pages = Math.max(1, Math.ceil((result.data?.total ?? 0) / pageSize))
   const page = Math.floor(offset / pageSize) + 1
-  return <section className="events-board">
+  return <Panel className="events-board">
     <div className="table-tools">
       <SearchInput label="搜索事件" value={search} onChange={value => { setSearch(value); setOffset(0) }} />
       <div className="toolbar">
         <ChoiceMenu label="事件类型" value={filter}
           choices={[{ value: '', label: '全部类型' }, ...kinds.map(kind => ({ value: kind, label: kind }))]}
           onChange={value => { setFilter(value); setOffset(0) }} />
-        <Button variant="ghost" onClick={result.reload} disabled={result.busy}>刷新事件</Button>
+        <Button size="icon" variant="outline" className="action-secondary" aria-label="刷新事件" title="刷新事件" onClick={result.reload} disabled={result.busy}><RefreshCw size={14} /></Button>
       </div>
     </div>
     {result.error ? <Empty text={result.error} retry={result.reload} /> : !result.data ? <Pending /> : result.data.items.length ? <>
@@ -83,7 +83,7 @@ function Events() {
         <Button variant="outline" size="icon-sm" aria-label="下一页" disabled={page >= pages} onClick={() => setOffset(offset + pageSize)}><ChevronRight size={15} /></Button>
       </div></div>}
     </> : <Empty text="没有符合条件的事件" />}
-  </section>
+  </Panel>
 }
 
 function Logs() {
@@ -170,19 +170,22 @@ function Logs() {
         <ChoiceMenu label="日志级别" value={level} onChange={setLevel}
           choices={['ALL', 'INFO', 'WARNING', 'ERROR'].map(item => ({ value: item, label: item === 'ALL' ? '全部级别' : item }))} />
         <label className="inline-check"><input type="checkbox" checked={follow} onChange={event => setFollow(event.target.checked)} />自动滚动</label>
-        <Button size="icon" variant="outline" aria-label="刷新日志" onClick={() => setRevision(value => value + 1)}><RefreshCw size={15} /></Button>
-        <Button size="icon" variant="outline" aria-label="复制日志" disabled={!logs.length} onClick={() => copy(plainText())}><Clipboard size={15} /></Button>
-        <Button size="icon" variant="outline" aria-label="下载日志" disabled={!logs.length} onClick={download}><ArrowDownToLine size={15} /></Button>
+        <Button size="icon" variant="outline" className="action-secondary" aria-label="刷新日志" onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} /></Button>
+        <Button size="icon" variant="outline" className="action-secondary" aria-label="复制日志" disabled={!logs.length} onClick={() => copy(plainText())}><Clipboard size={14} /></Button>
+        <Button size="icon" variant="outline" className="action-secondary" aria-label="下载日志" disabled={!logs.length} onClick={download}><ArrowDownToLine size={14} /></Button>
       </div>
     </div>
     {reset && <Notice tone="amber">检测到服务重启，日志游标已重置。</Notice>}
     {error && <Notice tone="rose">{error}</Notice>}
     {loading ? <Pending /> : !logs.length ? <LogEmpty /> :
       <div className="log-list" ref={list} role="region" aria-label="日志内容" tabIndex={0}>
-        {logs.map(log => <div key={log.seq} className="log-row">
-          <EventTime iso={log.ts} /><Badge variant="outline" data-tone={log.level === 'ERROR' ? 'rose' : log.level === 'WARNING' ? 'amber' : 'slate'}>{log.level}</Badge>
-          <span className="logger-name">{log.logger}</span><span>{log.message}</span>
-        </div>)}
+        {logs.map(log => {
+          const shortLevel = log.level === 'WARNING' ? 'WARN' : log.level === 'ERROR' ? 'ERR' : log.level
+          return <div key={log.seq} className="log-row">
+            <EventTime iso={log.ts} seconds /><Badge variant="outline" className="log-level-badge" data-tone={log.level === 'ERROR' ? 'rose' : log.level === 'WARNING' ? 'amber' : 'slate'}>{shortLevel}</Badge>
+            <span className="logger-name">{log.logger}</span><span>{log.message}</span>
+          </div>
+        })}
       </div>}
   </Panel>
 }
@@ -194,7 +197,7 @@ export function TelegramView() {
   return <><PageHeader title="Telegram 发件箱" controls={<div className="toolbar">
     <ChoiceMenu label="发送状态" value={filter} onChange={setFilter}
       choices={[{ value: '', label: '全部状态' }, ...Object.entries(names).map(([value, label]) => ({ value, label }))]} />
-    <Button size="icon" variant="outline" aria-label="刷新发件箱" onClick={result.reload} disabled={result.busy}><RefreshCw size={15} /></Button>
+    <Button size="icon" variant="outline" className="action-secondary" aria-label="刷新发件箱" onClick={result.reload} disabled={result.busy}><RefreshCw size={14} /></Button>
   </div>} /><Panel>
     {result.error ? <Empty text={result.error} retry={result.reload} /> : result.data ? <>
       <div className="queue-counts">{Object.entries(result.data.counts).map(([id, count]) => <div key={id}><span>{names[id] || id}</span><strong>{count}</strong></div>)}</div>

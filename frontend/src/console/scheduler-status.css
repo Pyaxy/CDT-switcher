@@ -74,7 +74,7 @@
 
 .state-live-dot[data-tone="active"] {
   background: var(--foreground);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--foreground) 16%, transparent);
+  box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--foreground) 24%, transparent);
   animation: sm-breathe 2.2s ease-in-out infinite;
 }
 
@@ -131,7 +131,8 @@
   --sm-arrow-dim: #9a9aa6;
   --sm-arrow-ready: #686876;
   --sm-edge-done: #157f57;
-  --sm-edge-active: #141414;
+  --sm-edge-active: rgba(20, 20, 20, 0.45);
+  --sm-edge-pulse: #141414;
   --sm-edge-danger: #c43841;
 
   --av-dim-bg: #ffffff;
@@ -191,12 +192,13 @@
   --sm-lane-text-active: #c8c8d4;
 
   /* Frozen Contract Layered Tokens (Single Focal Lock on Active Node) */
-  --sm-edge-dim: #424250;
-  --sm-edge-ready: #5c5c6e;
-  --sm-arrow-dim: #666678;
-  --sm-arrow-ready: #828296;
-  --sm-edge-done: rgba(52, 211, 153, 0.5);
-  --sm-edge-active: #f4f4f5;
+  --sm-edge-dim: #4e4e5f;
+  --sm-edge-ready: #6c6c80;
+  --sm-arrow-dim: #8c8ca0;
+  --sm-arrow-ready: #a8a8bc;
+  --sm-edge-done: rgba(52, 211, 153, 0.54);
+  --sm-edge-active: rgba(244, 244, 245, 0.48);
+  --sm-edge-pulse: #ffffff;
   --sm-edge-danger: #f87171;
 
   --av-dim-bg: #101014;
@@ -314,11 +316,11 @@
   pointer-events: none;
 }
 
-/* Avionics Compact Precision Module (148px x 44px, zero filler copy) */
+/* Avionics Compact Precision Module (138px x 46px, 3:1 dial ratio, zero filler copy) */
 .av-node {
   position: relative;
-  width: 148px;
-  height: 44px;
+  width: 138px;
+  height: 46px;
   border-radius: 6px;
   border: 1px solid var(--av-dim-border);
   background: var(--av-dim-bg);
@@ -328,16 +330,19 @@
   box-sizing: border-box;
 }
 
+/* Floating inner vertical status bar (inset away from rounded corners -> zero corner pinch!) */
 .av-rail {
-  width: 3px;
+  width: 2.5px;
   flex: none;
+  margin: 7px 0 7px 6px;
+  border-radius: 99px;
   background: var(--av-dim-rail);
 }
 
 .av-body {
   flex: 1;
   min-width: 0;
-  padding: 5px 9px 5px 8px;
+  padding: 6px 9px 6px 7px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -615,7 +620,7 @@
   display: flex;
   justify-content: flex-end;
   align-items: center;
-  padding: 6px 28px 18px;
+  padding: 10px 28px 16px;
   background: var(--sm-canvas-bg);
 }
 
@@ -635,28 +640,41 @@
 }
 
 .sm-legend-frame {
+  position: relative;
   display: inline-block;
-  width: 13px;
-  height: 9px;
+  width: 14px;
+  height: 10px;
   border-radius: 2.5px;
-  border: 1.5px solid var(--av-active-border);
-  border-left-width: 3px;
+  border: 1.25px solid var(--av-active-border);
   background: var(--av-active-bg);
   box-sizing: border-box;
+}
+.sm-legend-frame::before {
+  content: '';
+  position: absolute;
+  left: 2px;
+  top: 1.5px;
+  bottom: 1.5px;
+  width: 1.75px;
+  border-radius: 99px;
+  background: var(--av-active-rail);
 }
 
 .sm-legend-frame[data-tone="rose"] {
   border-color: var(--sm-edge-danger);
   background: var(--av-rose-bg);
 }
+.sm-legend-frame[data-tone="rose"]::before { background: var(--sm-edge-danger); }
 .sm-legend-frame[data-tone="amber"] {
   border-color: var(--warn);
   background: var(--av-amber-bg);
 }
+.sm-legend-frame[data-tone="amber"]::before { background: var(--warn); }
 .sm-legend-frame[data-tone="slate"] {
   border-color: var(--muted-foreground);
   background: var(--av-dim-bg);
 }
+.sm-legend-frame[data-tone="slate"]::before { background: var(--muted-foreground); }
 
 .sm-legend-check {
   color: var(--av-done-accent);
@@ -726,7 +744,7 @@
 
 @keyframes sm-breathe {
   0%, 100% { opacity: 1; }
-  50% { opacity: .45; }
+  50% { opacity: .72; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -60,7 +60,7 @@ export function Empty({ text, retry }: { text: string; retry?: () => void }) {
 export function Segmented<T extends string>({ value, label, options, onChange, variant = 'segmented' }: {
   value: T; label: string; options: readonly (readonly [T, string])[]; onChange: (value: T) => void; variant?: 'segmented' | 'underlined'
 }) {
-  const { track, marker } = useSelectionMarker<HTMLDivElement>(value)
+  const { track, marker } = useSelectionMarker<HTMLDivElement>(value, variant === 'underlined' ? 'underline' : 'pill')
   return <Tabs value={value} onValueChange={next => onChange(next as T)} className="segments-root">
     <TabsList ref={track} aria-label={label} className={variant}>
       <span ref={marker} className="selection-marker" aria-hidden="true" />
@@ -95,9 +95,14 @@ export function formatCompactStamp(iso: string | null | undefined, timeOnly = fa
   return timeOnly ? formatted.slice(11, 16) : formatted.slice(5, 16)
 }
 
-export function EventTime({ iso, date = true }: { iso: string; date?: boolean }) {
+export function EventTime({ iso, date = true, seconds = false }: { iso: string; date?: boolean; seconds?: boolean }) {
   const formatted = formatDateTime(iso)
-  return <time className="event-time" dateTime={iso} title={formatted}>{formatCompactStamp(iso, !date)}</time>
+  const label = !formatted || formatted === '—'
+    ? '—'
+    : seconds
+      ? (date ? formatted.slice(5, 19) : formatted.slice(11, 19))
+      : formatCompactStamp(iso, !date)
+  return <time className="event-time" dateTime={iso} title={formatted}>{label}</time>
 }
 
 export function NodeCdtMeter({ value, limit, standby, title }: {

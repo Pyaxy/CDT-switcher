@@ -26,7 +26,7 @@ function CdtReading({ node, stale }: { node: AccountStatus; stale: boolean }) {
     <div className="duty-metric-head">
       <span className="data-label">本月 CDT</span>
       {sampled && node.traffic_current_month !== false && <time className="mono-meta" dateTime={sampled} title={formatDateTime(sampled)}>
-        {formatCompactStamp(sampled, !stale && !node.traffic_stale)} 采样
+        {formatCompactStamp(sampled)} 采样
       </time>}
     </div>
     <div className="duty-measure">
@@ -140,17 +140,10 @@ export function Overview({ snapshot, auth, locked, stale, now, onAction, onNode,
   const events = snapshot.events.slice(0, 4)
   const strategy = snapshot.scheduling_strategy ? STRATEGY_LABELS[snapshot.scheduling_strategy] || snapshot.scheduling_strategy : null
 
-  const billingSummary = auth.billing_enabled ? (() => {
-    const total = snapshot.summary?.total_billing_usd
-    if (typeof total === 'number' && Number.isFinite(total)) return { amount: total, partial: Boolean(snapshot.summary?.billing_incomplete) }
-    const values = snapshot.accounts.map(a => a.billing?.amount).filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
-    if (!values.length) return null
-    return { amount: values.reduce((a, b) => a + b, 0), partial: values.length < snapshot.accounts.length }
-  })() : null
-
   const fleet = [...snapshot.accounts].sort((a, b) =>
     Number(b.key === snapshot.duty) - Number(a.key === snapshot.duty) || (a.priority ?? 100) - (b.priority ?? 100))
   const totalFleetTraffic = fleet.reduce((sum, node) => sum + (node.traffic_current_month === false || node.traffic_gb == null ? 0 : node.traffic_gb), 0)
+  const totalFleetQuota = fleet.reduce((sum, node) => sum + (node.traffic_threshold_gb > 0 ? node.traffic_threshold_gb : 0), 0)
 
   return <>
     <PageHeader title="总览" controls={!moving && <>
@@ -189,7 +182,7 @@ export function Overview({ snapshot, auth, locked, stale, now, onAction, onNode,
               <span className="probe-summary" data-tone={probe?.ok ? 'emerald' : 'slate'}>
                 <span className="signal-dot" aria-hidden="true" />
                 <strong>{probe ? 'TCP 端口可达' : 'TCP 探测未知'}</strong>
-                {probe && <time className="mono-meta" dateTime={probe.checked_at} title={formatDateTime(probe.checked_at)}>· {formatCompactStamp(probe.checked_at, true)} 探测</time>}
+                {probe && <time className="mono-meta" dateTime={probe.checked_at} title={formatDateTime(probe.checked_at)}>· {formatCompactStamp(probe.checked_at)} 探测</time>}
               </span>
               {(duty.region || duty.eip) && <span className="duty-endpoint mono-meta">
                 {[duty.region, duty.eip ? duty.eip + (duty.service_port ? ':' + duty.service_port : '') : ''].filter(Boolean).join(' · ')}
@@ -242,14 +235,15 @@ export function Overview({ snapshot, auth, locked, stale, now, onAction, onNode,
           </ul> : <Empty text="暂无受管节点" />}
           <div className="overview-card-footer">
             <span className="overview-card-footer-meta mono-meta">
-              <strong className="overview-footer-lead">{snapshot.accounts.length} 节点</strong>
+              <strong className="overview-footer-lead">集群合计</strong>
+              <span aria-hidden="true">·</span>
+              <span>{snapshot.accounts.length} 节点</span>
               <span aria-hidden="true">·</span>
               <span className="overview-footer-elig">{stale ? `上次 ${candidates.length} 节点可接管` : `${candidates.length} 节点可接管`}</span>
               {strategy && <><span aria-hidden="true">·</span><span>{strategy}</span></>}
             </span>
             <span className="mono-meta">
-              合计 <b>{formatNumber(totalFleetTraffic, 1)} GB</b>
-              {billingSummary && <> · <b>{formatUsd(billingSummary.amount)}</b>{billingSummary.partial ? ' 部分' : ''}</>}
+              <b>{formatNumber(totalFleetTraffic, 1)}</b>{totalFleetQuota > 0 ? ` / ${formatNumber(totalFleetQuota, Number.isInteger(totalFleetQuota) ? 0 : 1)}` : ''} GB
             </span>
           </div>
         </Panel>

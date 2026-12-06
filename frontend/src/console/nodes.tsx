@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import type { AccountStatus, AuthMeResponse, StatusResponse } from '@/types/api'
-import { formatGb, formatHours, formatNumber, formatUsd, getObsStatusMeta } from '@/utils/format'
+import { formatGb, formatNumber, formatUsd, getObsStatusMeta } from '@/utils/format'
 import { Empty, formatCompactStamp, NodeCdtMeter, Notice, PageHeader, Panel, Segmented } from './shared'
 import { eligibilityReason, messageOf, nodeName, probeOf } from './state'
 import { useLastPresent } from './motion'
@@ -285,36 +285,44 @@ function NodeDetails({ node, current, auth, locked, breaker, stale, maxAge, now,
       <h3>连接与接管</h3>
       <dl className="detail-facts">
         <Fact name="实例观测" value={formatCompactStamp(node.observed_at)} mono />
-        <Fact name="TCP 探测" value={probe ? (probe.ok ? '端口可达' : '端口不可达') + ' · ' + formatCompactStamp(probe.checked_at, true) : '未知'} mono />
+        <div>
+          <dt>TCP 探测</dt>
+          <dd>
+            <span className="probe-summary" data-tone={probe?.ok ? 'emerald' : probe?.ok === false ? 'rose' : 'slate'}>
+              <span className="signal-dot" aria-hidden="true" />
+              <span>{probe ? (probe.ok ? '端口可达' : '端口不可达') : '未知'}</span>
+              {probe && <time className="mono-meta" dateTime={probe.checked_at}>· {formatCompactStamp(probe.checked_at)}</time>}
+            </span>
+          </dd>
+        </div>
         {node.eip && <Fact name="公网地址" value={node.eip + (node.service_port ? ':' + node.service_port : '')} mono />}
         {node.eip_bound != null && <Fact name="公网 IP" value={node.eip_bound ? '已绑定' : '未绑定'} />}
         {node.duty_on != null && <Fact name="ECS 当班标签" value={node.duty_on ? 'duty=on' : '未标记'} mono />}
-        <Fact name="接管资格" value={stale ? '待确认' : current ? '当班' : reasons.length ? '不可接管' : '可接管'} />
+        <Fact name="接管资格" value={stale ? '待确认' : current ? '—' : reasons.length ? '不可接管' : '可接管'} />
       </dl>
       {!!reasons.length && <ul className="reason-list">{reasons.map(reason => <li key={reason}>{eligibilityReason(node, reason)}</li>)}</ul>}
     </section>
     <section>
       <div className="detail-section-head"><h3>本月用量</h3><Button variant="ghost" size="sm" onClick={() => onUsage(node.key)}>用量曲线 <ArrowRight size={14} /></Button></div>
       <dl className="detail-facts">
-        <Fact name="CDT 流量" value={(node.traffic_current_month === false ? '本月暂无采样' : formatGb(node.traffic_gb, 1)) +
-          (node.traffic_threshold_gb > 0 ? ' / ' + formatGb(node.traffic_threshold_gb, 0) : '')} mono />
+        <Fact name="CDT 流量" value={node.traffic_current_month === false ? '本月暂无采样' : formatNumber(node.traffic_gb, 1) +
+          (node.traffic_threshold_gb > 0 ? ' / ' + formatNumber(node.traffic_threshold_gb, Number.isInteger(node.traffic_threshold_gb) ? 0 : 1) : '') + ' GB'} mono />
         <Fact name="CDT 采样" value={formatCompactStamp(node.traffic_updated_at) + (node.traffic_stale ? ' · 已过期' : '')} mono />
-        <Fact name="运行时长" value={formatHours(node.runtime_hours) + (node.runtime_limit_hours > 0 ? ' / ' + formatHours(node.runtime_limit_hours) : '')} mono />
         {auth.realtime_traffic_enabled && <>
-          <Fact name={realtime?.provider || '实时流量'} value={formatGb(realtime?.gb, 1)} mono />
+          <Fact name={`实时流量${realtime?.provider ? '（' + realtime.provider + '）' : ''}`} value={formatGb(realtime?.gb, 1)} mono />
           <Fact name="实时流量采样" value={formatCompactStamp(realtime?.updated_at) + (realtime?.stale ? ' · 已过期' : '')} mono />
         </>}
+        <Fact name="运行时长" value={formatNumber(node.runtime_hours, 1) + (node.runtime_limit_hours > 0 ? ' / ' + formatNumber(node.runtime_limit_hours, Number.isInteger(node.runtime_limit_hours) ? 0 : 1) : '') + ' h'} mono />
       </dl>
       {node.traffic_error && <Notice tone="amber">{node.traffic_error}</Notice>}
       {auth.realtime_traffic_enabled && realtime?.error && <Notice tone="amber">{realtime.error}</Notice>}
     </section>
     {auth.billing_enabled && <section>
-      <div className="detail-section-head"><h3>月度账单</h3><Button variant="outline" size="sm" disabled={locked || refreshing} onClick={billRefresh}><RefreshCw size={14} />刷新账单</Button></div>
+      <div className="detail-section-head"><h3>月度账单</h3><Button variant="outline" className="action-secondary" disabled={locked || refreshing} onClick={billRefresh}><RefreshCw size={14} />刷新账单</Button></div>
       <dl className="detail-facts">
-        <Fact name="账单金额" value={formatUsd(bill?.amount, bill?.currency ?? undefined)} mono />
-        {bill?.highwater != null && bill.highwater !== bill.amount && <Fact name="已观测峰值" value={formatUsd(bill.highwater, bill.currency ?? undefined)} mono />}
-        {bill?.threshold_usd != null && <Fact name="账单护栏" value={formatUsd(bill.threshold_usd)} mono />}
+        <Fact name="当前账单" value={formatUsd(bill?.amount, bill?.currency ?? undefined) + (bill?.threshold_usd != null ? ' / ' + formatUsd(bill.threshold_usd).replace(/\.00$/, '') : '')} mono />
         <Fact name="最近查询" value={formatCompactStamp(bill?.queried_at)} mono />
+        {bill?.highwater != null && bill.highwater !== bill.amount && <Fact name="已观测峰值" value={formatUsd(bill.highwater, bill.currency ?? undefined)} mono />}
       </dl>
       {bill?.summary && <p className="bill-summary">{bill.summary}</p>}
       {bill?.error && <Notice tone="amber">{bill.error}</Notice>}
@@ -324,7 +332,7 @@ function NodeDetails({ node, current, auth, locked, breaker, stale, maxAge, now,
       <Fact name="实例 ID" value={node.instance_id} mono /><Fact name="接管优先级" value={node.priority} mono />
     </dl></section>
     {!current && !stale && !auth.read_only && <div className="detail-footer">
-      <Button disabled={locked || breaker || reasons.length > 0} onClick={() => onSwitch(node.key)}><ArrowLeftRight size={15} />切换到此节点</Button>
+      <Button variant="default" className="action-primary" disabled={locked || breaker || reasons.length > 0} onClick={() => onSwitch(node.key)}><ArrowLeftRight size={14} />切换到此节点</Button>
       {breaker && <span>全局保护停机中</span>}
     </div>}
   </div>

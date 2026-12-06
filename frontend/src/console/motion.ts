@@ -17,7 +17,7 @@ export function useMotionInput() {
   }, [])
 }
 
-export function useSelectionMarker<T extends HTMLElement>(value: string) {
+export function useSelectionMarker<T extends HTMLElement>(value: string, mode: 'pill' | 'underline' = 'pill') {
   const track = useRef<T>(null)
   const marker = useRef<HTMLSpanElement>(null)
 
@@ -27,16 +27,24 @@ export function useSelectionMarker<T extends HTMLElement>(value: string) {
     if (!active) return
     const bounds = container.getBoundingClientRect()
     const item = active.getBoundingClientRect()
+    if (!bounds.width) return
     const left = Math.max(0, item.left - bounds.left)
     const right = Math.max(0, bounds.right - item.right)
-    indicator.style.clipPath = `inset(0 ${right}px 0 ${left}px round var(--marker-radius, 0px))`
+    if (mode === 'underline') {
+      const scaleX = Math.max(0, item.width / bounds.width)
+      indicator.style.clipPath = ''
+      indicator.style.transform = `translate3d(${left.toFixed(2)}px, 0, 0) scaleX(${scaleX.toFixed(5)})`
+    } else {
+      indicator.style.transform = ''
+      indicator.style.clipPath = `inset(0 ${right.toFixed(2)}px 0 ${left.toFixed(2)}px round var(--marker-radius, 5px))`
+    }
   }
 
   useLayoutEffect(() => {
     const container = track.current
     const indicator = marker.current
     if (container && indicator) placeMarker(container, indicator)
-  }, [value])
+  }, [value, mode])
 
   useEffect(() => {
     const container = track.current
@@ -48,7 +56,7 @@ export function useSelectionMarker<T extends HTMLElement>(value: string) {
       if (item !== indicator) observer.observe(item)
     }
     return () => observer.disconnect()
-  }, [])
+  }, [mode])
 
   return { track, marker }
 }

@@ -258,7 +258,9 @@ const TrafficPlot = memo(function TrafficPlot({ series, threshold, order, endLab
   const config: ChartConfig = Object.fromEntries(visible.map(item => [item.id, { label: item.name, color: item.color }]))
   const left = rows[0].time
   const right = rows.at(-1)!.time
-  const xBounds: [number, number] = left === right ? [left - hour / 2, right + hour / 2] : [left, right]
+  const dayStart = Math.floor((left + shanghaiOffset) / day) * day - shanghaiOffset
+  const domainLeft = right - left >= day && left - dayStart < day * 0.5 ? dayStart : left
+  const xBounds: [number, number] = left === right ? [left - hour / 2, right + hour / 2] : [domainLeft, right]
   const quota = threshold != null && Number.isFinite(threshold) && threshold > 0 ? threshold : 0
   const maxData = Math.max(...visible.map(item => item.samples.reduce((max, sample) => Math.max(max, sample.gb), 0)), 1)
   const valueTicks = yScaleTicks(maxData, quota)
@@ -277,6 +279,7 @@ const TrafficPlot = memo(function TrafficPlot({ series, threshold, order, endLab
     <div className="usage-readout">{latest ? <div className="usage-reading">
       <div className="usage-reading-primary">
         <div className="usage-value">{numberReading.format(latest.gb)} <span>GB</span></div>
+        <span className="usage-scope-tag">{visible[0].name}</span>
         {latestPct != null && <div className="usage-reading-meta mono-meta">
           <span className="meta-sep" aria-hidden="true">·</span>
           <span>{latestPct.toFixed(1)}% · {latest.gb < quota ? '余 ' + formatGb(quota - latest.gb, 1) : '已达阈值'}</span>
@@ -309,8 +312,9 @@ const TrafficPlot = memo(function TrafficPlot({ series, threshold, order, endLab
         <CartesianGrid vertical={false} stroke="var(--chart-grid)" strokeOpacity={1} />
         <XAxis dataKey="time" type="number" domain={xBounds} tick={axisText} tickLine={false} axisLine={false} tickMargin={10}
           height={26} padding={{ left: 16, right: 16 }} ticks={ticksX} tickFormatter={value => formatAxisDate(Number(value), showHours)} />
-        <YAxis width={44} tick={axisText} tickLine={false} axisLine={false} tickMargin={10} ticks={valueTicks}
-          tickFormatter={value => numberAxis.format(value)} domain={[0, topDomain]} />
+        <YAxis width={38} tick={{ ...axisText, textAnchor: 'end' }} tickLine={false} axisLine={false} tickMargin={8} ticks={valueTicks}
+          tickFormatter={value => numberAxis.format(Number(value))} domain={[0, topDomain]} />
+        <text x={34} y={11} textAnchor="end" fill="var(--muted-foreground)" fontSize={10.5} fontFamily="var(--font-mono)">GB</text>
         {quota > 0 && <ReferenceLine y={quota} stroke="var(--warn)" strokeOpacity={0.78} strokeDasharray="4 4" strokeWidth={1.25}
           label={{ content: props => <ThresholdLabel {...props} label={(compare ? '单节点阈值 ' : '阈值 ') + numberAxis.format(quota) + ' GB'} /> }} />}
         {resets.map(time => <ReferenceLine key={time} x={time} stroke="var(--muted-foreground)" strokeDasharray="2 4"
@@ -400,7 +404,7 @@ function MonthlyTable({ data, billing, metric, regions }: {
       {months.map(month => <TableHead className={month === latestMonth ? 'text-right mono-meta usage-col-latest' : 'text-right mono-meta'} scope="col" key={month}>
         {month === currentMonthStr && <span className="month-mtd-tag">本月</span>}{month}
       </TableHead>)}
-      <TableHead scope="col" className="text-right usage-col-sum">近 {months.length} 月累计</TableHead>
+      <TableHead scope="col" className="text-right usage-col-sum">近 {months.length} 个月累计</TableHead>
     </TableRow></TableHeader>
     <TableBody>{data.accounts.map(account => {
       const sum = rowSums.get(account.key)
@@ -535,13 +539,11 @@ export function Analytics({ order, billing, snapshot, initialAccount, locked, on
     <div className="usage-stack">
       <div ref={usagePanel} className="usage-measure"><Panel className="usage-panel">
         <div className="usage-panel-head">
-          <div className="usage-panel-title-group">
-            <h2>CDT 累计流量</h2>
+          <h2>CDT 累计流量</h2>
+          <div className="usage-filters">
             {options.length > 1 && <ChoiceMenu label="流量节点" value={selectedAccount} className="usage-node-choice"
               choices={[{ value: '', label: '全部节点' }, ...options.map(node => ({ value: node.account, label: node.name }))]}
               onChange={next => { markFilterChange(range); setSelection(next) }} />}
-          </div>
-          <div className="usage-filters">
             <Segmented value={range} options={ranges} onChange={next => { markFilterChange(range); setRange(next) }} label="流量时间范围" />
           </div>
         </div>

@@ -107,7 +107,7 @@ function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stal
   auth: AuthMeResponse; children: ReactNode; active: ConsoleScreen; navigate: (tab: ConsoleScreen) => void; themeNode: ReactNode;
   snapshotTime?: string | null; stale: boolean; error: string; refresh: () => void; refreshing: boolean
 }) {
-  const { track, marker } = useSelectionMarker<HTMLElement>(active)
+  const { track, marker } = useSelectionMarker<HTMLElement>(active, 'underline')
   return <div className="console-layout">
     <a className="skip-link" href="#main-content" onClick={event => {
       event.preventDefault()
@@ -128,7 +128,7 @@ function Shell({ auth, children, active, navigate, themeNode, snapshotTime, stal
             title={snapshotTime ? '快照更新于 ' + formatDateTime(snapshotTime) : '刷新状态快照'}><RefreshCw className="snapshot-refresh-icon" size={15} strokeWidth={1.5} /></Button>
           {themeNode}
           <DropdownMenu>
-            <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="tool-icon-btn" aria-label="系统菜单" title="系统菜单"><Settings2 size={15} strokeWidth={1.5} /></Button></DropdownMenuTrigger>
+            <DropdownMenuTrigger asChild><Button variant="ghost" size="icon" className="tool-icon-btn" data-active={active === 'settings' || active === 'telegram' || undefined} aria-label="系统菜单" title="系统菜单"><Settings2 size={15} strokeWidth={1.5} /></Button></DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               <DropdownMenuItem onSelect={() => navigate('settings')}><Settings2 size={15} />系统配置</DropdownMenuItem>
               {auth.telegram_enabled && <DropdownMenuItem onSelect={() => navigate('telegram')}><SquareTerminal size={15} />Telegram 发件箱</DropdownMenuItem>}
@@ -271,10 +271,10 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
           <AlertDialogDescription className="operation-description">
             {display.request.kind === 'switch' && !display.duty ? '调度器将启动符合接管条件的节点并探测 TCP 端口。' : confirm.description}
           </AlertDialogDescription>
-          {display.request.kind === 'breaker' && <div className="confirm-field"><Label htmlFor="breaker-token">输入 CONFIRM 确认操作</Label><Input id="breaker-token" autoComplete="off" value={display.token}
+          {display.request.kind === 'breaker' && <div className="confirm-field"><Label htmlFor="breaker-token">输入 CONFIRM 确认操作</Label><Input id="breaker-token" className="mono-meta" placeholder="CONFIRM" autoComplete="off" value={display.token}
             onChange={event => setToken(event.target.value)} onKeyDown={confirmOnEnter} /></div>}
-          <AlertDialogFooter className="operation-actions"><AlertDialogCancel variant="ghost" disabled={busy}>取消</AlertDialogCancel>
-            <Button className={display.request.kind === 'breaker' ? 'danger-solid' : ''} disabled={cannotSubmit} onClick={runOperation}>{busy ? '提交中…' : confirm.button}</Button>
+          <AlertDialogFooter className="operation-actions"><AlertDialogCancel variant="outline" className="action-secondary" disabled={busy}>取消</AlertDialogCancel>
+            <Button className={display.request.kind === 'breaker' ? 'danger-solid' : 'action-primary'} disabled={cannotSubmit} onClick={runOperation}>{busy ? '提交中…' : confirm.button}</Button>
           </AlertDialogFooter>
         </>}
       </AlertDialogContent>

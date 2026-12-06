@@ -95,21 +95,21 @@ const stateBySnapshot: Record<string, NodeId> = {
   DEGRADED_ZERO: 'zero',
 }
 
-// Avionics schematic coordinates (zero-fluff compact 148x44 modules + wide 60px routing gutters)
-// Lane labels x=0..38, dedicated left breaker bus x=72, swimlane bands x=110..1054.
-const NODE_W = 148
-const NODE_H = 44
+// Avionics schematic coordinates (classic 3:1 compact 138x46 dial modules + wide 60px routing gutters)
+// Lane labels x=0..38, dedicated left breaker bus x=68, swimlane bands x=108..1024.
+const NODE_W = 138
+const NODE_H = 46
 const COL_1_X = 124
-const COL_PITCH = 188
-const ROW_Y: Record<1 | 2 | 3, number> = { 1: 57, 2: 179, 3: 301 }
-const BAND_X = 110
-const BAND_W = 944
-const BAND_H = 62
+const COL_PITCH = 186
+const ROW_Y: Record<1 | 2 | 3, number> = { 1: 58, 2: 180, 3: 302 }
+const BAND_X = 108
+const BAND_W = 916
+const BAND_H = 66
 const BAND_Y: Record<1 | 2 | 3, number> = { 1: 48, 2: 170, 3: 292 }
-const LEFT_RAIL_X = 72
+const LEFT_RAIL_X = 68
 const TOP_RAIL_Y = 18
-const MID_12_Y = 140
-const MID_23_Y = 262
+const MID_12_Y = 142
+const MID_23_Y = 264
 const END_GAP = 2.5
 
 function nodeRect(spec: Pick<NodeSpec, 'row' | 'col'>) {
@@ -206,7 +206,7 @@ function edgeColorVar(state: EdgeVisual): string {
 
 function edgeArrowColorVar(state: EdgeVisual): string {
   if (state === 'done') return 'var(--sm-edge-done)'
-  if (state === 'active') return 'var(--sm-edge-active)'
+  if (state === 'active') return 'var(--sm-edge-pulse)'
   if (state === 'danger') return 'var(--sm-edge-danger)'
   if (state === 'ready' || state === 'upcoming') return 'var(--sm-arrow-ready)'
   return 'var(--sm-arrow-dim)'
@@ -298,17 +298,32 @@ const BoundsAnchorNode = memo(function BoundsAnchorNode() {
   return <div className="av-bounds-anchor" aria-hidden="true" />
 })
 
+function trimEndPoint(points: Point[], trimPx: number): Point[] {
+  if (points.length < 2) return points
+  const next = points.map(p => ({ ...p }))
+  const prev = next[next.length - 2]
+  const last = next[next.length - 1]
+  const dx = last.x - prev.x
+  const dy = last.y - prev.y
+  const len = Math.hypot(dx, dy)
+  if (len > trimPx + 4) {
+    last.x -= (dx / len) * trimPx
+    last.y -= (dy / len) * trimPx
+  }
+  return next
+}
+
 const CircuitEdge = memo(function CircuitEdge({ id, data, markerEnd }: EdgeProps<Edge<CircuitEdgeData, 'circuit'>>) {
   if (!data?.waypoints?.length) return null
   const path = roundedOrthogonalPath(data.waypoints, 8)
+  const pulsePath = data.animatePulse ? roundedOrthogonalPath(trimEndPoint(data.waypoints, 8), 8) : ''
   const stroke = edgeColorVar(data.state)
   const strokeWidth = data.state === 'active' || data.state === 'danger' ? 1.5
-    : data.state === 'done' ? 1.2
-    : data.state === 'ready' || data.state === 'upcoming' ? 1.1
-    : 1.0
-  const dash = data.branch && data.state !== 'done' && data.state !== 'active' && data.state !== 'danger'
-    ? '4 3.5'
-    : undefined
+    : data.state === 'done' ? 1.25
+    : data.state === 'ready' || data.state === 'upcoming' ? 1.15
+    : 1.05
+  // Keep conditional branch transitions dashed even when traversed so legend `--- 条件转移` holds 100%
+  const dash = data.branch ? '4 3.5' : undefined
 
   return <>
     <BaseEdge
@@ -323,9 +338,10 @@ const CircuitEdge = memo(function CircuitEdge({ id, data, markerEnd }: EdgeProps
         strokeLinejoin: 'round',
       }}
     />
-    {data.animatePulse && (
-      <circle r="2.75" className="av-edge-pulse" fill={stroke} aria-hidden="true">
-        <animateMotion dur="1.75s" repeatCount="indefinite" path={path} />
+    {data.animatePulse && pulsePath && (
+      <circle r="2.8" className="av-edge-pulse" fill={data.state === 'danger' ? 'var(--sm-edge-danger)' : 'var(--sm-edge-pulse)'} aria-hidden="true">
+        <animateMotion dur="1.75s" repeatCount="indefinite" path={pulsePath} />
+        <animate attributeName="opacity" values="0;1;1;0" keyTimes="0;0.18;0.74;1" dur="1.75s" repeatCount="indefinite" />
       </circle>
     )}
     {data.label && data.labelAt && (
@@ -390,16 +406,17 @@ function buildFlowElements(
     { id: 'label-handover', type: 'laneLabel', position: { x: 0, y: BAND_Y[2] }, data: { label: '交接', active: activeLane === 'handover' }, style: { width: 38, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
     { id: 'label-protection', type: 'laneLabel', position: { x: 0, y: BAND_Y[3] }, data: { label: '保护', active: activeLane === 'protection' }, style: { width: 38, height: BAND_H }, zIndex: -5, draggable: false, selectable: false, focusable: false },
   ]
+  const laneBandWidth = (maxCol: number) => COL_1_X + (maxCol - 1) * COL_PITCH + NODE_W + 16 - BAND_X
   const laneBands: Node<SwimlaneNodeData, 'swimlane'>[] = [
-    { id: 'lane-running', type: 'swimlane', position: { x: BAND_X, y: BAND_Y[1] }, data: { label: '稳态', active: activeLane === 'running' }, style: { width: BAND_W, height: BAND_H }, zIndex: -10, draggable: false, selectable: false, focusable: false },
+    { id: 'lane-running', type: 'swimlane', position: { x: BAND_X, y: BAND_Y[1] }, data: { label: '稳态', active: activeLane === 'running' }, style: { width: laneBandWidth(4), height: BAND_H }, zIndex: -10, draggable: false, selectable: false, focusable: false },
     { id: 'lane-handover', type: 'swimlane', position: { x: BAND_X, y: BAND_Y[2] }, data: { label: '交接', active: activeLane === 'handover' }, style: { width: BAND_W, height: BAND_H }, zIndex: -10, draggable: false, selectable: false, focusable: false },
-    { id: 'lane-protection', type: 'swimlane', position: { x: BAND_X, y: BAND_Y[3] }, data: { label: '保护', active: activeLane === 'protection' }, style: { width: BAND_W, height: BAND_H }, zIndex: -10, draggable: false, selectable: false, focusable: false },
+    { id: 'lane-protection', type: 'swimlane', position: { x: BAND_X, y: BAND_Y[3] }, data: { label: '保护', active: activeLane === 'protection' }, style: { width: laneBandWidth(3), height: BAND_H }, zIndex: -10, draggable: false, selectable: false, focusable: false },
   ]
 
   const topAnchor: Node = {
     id: 'bounds-top',
     type: 'boundsAnchor',
-    position: { x: (BAND_X + BAND_W) / 2, y: 4 },
+    position: { x: (BAND_X + BAND_W) / 2, y: -12 },
     data: {},
     style: { width: 1, height: 1 },
     zIndex: -20,
@@ -487,8 +504,8 @@ function buildFlowElements(
       zIndex: state === 'active' || state === 'danger' ? 12 : state === 'done' ? 10 : 8,
       markerEnd: {
         type: MarkerType.ArrowClosed,
-        width: 11,
-        height: 11,
+        width: 12,
+        height: 12,
         color: arrowColor,
       },
       data: {
@@ -547,7 +564,7 @@ function buildFlowElements(
   ))
 
   // S2 -> T1 (恢复): crisp orthogonal step entering right-side top port of T1
-  const zTargetX = r.qualify.left + 124
+  const zTargetX = r.qualify.left + 114
   edges.push(makeEdge(
     'zero-qualify',
     'zero',
@@ -858,7 +875,7 @@ export function SchedulerStatus({ snapshot, now, stale, error, retry }: {
         <span className="scheduler-page-state">{statusHeading}</span>
         {elapsed && <><span className="meta-sep" aria-hidden="true">·</span><span className="mono-meta muted-meta">已耗时 {elapsed}</span></>}
         {snapshot?.generated_at && <><span className="meta-sep" aria-hidden="true">·</span><time className="mono-meta muted-meta" dateTime={snapshot.generated_at} title={formatDateTime(snapshot.generated_at)}>
-          {formatCompactStamp(snapshot.generated_at, true)} 更新
+          {formatCompactStamp(snapshot.generated_at)} 更新
         </time></>}
         {!snapshot && error && <Button variant="outline" size="sm" onClick={retry}>重试</Button>}
       </div>
