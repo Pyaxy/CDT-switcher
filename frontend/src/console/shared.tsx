@@ -2,9 +2,7 @@ import type { CSSProperties, ReactNode } from 'react'
 import { AlertCircle, AlertTriangle, ArrowLeftRight, RotateCcw, ShieldAlert, SquareTerminal } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Card } from '@/components/ui/card'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { cn } from '@/utils/classes'
 import { useSelectionMarker } from './motion'
 import { clampPct, formatDateTime, formatNumber } from '@/utils/format'
 
@@ -23,21 +21,6 @@ export const Brand = () => (
 
 export function PageHeader({ title, controls }: { title: string; controls?: ReactNode }) {
   return <header className="page-heading"><h1>{title}</h1>{controls && <div className="page-actions">{controls}</div>}</header>
-}
-
-/**
- * @deprecated Cardless-by-default architecture ("非必要不卡片").
- * Prefer `<Section>` from `./primitives` for all new views.
- */
-export function Panel({ children, className, id }: { children: ReactNode; className?: string; id?: string }) {
-  return <Card id={id} className={cn('panel', className)}>{children}</Card>
-}
-
-/**
- * @deprecated Prefer `<Section title="..." level="major|sub">` from `./primitives`.
- */
-export function PanelHead({ title, children, detail }: { title: string; children?: ReactNode; detail?: string }) {
-  return <div className="panel-head"><div><h2>{title}</h2>{detail && <p>{detail}</p>}</div>{children}</div>
 }
 
 export function StatusBadge({ tone = 'slate', children, dot = true }: { tone?: string; children: ReactNode; dot?: boolean }) {

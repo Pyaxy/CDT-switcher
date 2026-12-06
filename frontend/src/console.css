@@ -364,22 +364,6 @@
 
 .view-stack { display: grid; gap: 32px; min-width: 0; }
 .section-banner { margin-bottom: 18px; }
-/* Cardless-by-Default ("非必要不卡片"): hierarchy via typography scale + 1px rules */
-.panel {
-  min-width: 0;
-  padding: 0;
-  gap: 0;
-  border: 0;
-  border-radius: 0;
-  --tw-ring-shadow: 0 0 #0000;
-  box-shadow: none;
-  background: transparent;
-  color: var(--foreground);
-  overflow: visible;
-}
-.panel-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; min-height: 36px; padding: 0 0 11px 0; border-bottom: 1px solid var(--rule-section); }
-.panel-head h2 { font-size: 16px; font-weight: 650; letter-spacing: -.022em; color: var(--foreground); }
-.panel-head p { color: var(--muted-foreground); margin-top: 2px; font-size: 12px; }
 
 .notice { --tone: var(--ink-soft); --tint: var(--muted); display: flex; align-items: center; gap: 10px; padding: 11px 14px; border-radius: 8px; background: var(--tint); color: var(--tone); border: 1px solid color-mix(in srgb, var(--tone) 24%, transparent); font-size: 13px; overflow-wrap: anywhere; }
 .notice > svg { flex: none; }

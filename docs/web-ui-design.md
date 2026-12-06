@@ -67,9 +67,11 @@ CDT-switcher Web UI 采用 **Cardless Swiss Telemetry（无卡片仪器画布）
 
 ---
 
-## 5. 可复用原语控件速查（`frontend/src/console/primitives.tsx`）
+## 5. 可复用组件库速查
 
-开发新页面或拓展功能（例如在「系统」页新增周期汇总报告、节点健康摘要等）时，优先直接组合以下原语，禁止重新手写外包卡片或 `<Panel>`：
+开发新页面或拓展功能（例如在「系统」页新增周期汇总报告、节点健康摘要等）时，直接从以下两层已对齐主题风格的可复用组件中组合，禁止重新手写圆角卡片外框：
+
+### 5.1 无卡片排版与遥测原语（`frontend/src/console/primitives.tsx`）
 
 | 场景需求 | 选用原语 | 关键 Props 与示例 |
 | :--- | :--- | :--- |
@@ -81,7 +83,20 @@ CDT-switcher Web UI 采用 **Cardless Swiss Telemetry（无卡片仪器画布）
 | 空间图纸/拓扑画布视口 | `<ViewportFrame>` | 仅用于状态机等需要 `1px` 图纸框的画布，**禁止当作内容卡片** |
 | 全池/多段配额仪表条 | `PoolQuotaBar` | 参考 `pool-quota-bar.tsx`：无缝切缝（`4px`）+ `85%` 虚线 + AlDente `±5px` 保护针 + hover 仅抬升 `.pool-seg-surface` + `createPortal` 磁吸 `HoverCard` |
 
-> `shared.tsx` 中的 `Panel` / `PanelHead` 已标记 `@deprecated`，仅作兼容保留，新代码一律使用 `primitives.tsx` 的 `<Section>`。
+### 5.2 控制台通用复合控件（`frontend/src/console/shared.tsx` & `choice-menu.tsx`）
+
+- 页面标题与动作栏：`PageHeader`
+- 状态与事件标记：`StatusBadge`、`NodeMark`、`EventKind`、`EventTime`、`formatCompactStamp`
+- 反馈与空态：`Notice`、`Pending`、`Empty`、`LogEmpty`
+- 切换与表格读数：`Segmented`、`ChoiceMenu`、`NodeCdtMeter`
+
+### 5.3 底层基础交互组件（`frontend/src/components/ui/`）
+
+仅保留与当前主题 Token 严格一致且在用的 11 个基础交互控件（已移除与无卡片规范冲突或冗余的 `card.tsx`、`progress.tsx`）：
+
+- **悬浮层**：`alert-dialog.tsx`、`dropdown-menu.tsx`、`sheet.tsx`、`sonner.tsx`（由应用直接传入 `theme`，无 `next-themes` 依赖）
+- **表单与控件**：`button.tsx`、`input.tsx`、`label.tsx`、`tabs.tsx`、`badge.tsx`
+- **数据展示**：`table.tsx`、`chart.tsx`
 
 ---
 
