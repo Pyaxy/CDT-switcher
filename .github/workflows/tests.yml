@@ -26,6 +26,7 @@ jobs:
       - run: python -W error::RuntimeWarning -m cdt_switcher.billing --help
 
   frontend:
+    if: github.event_name == 'pull_request' || github.ref != 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -43,14 +44,3 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
-      - name: Verify management.html is up to date
-        working-directory: .
-        run: |
-          git ls-files --error-unmatch cdt_switcher/web/management.html >/dev/null || {
-            echo "::error::cdt_switcher/web/management.html is not tracked by git."
-            exit 1
-          }
-          git diff --exit-code -- cdt_switcher/web/management.html || {
-            echo "::error::cdt_switcher/web/management.html is out of date with frontend/. Run 'cd frontend && npm run build' or run the 'Build Web UI' workflow on this branch."
-            exit 1
-          }

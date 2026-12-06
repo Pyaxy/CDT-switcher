@@ -101,9 +101,8 @@ export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResp
     <div className="view-stack">
       <Section title="运行环境" headerRule="none" className="settings-env-section">
         <MetricStrip
-          columns={4}
+          columns={3}
           items={[
-            { key: 'version', label: '服务版本', value: auth.version || '—' },
             {
               key: 'perm',
               label: '管理权限',
