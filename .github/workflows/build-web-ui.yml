@@ -1,0 +1,56 @@
+name: Build Web UI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "frontend/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-web-ui-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+        working-directory: frontend
+      - run: npm run typecheck
+        working-directory: frontend
+      - run: npm run build
+        working-directory: frontend
+      - name: Commit rebuilt management.html if changed
+        run: |
+          if [ -n "$(git status --porcelain -- cdt_switcher/web/management.html)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add cdt_switcher/web/management.html
+            git commit -m "chore(web-ui): rebuild management.html [skip ci]"
+            for attempt in 1 2 3; do
+              if [ "${attempt}" -gt 1 ]; then
+                echo "Rebasing onto origin/${GITHUB_REF_NAME} before push attempt ${attempt}..."
+                git pull --rebase origin "${GITHUB_REF_NAME}"
+              fi
+              if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+                exit 0
+              fi
+              echo "Push attempt ${attempt} failed."
+            done
+            echo "::error::Failed to push rebuilt management.html after 3 attempts."
+            exit 1
+          fi

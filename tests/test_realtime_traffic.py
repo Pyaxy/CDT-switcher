@@ -26,7 +26,7 @@ from cdt_switcher.realtime_traffic import (
     compute_next_state,
     parse_sample_time,
 )
-from cdt_switcher.status.snapshot import build_snapshot, collect_secrets
+from cdt_switcher.web.snapshot import build_snapshot, collect_secrets
 from tests.mock_e2e import example_config, make_world, ticks
 
 

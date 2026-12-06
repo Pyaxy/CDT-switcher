@@ -34,7 +34,9 @@ scheduling:
   # A/B 主力、C 备用：给 A/B 设置 priority: 10，C 设置 priority: 100。
   # 只影响已通过资格筛选的候选选择；不会主动从 C 回切至 A/B。
 
+# 可选 Telegram 控制与通知入口；使用 web_ui 时可设 enabled: false 或省略整个配置节。
 telegram:
+  enabled: true                    # YAML 布尔值；设为 false（或省略 telegram 节）时仅使用本地/Web 管理台运行
   bot_token: "YOUR_TELEGRAM_BOT_TOKEN"
   chat_ids: [123456789]            # 数字聊天 ID 列表；群组 ID 可为负数
   # 授权范围为整个聊天。授权群组中可发送命令的成员均可触发控制操作。
@@ -57,11 +59,18 @@ billing:
   # 空账单/失败/非 USD/过期时金额未知，告警并沿用流量和时长规则，不视为 0。
   # 账单有延迟，不能作为实时费用硬上限；节省停机后磁盘、EIP 等仍可能计费。
 
-# 可选只读状态页（默认关闭，修改后重启主程序）。
-# 仅允许绑定回环地址（127.0.0.1 或 [::1]）；远程查看请使用 SSH 本地端口转发。
-status_page:
-  enabled: false                  # YAML 布尔值；默认关闭
-  listen: "127.0.0.1:8788"        # 仅支持 127.0.0.1:<port> 或 [::1]:<port>；拒绝全网卡或非回环地址
+# 可选 Web 管理台（默认关闭，修改后重启主程序）。
+# 开启写操作（read_only: false）、配置 trusted_hosts 或开启 allow_remote 时必须设置密码；
+# 仅回环地址且 read_only: true 时可不设密码。公网访问建议通过本机 Caddy / Nginx 反代提供 HTTPS。
+web_ui:
+  enabled: false
+  listen: "127.0.0.1:8788"
+  password: ""                 # 支持明文或 python -m cdt_switcher.web hash-password 生成的 scrypt 哈希；ENV: WEB_UI_PASSWORD
+  trust_proxy: false           # 通过本机 Caddy / Nginx 反代暴露公网时设为 true
+  trusted_hosts: []            # 反代公网域名白名单，如 ["cdt.example.com"]；回环地址始终放行
+  allow_remote: false          # 默认仅绑定回环；非回环直接监听时才设为 true
+  session_ttl_hours: 168       # 登录态有效期（小时，默认 7 天）
+  read_only: false             # true 时仅开放只读观测，屏蔽所有控制操作
 
 # 可选实时流量融合（默认关闭，修改后重启主程序）。
 # 周期读取 Komari Agent 每月 1 日重置的出站计数，按 UTC+8 归账，与官方 CDT 取较高值参与保护。

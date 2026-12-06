@@ -125,6 +125,36 @@ class SchedulingTests(unittest.TestCase):
                 ticks(r)
                 self.assertEqual(j.load()["duty_account"], expected)
 
+    def test_manual_auto_switch_leaves_higher_priority_duty_node(self):
+        r, f, s, j, tg = self.world()
+        r.cfg.accounts["A"].priority = 1
+        r.cfg.accounts["B"].priority = 10
+        r.cfg.accounts["C"].priority = 20
+        f["A"].status = "Running"
+        f["A"].duty = True
+        ticks(r)
+        assert_one_running(f, "A")
+        r.submit_intent("SWITCH")
+        ticks(r)
+        assert_one_running(f, "B")
+        self.assertEqual(j.load()["duty_account"], "B")
+
+    def test_manual_auto_switch_falls_back_on_nostock(self):
+        r, f, s, j, tg = self.world()
+        r.cfg.accounts["A"].priority = 1
+        r.cfg.accounts["B"].priority = 10
+        r.cfg.accounts["C"].priority = 20
+        f["A"].status = "Running"
+        f["A"].duty = True
+        ticks(r)
+        assert_one_running(f, "A")
+        f["B"].nostock_times = 1
+        r.submit_intent("SWITCH")
+        ticks(r)
+        assert_one_running(f, "C")
+        self.assertEqual(j.load()["duty_account"], "C")
+        self.assertIn("B", r._target_backoff)
+
 
 class SchedulingConfigTests(unittest.TestCase):
     def setUp(self):
@@ -186,6 +216,8 @@ class SchedulingConfigTests(unittest.TestCase):
                     self.load(data)
 
     def test_telegram_chat_ids_require_an_integer_list(self):
+        self.data["telegram"]["enabled"] = True
+        self.data["telegram"]["bot_token"] = "12345:valid-token"
         for value in (None, "12345", 12345, [True], ["12345"], [1.5]):
             with self.subTest(value=value):
                 self.data["telegram"]["chat_ids"] = value

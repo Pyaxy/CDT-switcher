@@ -4,9 +4,9 @@
 
 ## 1. 部署准备
 
-先完成[控制台准备与最小权限](permissions.md)中的 ECS/CDT 配置和 RAM 授权。准备各账户的地域、实例 ID、RAM AccessKey、公网地址，以及 Telegram Bot Token。
+先完成[控制台准备与最小权限](permissions.md)中的 ECS/CDT 配置和 RAM 授权。准备各账户的地域、实例 ID、RAM AccessKey、公网地址，以及可选的 Telegram Bot Token 或 Web 管理台登录密码。
 
-控制机需要访问阿里云 API、Telegram API 和各实例的业务 TCP 端口。业务服务应随受管实例启动；客户端自行负责选择可用节点。一个受管实例组使用一个控制器。
+控制机需要访问阿里云 API、各实例的业务 TCP 端口，以及启用 Telegram 时的 Telegram API。业务服务应随受管实例启动；客户端自行负责选择可用节点。一个受管实例组使用一个控制器。
 
 以下安装命令在控制机的 root shell 中执行；使用 sudo 的管理员可先运行 `sudo -i`。`runuser -u cdt-switcher --` 表示以本地服务用户执行后续命令。
 
@@ -97,11 +97,15 @@ nano config.yaml
 | `accounts.<key>.eip` | 是 | 预期在实例信息中出现的公网地址。 |
 | `accounts.<key>.service_port` | 是 | 控制机探测的公网 TCP 端口。 |
 | `accounts.<key>.instance_name` | 否 | 通知显示名；未配置时使用观测到的 ECS 名称。 |
-| `telegram.bot_token` | 使用 Telegram 时 | Bot Token。 |
-| `telegram.chat_ids` | 使用 Telegram 时 | 授权聊天的数字 ID 列表。 |
+| `telegram.enabled` | 否 | 布尔值；省略时按是否填写 `bot_token` 判断。设为 `false` 或省略整个 `telegram` 节时关闭 Telegram。 |
+| `telegram.bot_token` | 启用 Telegram 时 | Bot Token。 |
+| `telegram.chat_ids` | 启用 Telegram 时 | 授权聊天的数字 ID 列表。 |
 | `billing.enabled` | 否 | 布尔值，默认 `false`；开启账单命令和每日费用汇总。 |
-| `status_page.enabled` | 否 | 布尔值，默认 `false`；开启本地只读状态页。 |
-| `status_page.listen` | 否 | 默认 `"127.0.0.1:8788"`；仅支持 `127.0.0.1` 或 `[::1]` 回环地址。 |
+| `web_ui.enabled` | 否 | 布尔值，默认 `false`；开启 Web 管理台。 |
+| `web_ui.listen` | 否 | 默认 `"127.0.0.1:8788"`；默认仅允许回环地址，设为 `allow_remote: true` 后可绑定其他地址。 |
+| `web_ui.password` | 写操作/反代/远程监听时 | 登录密码（支持明文或 `scrypt$` 哈希）；支持 `WEB_UI_PASSWORD` 环境变量覆盖。开启 `trust_proxy: true` 时也必须配置非空密码；修改密码并重启后会自动使所有旧登录会话失效。 |
+| `web_ui.trust_proxy` / `trusted_hosts` | 否 | 本机反代暴露公网时设 `trust_proxy: true`，并在 `trusted_hosts` 中配置允许的域名白名单。 |
+| `web_ui.read_only` | 否 | 布尔值，默认 `false`；设为 `true` 时仅开放只读观测并屏蔽所有控制操作。 |
 | `thresholds` | 否 | 调度、探测、历史保留及状态路径参数。 |
 
 账号键用于命令参数和本地历史记录，例如 `/switch A`、`/bill A`；运行期间应保持稳定。`chat_ids` 授权整个聊天，群组内的命令权限边界见 [Telegram 配置](permissions.md#6-telegram-bot-与聊天授权)。
@@ -128,12 +132,36 @@ thresholds:
 
 ### 3.2 可选功能
 
+- **可选 Telegram 模式**：仅使用 Web 管理台管理节点时，可在 `config.yaml` 中设置 `telegram.enabled: false` 或直接省略 `telegram` 节，控制器不会启动 Telegram 轮询与发件箱工作线程；85% 流量预警仍按月去重并写入事件日志供 Web 管理台展示。
 - **账单查询**：按[账单指南](billing.md)增加只读权限并设置 `billing.enabled: true`。
-- **只读状态页**：默认关闭（`status_page.enabled: false`，默认监听 `127.0.0.1:8788`）。仅接受严格回环地址绑定（`127.0.0.1` 或 `[::1]`，拒绝 `0.0.0.0`、`::` 等全网卡及非回环地址），仅提供只读 `GET /` 页面与 `GET /api/status` 本地快照接口，不提供任何控制操作、不触发强制云端刷新、不返回 CORS 头且不暴露凭据，并校验 `Host` 头以防 DNS 重绑定。从本机远程查看时，请使用 SSH 本地端口转发，切勿直接对公网暴露：
-  ```bash
-  ssh -N -L 8788:127.0.0.1:8788 <user>@<控制机地址>
-  ```
-  建立隧道后在本地浏览器打开 `http://127.0.0.1:8788/`（或 `http://localhost:8788/`）。
+- **Web 管理台（`web_ui`）**：默认关闭（`web_ui.enabled: false`，默认监听 `127.0.0.1:8788`）。仓库已预构建单文件前端 `cdt_switcher/web/management.html`，部署控制机**无需安装 Node.js**。
+  - **生成密码哈希**：开启写操作（`read_only: false`）、开启 `trust_proxy: true`、配置 `trusted_hosts` 或开启 `allow_remote: true` 时必须配置非空密码（免密模式仅限严格本地回环、未开启 `trust_proxy` / `trusted_hosts` / `allow_remote` 且 `read_only: true` 的场景）。修改 `web_ui.password`（或 `WEB_UI_PASSWORD`）并重启服务后，此前签发的所有登录会话会自动失效。推荐使用内置工具生成 `scrypt` 哈希填入 `web_ui.password`，或通过 systemd `Environment=WEB_UI_PASSWORD=...` 覆盖：
+    ```bash
+    runuser -u cdt-switcher -- .venv/bin/python -m cdt_switcher.web hash-password
+    ```
+  - **本地访问（SSH 本地端口转发）**：保持默认回环监听 `127.0.0.1:8788`，无需开放公网端口：
+    ```bash
+    ssh -N -L 8788:127.0.0.1:8788 <user>@<控制机地址>
+    ```
+    建立隧道后在本地浏览器打开 `http://127.0.0.1:8788/`（或 `http://localhost:8788/`）。
+  - **公网访问（本机 Caddy HTTPS 反代）**：将 `web_ui` 保持绑定 `127.0.0.1:8788`，配置 `trust_proxy: true` 与 `trusted_hosts` 白名单：
+    ```yaml
+    web_ui:
+      enabled: true
+      listen: "127.0.0.1:8788"
+      password: "scrypt$<生成的哈希>"
+      trust_proxy: true
+      trusted_hosts: ["cdt.example.com"]
+      session_ttl_hours: 168
+      read_only: false
+    ```
+    在同一台控制机配置 `/etc/caddy/Caddyfile`（Caddy 自动签发并续期 HTTPS 证书）：
+    ```caddyfile
+    cdt.example.com {
+        reverse_proxy 127.0.0.1:8788
+    }
+    ```
+  - **安全边界**：仅当 `trust_proxy: true` 且 TCP 来源为本机回环（`127.0.0.1` / `::1`）时才信任 `X-Forwarded-Proto` 和 `X-Forwarded-For`（且启用 `trust_proxy: true` 时强制要求配置非空密码）；HTTPS 反代下自动为会话 Cookie 添加 `Secure` 标记，修改 `web_ui.password` 重启后所有旧会话自动失效。内置 `Host` 白名单校验、写接口 CSRF 校验、按客户端 IP 的失败锁定（5 次锁定 10 分钟）与并发/全局限流、严格 CSP 及敏感凭据脱敏。切勿在未配置 HTTPS 反代与强密码的情况下开启 `allow_remote: true` 直接暴露公网。
 - **OOS 恢复**：按 [OOS 指南](oos-setup.md)在云端独立配置，不需要在控制器中启用开关。
 - **EventBridge Webhook**：实验性事件入口，默认关闭。启用时由部署者提供来源认证和受限的网络入口；Telegram 长轮询不需要此入口。请求体须为 JSON 对象；`detail`（如提供）须为对象，`instance_id`（顶层或 `detail` 中，如提供）须为非空字符串。无效输入返回 400，超过 64 KiB 返回 413；有效但不匹配受管实例的事件返回 200 并忽略，意图队列无法接收时返回 503。
 
@@ -217,9 +245,9 @@ systemctl status cdt-switcher --no-pager
 journalctl -u cdt-switcher -n 80 --no-pager
 ```
 
-服务应显示 `active (running)`。在 Telegram 执行 `/check`、`/traffic`，核对当班节点、实例状态及流量。使用业务客户端确认认证和实际访问正常。
+服务应显示 `active (running)`。通过 Web 管理台或 Telegram `/check`、`/traffic` 核对当班节点、实例状态及流量，并使用业务客户端确认认证和实际访问正常。
 
-需要验证切换时，在维护窗口执行 `/switch 账号键`，观察启动、探测、停机和收尾结果，再到 ECS 控制台确认原节点已进入节省停机。启用账单时执行 `/bill` 和 `/bill 账号键`。
+需要验证切换时，在维护窗口通过 Web 管理台或 Telegram `/switch 账号键` 触发切换，观察启动、探测、停机和收尾结果，再到 ECS 控制台确认原节点已进入节省停机。启用账单时可在 Web 管理台查看账单明细或执行 `/bill` 和 `/bill 账号键`。
 
 ## 6. 运行管理
 
@@ -237,7 +265,7 @@ journalctl -u cdt-switcher -n 80 --no-pager
 
 停止控制器会结束管理进程，实例保持其云端状态。`/breaker confirm` 则请求停止受管实例，控制器继续运行。
 
-日志由 systemd journal 管理。数据库中的流量和事件默认保留 180 天，运行时长按月份清理；待发送的 Telegram 通知也持久化在本地 SQLite 发件箱中，服务重启后将继续重试（极端情况下可能重复投递）；账单查询缓存保存在内存（启用阈值时预算记录写入 SQLite；开启状态页时展示快照也写入 SQLite）。保留参数见配置示例。磁盘占用可使用 `journalctl --disk-usage` 和 `du -sh /opt/cdt-switcher` 检查；全机日志保留策略由系统管理员统一设置。
+日志由 systemd journal 管理（启用 Web 管理台时，内存环形缓冲额外保留最近 1000 条已脱敏日志供界面实时查看，重启清空）。数据库中的流量和事件默认保留 180 天，运行时长按月份清理；启用 Telegram 时待发送通知持久化在本地 SQLite 发件箱中，服务重启后继续重试（极端情况下可能重复投递）；账单查询缓存保存在内存（启用阈值时预算记录写入 SQLite；开启 Web 管理台时展示快照与登录会话哈希也写入 SQLite）。保留参数见配置示例。磁盘占用可使用 `journalctl --disk-usage` 和 `du -sh /opt/cdt-switcher` 检查；全机日志保留策略由系统管理员统一设置。
 
 ### 主机重启验证
 
@@ -252,7 +280,7 @@ journalctl -u cdt-switcher -b -n 80 --no-pager
 
 ## 7. 更新代码与配置
 
-等待正在执行的切换完成，再更新控制器。以下命令逐条执行，失败时停止后续步骤：
+等待正在执行的切换完成，再更新控制器。若本次更新包含 `frontend/**` 改动，请先等待 `main` 分支上的 GitHub Actions **Build Web UI** 工作流执行成功并回写最新的 `cdt_switcher/web/management.html` 后，再在控制机上拉取部署。以下命令逐条执行，失败时停止后续步骤：
 
 ```bash
 systemctl stop cdt-switcher
@@ -278,7 +306,7 @@ systemctl status cdt-switcher --no-pager
 journalctl -u cdt-switcher -n 50 --no-pager
 ```
 
-更新前可按下一节备份。若源码存在本地修改，先检查差异；`--ff-only` 不会强行覆盖本地分支。依赖文件未变化时可跳过依赖安装。`config.yaml` 和运行状态不由 Git 跟踪，需按更新说明手动合并新增配置字段。
+更新前可按下一节备份。若源码存在本地修改，先检查差异；`--ff-only` 不会强行覆盖本地分支。依赖文件未变化时可跳过依赖安装。`config.yaml` 和运行状态不由 Git 跟踪，需按更新说明手动合并新增配置字段；如旧配置仍包含已移除的 `status_page` 配置节，控制器启动时会记录迁移告警并忽略该节，建议尽快迁移至 `web_ui` 配置节。
 
 从早期 `cdt_switcher.py` 启动方式升级时，**必须在 `systemctl start` 之前**重新安装 `cdt-switcher.service` 并执行 `systemctl daemon-reload`（否则旧 unit 仍会调用已移除的 `cdt_switcher.py`）；同时通过 `systemctl cat cdt-switcher` 检查本地 drop-in（如 `/etc/systemd/system/cdt-switcher.service.d/*.conf`）是否覆盖了 `ExecStart`，如有则将其更新为 `/opt/cdt-switcher/.venv/bin/python -m cdt_switcher /opt/cdt-switcher/config.yaml`。常规更新若确认 unit 文件未变更，可跳过重装 unit；仅修改 `config.yaml` 时，编辑后直接重启服务即可。
 
@@ -324,5 +352,6 @@ chmod 600 /opt/cdt-switcher/config.yaml
 | TCP 探测失败 | 公网地址、安全组、实例防火墙、业务监听及控制机到入口的连接。 |
 | 控制器反复停止人工启动的实例 | 检查是否处于全局保护状态；恢复服务使用 `/resume`。 |
 | 账单失败或旧数据 | 参见[账单故障排查](billing.md#7-常见问题)。 |
+| Web 管理台返回 403 / 无法登录 | 检查 `trusted_hosts` 是否包含当前域名、反代是否位于本机回环且开启 `trust_proxy: true`，以及密码配置或连续失败锁定状态。 |
 
 在提交日志用于排查前，移除密钥、Bot Token 和不需公开的资源标识。

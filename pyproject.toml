@@ -24,4 +24,4 @@ cdt-switcher-billing = "cdt_switcher.billing:main"
 include = ["cdt_switcher*"]
 
 [tool.setuptools.package-data]
-"cdt_switcher.status" = ["web/*"]
+"cdt_switcher.web" = ["management.html"]

@@ -56,6 +56,12 @@ class StateStore:
                 "queried_at TEXT, attempted_at TEXT NOT NULL, error TEXT NOT NULL, "
                 "PRIMARY KEY (account, month))"
             )
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS bill_monthly_totals ("
+                "account TEXT NOT NULL, month TEXT NOT NULL, amount TEXT, currency TEXT, "
+                "queried_at TEXT, attempted_at TEXT NOT NULL, error TEXT NOT NULL DEFAULT '', "
+                "PRIMARY KEY (account, month))"
+            )
             # 旧数据库原地迁移；按账号取最大 id，避免历史增长后相关子查询平方退化。
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS bill_budget_alerts ("
@@ -69,6 +75,10 @@ class StateStore:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_traffic_account_id "
                 "ON traffic_snapshots(account, id DESC)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_traffic_ts "
+                "ON traffic_snapshots(ts)"
             )
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)"
@@ -118,6 +128,25 @@ class StateStore:
             for name in ("counter_timezone", "source_uuid"):
                 if name not in rt_columns:
                     self._conn.execute(f"ALTER TABLE realtime_traffic ADD COLUMN {name} TEXT")
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS web_sessions ("
+                "token_hash TEXT PRIMARY KEY, "
+                "created_at REAL NOT NULL, "
+                "expires_at REAL NOT NULL, "
+                "last_seen_at REAL NOT NULL, "
+                "ip TEXT NOT NULL DEFAULT '', "
+                "ua TEXT NOT NULL DEFAULT '', "
+                "cred_version TEXT NOT NULL DEFAULT '')"
+            )
+            ws_columns = {col[1] for col in self._conn.execute("PRAGMA table_info(web_sessions)")}
+            if "cred_version" not in ws_columns:
+                self._conn.execute(
+                    "ALTER TABLE web_sessions ADD COLUMN cred_version TEXT NOT NULL DEFAULT ''"
+                )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_web_sessions_expires "
+                "ON web_sessions(expires_at)"
+            )
             self._conn.commit()
 
     def add_runtime(self, account: str, seconds: int) -> None:
@@ -245,6 +274,99 @@ class StateStore:
             self._conn.commit()
             return cursor.rowcount == 1
 
+    def save_bill_monthly_total(
+        self,
+        account: str,
+        month: str,
+        amount: Optional[Decimal],
+        currency: Optional[str] = "USD",
+        error: str = "",
+        queried_at: Optional[str] = None,
+    ) -> None:
+        """持久化每月账单金额（无论是否启用预算护栏）；失败时保留上次已知金额。"""
+        stamp = clock.now_iso()
+        err_text = str(error or "")[:300]
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT amount, currency, queried_at FROM bill_monthly_totals "
+                "WHERE account = ? AND month = ?",
+                (account, month),
+            ).fetchone()
+            old_amount, old_currency, old_queried_at = row or (None, None, None)
+            if err_text:
+                new_amount = old_amount
+                new_currency = old_currency
+                new_queried_at = old_queried_at
+            else:
+                new_queried_at = str(queried_at) if queried_at is not None else stamp
+                if amount is not None:
+                    dec = amount if isinstance(amount, Decimal) else Decimal(str(amount))
+                    if not dec.is_finite() or dec < 0:
+                        raise ValueError("无效月账单金额")
+                    new_amount = str(dec)
+                    new_currency = str(currency).strip().upper() if currency else None
+                else:
+                    new_amount = None
+                    new_currency = None
+            self._conn.execute(
+                "INSERT OR REPLACE INTO bill_monthly_totals "
+                "(account, month, amount, currency, queried_at, attempted_at, error) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (account, month, new_amount, new_currency, new_queried_at, stamp, err_text),
+            )
+            self._conn.commit()
+
+    @staticmethod
+    def _row_to_bill_monthly_total(account: str, month: str, row: tuple) -> dict:
+        amount: Optional[Decimal] = None
+        if row[0] is not None:
+            try:
+                dec = Decimal(str(row[0]))
+                if dec.is_finite():
+                    amount = dec
+            except Exception:
+                amount = None
+        return {
+            "account": str(account),
+            "month": str(month),
+            "amount": amount,
+            "currency": str(row[1]) if row[1] is not None else None,
+            "queried_at": str(row[2]) if row[2] is not None else None,
+            "attempted_at": str(row[3]),
+            "error": str(row[4] or ""),
+        }
+
+    def get_bill_monthly_total(
+        self,
+        account: str,
+        month: Optional[str] = None,
+    ) -> Optional[dict]:
+        """返回指定账号某月已持久化的账单总额快照。"""
+        target_month = clock.current_month() if month is None else str(month)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT amount, currency, queried_at, attempted_at, error "
+                "FROM bill_monthly_totals WHERE account = ? AND month = ?",
+                (account, target_month),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_bill_monthly_total(account, target_month, row)
+
+    def get_all_bill_monthly_totals(self, month: Optional[str] = None) -> dict[str, dict]:
+        """返回指定月份全部账号的已持久化账单总额快照。"""
+        target_month = clock.current_month() if month is None else str(month)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT account, amount, currency, queried_at, attempted_at, error "
+                "FROM bill_monthly_totals WHERE month = ?",
+                (target_month,),
+            ).fetchall()
+        return {
+            str(r[0]): self._row_to_bill_monthly_total(str(r[0]), target_month, r[1:])
+            for r in rows
+        }
+
     @staticmethod
     def _row_to_realtime_traffic(row: tuple) -> RealtimeTrafficState:
         return RealtimeTrafficState(
@@ -370,6 +492,37 @@ class StateStore:
              for recipient, text in messages],
         )
         return True
+
+    def claim_traffic_warning(self, account: str, month: str) -> bool:
+        """无 Telegram 时也按账号+月份原子去重流量预警，首次认领返回 True。"""
+        with self._lock:
+            if month != clock.current_month():
+                return False
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO traffic_warning_alerts (account, month) VALUES (?, ?)",
+                (account, month),
+            )
+            self._conn.commit()
+            return cursor.rowcount == 1
+
+    def record_traffic_warning_event(
+        self, account: str, month: str, kind: str, message: str
+    ) -> bool:
+        """无 Telegram 时在同一事务内原子写入预警去重标记与事件流水，失败整体回滚。"""
+        with self._lock, self._conn:
+            if month != clock.current_month():
+                return False
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO traffic_warning_alerts (account, month) VALUES (?, ?)",
+                (account, month),
+            )
+            if cursor.rowcount != 1:
+                return False
+            self._conn.execute(
+                "INSERT INTO events (ts, kind, message) VALUES (?, ?, ?)",
+                (clock.now_iso(), kind, message),
+            )
+            return True
 
     def enqueue_traffic_warning(self, account: str, month: str, messages: list[tuple[int, str]],
                                 now: float, expires_at: float, max_pending: int) -> bool:
@@ -506,6 +659,326 @@ class StateStore:
             self._conn.commit()
         return max(0, cur.rowcount)
 
+    # —— Web UI 会话持久化 ——
+
+    def create_web_session(
+        self,
+        token_hash: str,
+        created_at: float,
+        expires_at: float,
+        ip: str = "",
+        ua: str = "",
+        cred_version: str = "",
+    ) -> None:
+        ts = float(created_at)
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO web_sessions "
+                "(token_hash, created_at, expires_at, last_seen_at, ip, ua, cred_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    str(token_hash),
+                    ts,
+                    float(expires_at),
+                    ts,
+                    str(ip)[:128],
+                    str(ua)[:300],
+                    str(cred_version or "")[:128],
+                ),
+            )
+            self._conn.commit()
+
+    def get_web_session(self, token_hash: str) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT token_hash, created_at, expires_at, last_seen_at, ip, ua, cred_version "
+                "FROM web_sessions WHERE token_hash = ?",
+                (str(token_hash),),
+            ).fetchone()
+        if row is None:
+            return None
+        return {
+            "token_hash": str(row[0]),
+            "created_at": float(row[1]),
+            "expires_at": float(row[2]),
+            "last_seen_at": float(row[3]),
+            "ip": str(row[4] or ""),
+            "ua": str(row[5] or ""),
+            "cred_version": str(row[6] or ""),
+        }
+
+    def touch_web_session(
+        self,
+        token_hash: str,
+        last_seen_at: Optional[float] = None,
+        expires_at: Optional[float] = None,
+    ) -> bool:
+        ts = time.time() if last_seen_at is None else float(last_seen_at)
+        with self._lock:
+            if expires_at is not None:
+                cur = self._conn.execute(
+                    "UPDATE web_sessions SET last_seen_at = ?, expires_at = ? "
+                    "WHERE token_hash = ?",
+                    (ts, float(expires_at), str(token_hash)),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE web_sessions SET last_seen_at = ? "
+                    "WHERE token_hash = ?",
+                    (ts, str(token_hash)),
+                )
+            self._conn.commit()
+        return cur.rowcount > 0
+
+    def delete_web_session(self, token_hash: str) -> bool:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM web_sessions WHERE token_hash = ?",
+                (str(token_hash),),
+            )
+            self._conn.commit()
+        return cur.rowcount > 0
+
+    def delete_all_web_sessions(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM web_sessions")
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
+    def delete_web_sessions_except_version(self, cred_version: str) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM web_sessions WHERE cred_version != ?",
+                (str(cred_version or ""),),
+            )
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
+    def cleanup_web_sessions(self, now: Optional[float] = None) -> int:
+        ts = time.time() if now is None else float(now)
+        with self._lock:
+            cur = self._conn.execute(
+                "DELETE FROM web_sessions WHERE expires_at <= ?",
+                (ts,),
+            )
+            self._conn.commit()
+        return max(0, cur.rowcount)
+
+    # —— Web UI 只读分析与活动查询 ——
+
+    def query_traffic_series(self, since_iso: str) -> list[tuple[str, str, float]]:
+        """返回自 since_iso 起的流量快照序列 (ts, account, gb)，按 id 升序。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT ts, account, gb FROM traffic_snapshots "
+                "WHERE ts >= ? ORDER BY id ASC",
+                (str(since_iso),),
+            ).fetchall()
+        return [(str(ts), str(account), float(gb)) for ts, account, gb in rows]
+
+    def query_monthly_runtimes(self, months: list[str]) -> dict[str, dict[str, int]]:
+        """返回指定月份列表的累计运行秒数 {month: {account: seconds}}。"""
+        unique_months = [str(m) for m in dict.fromkeys(months) if m]
+        if not unique_months:
+            return {}
+        placeholders = ",".join("?" for _ in unique_months)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT month, account, runtime_seconds FROM runtime_counters "
+                f"WHERE month IN ({placeholders})",
+                unique_months,
+            ).fetchall()
+        result: dict[str, dict[str, int]] = {m: {} for m in unique_months}
+        for month, account, seconds in rows:
+            result.setdefault(str(month), {})[str(account)] = int(seconds)
+        return result
+
+    def query_monthly_peak_traffic(self, months: list[str]) -> dict[str, dict[str, float]]:
+        """返回指定月份列表的各账号月峰值流量（GB） {month: {account: peak_gb}}。"""
+        unique_months = [str(m) for m in dict.fromkeys(months) if m]
+        if not unique_months:
+            return {}
+        placeholders = ",".join("?" for _ in unique_months)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT substr(ts, 1, 7) AS month, account, MAX(gb) "
+                f"FROM traffic_snapshots "
+                f"WHERE substr(ts, 1, 7) IN ({placeholders}) "
+                f"GROUP BY substr(ts, 1, 7), account",
+                unique_months,
+            ).fetchall()
+        result: dict[str, dict[str, float]] = {m: {} for m in unique_months}
+        for month, account, peak in rows:
+            if peak is not None:
+                result.setdefault(str(month), {})[str(account)] = float(peak)
+        return result
+
+    def query_monthly_bills(self, months: list[str]) -> dict[str, dict[str, dict]]:
+        """返回指定月份列表的账单快照 {month: {account: {...}}}，合并护栏表与纯查询月度总额表。"""
+        unique_months = [str(m) for m in dict.fromkeys(months) if m]
+        if not unique_months:
+            return {}
+        placeholders = ",".join("?" for _ in unique_months)
+        with self._lock:
+            total_rows = self._conn.execute(
+                f"SELECT month, account, amount, currency, queried_at, attempted_at, error "
+                f"FROM bill_monthly_totals WHERE month IN ({placeholders})",
+                unique_months,
+            ).fetchall()
+            budget_rows = self._conn.execute(
+                f"SELECT month, account, amount, highwater, queried_at, attempted_at, error "
+                f"FROM bill_budget WHERE month IN ({placeholders})",
+                unique_months,
+            ).fetchall()
+
+        def _parse_float(raw: object) -> Optional[float]:
+            if raw is None:
+                return None
+            try:
+                d = Decimal(str(raw))
+                if d.is_finite():
+                    return float(d)
+            except Exception:
+                return None
+            return None
+
+        result: dict[str, dict[str, dict]] = {m: {} for m in unique_months}
+        for month, account, amount_raw, currency_raw, queried_at, attempted_at, error in total_rows:
+            result.setdefault(str(month), {})[str(account)] = {
+                "amount": _parse_float(amount_raw),
+                "highwater": None,
+                "currency": str(currency_raw) if currency_raw is not None else None,
+                "queried_at": str(queried_at) if queried_at is not None else None,
+                "attempted_at": str(attempted_at),
+                "error": str(error or ""),
+            }
+
+        for month, account, amount_raw, highwater_raw, queried_at, attempted_at, error in budget_rows:
+            m_key = str(month)
+            acc_key = str(account)
+            b_amount = _parse_float(amount_raw)
+            b_highwater = _parse_float(highwater_raw)
+            b_queried = str(queried_at) if queried_at is not None else None
+            b_attempted = str(attempted_at)
+            b_error = str(error or "")
+            existing = result.setdefault(m_key, {}).get(acc_key)
+            if existing is None:
+                result[m_key][acc_key] = {
+                    "amount": b_amount,
+                    "highwater": b_highwater,
+                    "currency": "USD",
+                    "queried_at": b_queried,
+                    "attempted_at": b_attempted,
+                    "error": b_error,
+                }
+            else:
+                existing["highwater"] = b_highwater
+                if (
+                    (existing["amount"] is None and b_amount is not None)
+                    or (b_attempted > existing["attempted_at"])
+                ):
+                    existing["amount"] = b_amount
+                    existing["currency"] = "USD"
+                    existing["queried_at"] = b_queried
+                    existing["attempted_at"] = b_attempted
+                    existing["error"] = b_error
+        return result
+
+    def query_events(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        kind: str = "",
+        q: str = "",
+    ) -> tuple[list[tuple[int, str, str, str]], int, list[str]]:
+        """分页、筛选与检索系统事件，返回 (items, total, kinds)。"""
+        safe_limit = max(1, min(int(limit), 500))
+        safe_offset = max(0, int(offset))
+        kind_filter = str(kind or "").strip()
+        q_filter = str(q or "").strip()
+
+        clauses: list[str] = []
+        params: list[object] = []
+        if kind_filter:
+            clauses.append("kind = ?")
+            params.append(kind_filter)
+        if q_filter:
+            clauses.append(
+                "(instr(lower(COALESCE(message, '')), lower(?)) > 0 "
+                "OR instr(lower(kind), lower(?)) > 0)"
+            )
+            params.extend([q_filter, q_filter])
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._lock:
+            total_row = self._conn.execute(
+                f"SELECT COUNT(*) FROM events{where_sql}",
+                params,
+            ).fetchone()
+            rows = self._conn.execute(
+                f"SELECT id, ts, kind, message FROM events{where_sql} "
+                f"ORDER BY id DESC LIMIT ? OFFSET ?",
+                [*params, safe_limit, safe_offset],
+            ).fetchall()
+            kind_rows = self._conn.execute(
+                "SELECT DISTINCT kind FROM events WHERE kind != '' ORDER BY kind ASC"
+            ).fetchall()
+
+        items = [
+            (int(eid), str(ts), str(k), "" if msg is None else str(msg))
+            for eid, ts, k, msg in rows
+        ]
+        total = int(total_row[0]) if total_row else 0
+        kinds = [str(r[0]) for r in kind_rows if r[0]]
+        return items, total, kinds
+
+    def query_tg_outbox(
+        self,
+        status: str = "",
+        limit: int = 50,
+    ) -> tuple[dict[str, int], list[dict]]:
+        """返回 TG 发件箱状态计数与最近记录。"""
+        safe_limit = max(1, min(int(limit), 500))
+        status_filter = str(status or "").strip()
+        with self._lock:
+            count_rows = self._conn.execute(
+                "SELECT status, COUNT(*) FROM tg_outbox GROUP BY status"
+            ).fetchall()
+            if status_filter:
+                rows = self._conn.execute(
+                    "SELECT id, recipient, text, status, attempts, due_at, created_at, "
+                    "expires_at, updated_at, last_error FROM tg_outbox "
+                    "WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status_filter, safe_limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id, recipient, text, status, attempts, due_at, created_at, "
+                    "expires_at, updated_at, last_error FROM tg_outbox "
+                    "ORDER BY id DESC LIMIT ?",
+                    (safe_limit,),
+                ).fetchall()
+
+        counts: dict[str, int] = {"pending": 0, "sent": 0, "dead": 0}
+        for st, cnt in count_rows:
+            counts[str(st)] = int(cnt)
+        items = [
+            {
+                "id": int(r[0]),
+                "recipient": int(r[1]),
+                "text": str(r[2] or ""),
+                "status": str(r[3] or ""),
+                "attempts": int(r[4]),
+                "due_at": float(r[5]),
+                "created_at": float(r[6]),
+                "expires_at": float(r[7]),
+                "updated_at": float(r[8]),
+                "last_error": str(r[9] or ""),
+            }
+            for r in rows
+        ]
+        return counts, items
+
     def cleanup_history(self, traffic_days: int, event_days: int,
                         runtime_months: int, outbox_days: int = 7) -> dict[str, int]:
         """删除过期历史；SQLite 会复用空闲页，避免数据库无限增长。"""
@@ -514,7 +987,8 @@ class StateStore:
         event_cutoff = (now - timedelta(days=event_days)).isoformat(timespec="seconds")
         month_index = now.year * 12 + now.month - 1 - runtime_months
         runtime_cutoff = f"{month_index // 12:04d}-{month_index % 12 + 1:02d}"
-        outbox_cutoff = time.time() - max(0, outbox_days) * 86400
+        now_epoch = time.time()
+        outbox_cutoff = now_epoch - max(0, outbox_days) * 86400
         with self._lock:
             t_cur = self._conn.execute(
                 "DELETE FROM traffic_snapshots WHERE ts < ?", (traffic_cutoff,)
@@ -527,6 +1001,9 @@ class StateStore:
             )
             b_cur = self._conn.execute(
                 "DELETE FROM bill_budget WHERE month < ?", (runtime_cutoff,)
+            )
+            bm_cur = self._conn.execute(
+                "DELETE FROM bill_monthly_totals WHERE month < ?", (runtime_cutoff,)
             )
             self._conn.execute(
                 "DELETE FROM bill_budget_alerts WHERE month < ?", (runtime_cutoff,)
@@ -541,15 +1018,20 @@ class StateStore:
                 "DELETE FROM tg_outbox WHERE status IN ('sent', 'dead') AND updated_at <= ?",
                 (outbox_cutoff,),
             )
+            ws_cur = self._conn.execute(
+                "DELETE FROM web_sessions WHERE expires_at <= ?",
+                (now_epoch,),
+            )
             self._conn.commit()
             self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
         return {
             "traffic": max(0, t_cur.rowcount),
             "events": max(0, e_cur.rowcount),
             "runtime": max(0, r_cur.rowcount),
-            "billing": max(0, b_cur.rowcount),
+            "billing": max(0, b_cur.rowcount) + max(0, bm_cur.rowcount),
             "realtime_traffic": max(0, rt_cur.rowcount),
             "outbox": max(0, o_cur.rowcount),
+            "web_sessions": max(0, ws_cur.rowcount),
         }
 
     def close(self) -> None:

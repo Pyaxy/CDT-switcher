@@ -121,7 +121,9 @@ def example_config():
     for name, account in data["accounts"].items():
         account.update(access_key_id="fake-key", access_key_secret="fake-secret",
                        instance_id=f"i-test-{name}")
-    data["telegram"]["bot_token"] = ""
+    if isinstance(data.get("telegram"), dict):
+        data["telegram"]["enabled"] = False
+        data["telegram"]["bot_token"] = ""
     return data
 
 

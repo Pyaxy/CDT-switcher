@@ -10,6 +10,7 @@ import socket
 import threading
 import time
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional
 
 from . import billing, clock
@@ -51,7 +52,7 @@ from .models import (
     _STEP_UI,
 )
 from .realtime_traffic import KomariTrafficClient, compute_next_state
-from .status.snapshot import StatusSnapshotStore, build_snapshot
+from .web.snapshot import StatusSnapshotStore, build_snapshot
 from .storage import StateJson, StateStore
 from .telegram import TGClient
 
@@ -66,6 +67,7 @@ class Rotator:
     MAX_INTENT_QUEUE_SIZE = 100
     BILL_REUSE_SEC = 300  # 手动查询五分钟内复用本轮成功或失败结果
     TRAFFIC_WARNING_FRACTION = 0.85
+    WEB_TRAFFIC_REFRESH_COOLDOWN_SEC = 15.0
 
     def __init__(self, cfg: Config, store: StateStore, sj: StateJson, tg: TGClient,
                  snapshot_store: Optional[StatusSnapshotStore] = None) -> None:
@@ -87,6 +89,7 @@ class Rotator:
         self.intents: "queue.Queue" = queue.Queue(maxsize=self.MAX_INTENT_QUEUE_SIZE)
         self._pending: list = []          # 已出队的待处理意图
         self._probe_fails: dict = {}      # 账号 -> 连续服务探测失败次数
+        self._service_probes: dict[str, tuple[bool, float]] = {}
         self._observation_fails: dict[str, int] = {}  # 每账号连续实例观测失败次数
         self._last_obs: dict[str, InstanceObs] = {}
         self._arrears: set = set()        # 欠费账号（内存态，月重置清空）
@@ -105,10 +108,13 @@ class Rotator:
         self._bill_command_lock = threading.Lock()  # 仅保护后台任务调度，不持锁请求网络
         self._bill_thread: Optional[threading.Thread] = None
         self._bill_running = False
-        self._bill_requests: set[Optional[str]] = set()  # 最多账户数 + 1 个查询视图
+        self._bill_inflight: dict[Optional[str], bool] = {}  # target -> notify_tg
         self._bill_cache_month = ""
         self._bill_cache: dict[str, BillSnapshot] = {}  # 每账户仅保留当月最近一次汇总
         self._breaker_requested = threading.Event()
+        self._snapshot_dirty = threading.Event()
+        self._web_control_lock = threading.Lock()
+        self._web_traffic_refresh_mono: Optional[float] = None
         self._first_done = False          # 首轮 reconcile 是否完成
 
     # —— 调度入口（APScheduler 注册）——
@@ -137,8 +143,12 @@ class Rotator:
         except Exception:
             LOGGER.exception("tick 异常")  # 单账号/单 tick 异常不致命
         finally:
-            self._save_status_snapshot()
-            self._tick_lock.release()
+            try:
+                self._flush_status_snapshot_locked(force=True)
+            finally:
+                self._tick_lock.release()
+            if self._snapshot_dirty.is_set():
+                self._publish_status_snapshot()
 
     def transition_tick(self) -> None:
         """快速消费控制意图并推进流水线；不做运行时记账或稳态巡检。"""
@@ -180,9 +190,12 @@ class Rotator:
         except Exception:
             LOGGER.exception("transition_tick 异常")
         finally:
-            if publish:
-                self._save_status_snapshot()
-            self._tick_lock.release()
+            try:
+                self._flush_status_snapshot_locked(force=publish)
+            finally:
+                self._tick_lock.release()
+            if self._snapshot_dirty.is_set():
+                self._publish_status_snapshot()
 
     def _save_status_snapshot(self) -> None:
         # Called only under the control lock: readers see one complete published view.
@@ -192,6 +205,26 @@ class Rotator:
             self._snapshot_store.save(build_snapshot(self, dict(self._observed_at)))
         except Exception:
             LOGGER.exception("状态快照保存失败")
+
+    def _flush_status_snapshot_locked(self, *, force: bool = True) -> None:
+        if self._snapshot_store is None:
+            return
+        if force:
+            self._snapshot_dirty.set()
+        while self._snapshot_dirty.is_set():
+            self._snapshot_dirty.clear()
+            self._save_status_snapshot()
+
+    def _publish_status_snapshot(self) -> None:
+        """非阻塞发布最新状态快照；若控制锁正被占用则标脏由控制循环收尾补发，绝不死锁。"""
+        if self._snapshot_store is None:
+            return
+        self._snapshot_dirty.set()
+        if self._tick_lock.acquire(blocking=False):
+            try:
+                self._flush_status_snapshot_locked(force=False)
+            finally:
+                self._tick_lock.release()
 
     def _refresh_traffic(self) -> tuple[dict[str, float], dict[str, str]]:
         """串行刷新全部账号 CDT 快照，返回本轮成功值与错误。"""
@@ -228,6 +261,8 @@ class Rotator:
             self._refresh_traffic()
         except Exception:
             LOGGER.exception("traffic_job 异常")
+        finally:
+            self._publish_status_snapshot()
 
     def _realtime_traffic_enabled(self) -> bool:
         cfg = getattr(self, "cfg", None)
@@ -351,15 +386,18 @@ class Rotator:
                     self._warn_duty_traffic(state, month, cdt_traffic, rt_map)
         except Exception:
             LOGGER.exception("realtime_traffic_job 异常")
+        finally:
+            self._publish_status_snapshot()
 
     def _consume_traffic_refresh_requests(self) -> None:
-        """在 tick 单写者上下文处理 TG 实时查询，避免 TG 轮询线程直接调用云 API。"""
-        requested = any(it.get("type") == "TRAFFIC_REFRESH" for it in self._pending)
-        if not requested:
+        """在 tick 单写者上下文处理实时查询，避免 TG/Web 线程直接调用云 API。"""
+        refresh_intents = [it for it in self._pending if it.get("type") == "TRAFFIC_REFRESH"]
+        if not refresh_intents:
             return
         self._pending = [it for it in self._pending if it.get("type") != "TRAFFIC_REFRESH"]
         values, errors = self._refresh_traffic()
-        self._tg_traffic(values, errors, title="📡 实时流量报告")
+        if any(it.get("source") != "web" for it in refresh_intents):
+            self._tg_traffic(values, errors, title="📡 实时流量报告")
 
     def daily_report(self) -> None:
         # 调度器线程查询账单，不占用 tick 锁；已启用保护时顺便更新预算快照。
@@ -379,12 +417,40 @@ class Rotator:
     def billing_job(self) -> None:
         """调度器后台刷新预算；云端启停仍由控制循环执行。"""
         if not (self._bill_guard_enabled() or
-                (self.cfg.status_page.enabled and self.cfg.billing.enabled)):
+                (self.cfg.web_ui.enabled and self.cfg.billing.enabled)):
             return
         try:
             self._billing_report_text(force=True)
         except Exception:
             LOGGER.error("账单保护刷新失败，请检查本地数据库和账单配置")
+        finally:
+            self._publish_status_snapshot()
+
+    @property
+    def _bill_requests(self) -> dict[Optional[str], bool]:
+        return self._bill_inflight
+
+    @staticmethod
+    def _extract_monthly_bill_total(
+        rows: list[billing.BillRow],
+    ) -> tuple[Optional[Decimal], Optional[str]]:
+        """从账单明细提取单一币种正向费用总额；空账单或多币种不强行合并。"""
+        if not rows:
+            return None, None
+        try:
+            return billing.budget_amount_usd(rows), "USD"
+        except billing.BillingError:
+            pass
+        currencies = {row.currency for row in rows}
+        if len(currencies) != 1:
+            return None, None
+        if any(row.kind not in billing.BILL_TYPES or not row.pretax.is_finite() for row in rows):
+            return None, None
+        charges = [row for row in rows if row.kind != "Refund"]
+        if not charges:
+            return None, None
+        total = sum((max(row.pretax, Decimal(0)) for row in charges), Decimal(0))
+        return total, next(iter(currencies))
 
     def billing_cache_snapshot(self, month: str) -> dict[str, BillSnapshot]:
         with self._bill_cache_lock:
@@ -418,11 +484,14 @@ class Rotator:
                     error = ""
                     budget_error = ""
                     budget_amount = None
+                    total_amount: Optional[Decimal] = None
+                    total_currency: Optional[str] = None
                     summary = products = None
                     try:
                         rows = billing.query_overview(account, month)
                         summary = billing.format_overview(rows, include_products=False)
                         products = billing.format_overview(rows)
+                        total_amount, total_currency = self._extract_monthly_bill_total(rows)
                         if self._bill_guard_enabled():
                             try:
                                 budget_amount = billing.budget_amount_usd(rows)
@@ -445,6 +514,9 @@ class Rotator:
                         if self._bill_guard_enabled():
                             self.store.record_bill_budget(
                                 name, month, budget_amount, error or budget_error)
+                        self.store.save_bill_monthly_total(
+                            name, month, total_amount, total_currency, error=error,
+                        )
                         with self._bill_cache_lock:
                             self._bill_cache[name] = cached
                     else:
@@ -471,43 +543,114 @@ class Rotator:
             ])
             return "\n".join(lines)
 
-    def _request_bill(self, selected: Optional[str]) -> None:
+    def _request_bill(self, selected: Optional[str], *, notify_tg: bool = True) -> None:
         if not self.cfg.billing.enabled:
             return
 
         def run() -> None:
-            while True:
-                with self._bill_command_lock:
-                    if not self._bill_requests:
-                        self._bill_running = False
-                        return
-                    # 全账户查询优先，使其他详情视图复用同一轮数据。
-                    target = None if None in self._bill_requests else next(iter(self._bill_requests))
-                try:
-                    self.tg.send(self._billing_report_text(target))
-                except Exception:
-                    try:
-                        self.tg.send("⚠️ 账单查询未完成，金额未知，请稍后重试。")
-                    except Exception:
-                        LOGGER.warning("账单报告未能进入发送队列")
-                finally:
+            try:
+                while True:
                     with self._bill_command_lock:
-                        self._bill_requests.discard(target)
+                        if not self._bill_inflight:
+                            self._bill_running = False
+                            return
+                        # 全账户查询优先，使其他详情视图复用同一轮数据。
+                        target = (
+                            None
+                            if None in self._bill_inflight
+                            else next(iter(self._bill_inflight))
+                        )
+                    report: Optional[str] = None
+                    failed = False
+                    try:
+                        report = self._billing_report_text(target)
+                    except Exception:
+                        failed = True
+                    finally:
+                        with self._bill_command_lock:
+                            should_notify = self._bill_inflight.pop(target, False)
+                    if should_notify:
+                        try:
+                            if failed or report is None:
+                                self.tg.send("⚠️ 账单查询未完成，金额未知，请稍后重试。")
+                            else:
+                                self.tg.send(report)
+                        except Exception:
+                            LOGGER.warning("账单报告未能进入发送队列")
+                    self._publish_status_snapshot()
+            except Exception:
+                LOGGER.exception("账单查询后台线程异常退出")
+                with self._bill_command_lock:
+                    self._bill_running = False
+                    self._bill_inflight.clear()
 
         with self._bill_command_lock:
-            self._bill_requests.add(selected)
+            self._bill_inflight[selected] = self._bill_inflight.get(selected, False) or bool(notify_tg)
             if self._bill_running:
-                self.tg.send("💰 已有账单查询正在进行，已合并请求，完成后会发送所需报告。")
+                if notify_tg:
+                    self.tg.send("💰 已有账单查询正在进行，已合并请求，完成后会发送所需报告。")
                 return
-            self.tg.send("💰 正在查询本月账单，五分钟内重复查询会复用最近结果。")
             self._bill_running = True
             try:
+                if notify_tg:
+                    self.tg.send("💰 正在查询本月账单，五分钟内重复查询会复用最近结果。")
                 self._bill_thread = threading.Thread(target=run, name="billing-query", daemon=True)
                 self._bill_thread.start()
             except Exception:
                 self._bill_running = False
-                self._bill_requests.clear()
+                self._bill_inflight.clear()
                 raise
+
+    # —— Web UI 线程安全控制入口 ——
+
+    def web_switch(self, account: Optional[str] = None) -> tuple[bool, str]:
+        target = account.strip() if isinstance(account, str) else None
+        if target == "":
+            target = None
+        if target is not None and target not in self.cfg.accounts:
+            return False, f"未知节点键：{target}"
+        if not self.submit_intent("SWITCH", account=target):
+            return False, "系统请求队列已满，请稍后重试"
+        label = self._account_label(target) if target else "自动选择"
+        self.store.log_event("临时调度", f"[Web] 发起切换请求，目标节点：{label}")
+        return True, f"已提交切换请求，目标节点：{label}"
+
+    def web_breaker(self) -> tuple[bool, str]:
+        self.submit_intent("BREAKER")
+        self.store.log_event("全局熔断", "[Web] 发起全局保护停机")
+        return True, "已提交全局保护停机请求，系统将停止所有实例并确认节省停机"
+
+    def web_resume(self) -> tuple[bool, str]:
+        if not self.submit_intent("RESUME"):
+            return False, "系统请求队列已满，请稍后重试"
+        self.store.log_event("临时调度", "[Web] 发起恢复服务请求")
+        return True, "已提交恢复服务请求"
+
+    def web_refresh_traffic(self) -> tuple[bool, str]:
+        now = time.monotonic()
+        with self._web_control_lock:
+            if self._web_traffic_refresh_mono is not None:
+                remaining = self.WEB_TRAFFIC_REFRESH_COOLDOWN_SEC - (now - self._web_traffic_refresh_mono)
+                if remaining > 0:
+                    return False, f"刷新过于频繁，请在 {math.ceil(remaining)} 秒后重试"
+            if not self.submit_intent("TRAFFIC_REFRESH", source="web"):
+                return False, "系统请求队列已满，请稍后重试"
+            self._web_traffic_refresh_mono = now
+        self.store.log_event("临时调度", "[Web] 发起手动刷新流量")
+        return True, "已提交流量刷新请求"
+
+    def web_refresh_billing(self, account: Optional[str] = None) -> tuple[bool, str]:
+        if not self.cfg.billing.enabled:
+            return False, "账单功能未启用"
+        target = account.strip() if isinstance(account, str) else None
+        if target == "":
+            target = None
+        if target is not None and target not in self.cfg.accounts:
+            return False, f"未知节点键：{target}"
+        self._request_bill(target, notify_tg=False)
+        label = self._account_label(target) if target else "全部账号"
+        self.store.log_event("临时调度", f"[Web] 发起手动刷新账单（{label}）")
+        return True, f"已提交账单刷新请求（{label}）"
 
     def wait_for_billing(self) -> None:
         if self._bill_thread is not None:
@@ -657,6 +800,8 @@ class Rotator:
             self._observation_fails[name] = self._observation_fails.get(name, 0) + 1
         else:
             self._observation_fails[name] = 0
+            if observed.obs != OBS_RUNNING:
+                self._service_probes.pop(name, None)
         if observed.instance_name and not self.cfg.accounts[name].instance_name:
             self._instance_names[name] = observed.instance_name
         self._observed_at[name] = datetime.now(clock.APP_TZ).isoformat(timespec="seconds")
@@ -2028,9 +2173,13 @@ class Rotator:
                     return
                 if obs is not None:
                     self._last_obs = dict(obs)
-                present = None if obs is None else [a for a in self.cfg.accounts
-                                                     if obs[a].obs != OBS_NOT_FOUND]
-                to = self._select_target(runtimes, accounts=present)
+                present = [a for a in self.cfg.accounts
+                           if obs is None or obs[a].obs != OBS_NOT_FOUND]
+                # 手动自动轮换优先迁离当前当班节点；若无其他可用备用再回退到全集。
+                preferred = [a for a in present if a != from_] if (reason == "manual" and from_) else present
+                to = self._select_target(runtimes, accounts=preferred)
+                if to is None and preferred is not present:
+                    to = self._select_target(runtimes, accounts=present)
                 if to is None:
                     if self._select_target(runtimes, include_cooling=True, accounts=present) is None:
                         self._start_transition(breaker=True, reason="no_eligible")
@@ -2099,13 +2248,17 @@ class Rotator:
         cfg = self.cfg.accounts[account]
         try:
             with socket.create_connection((cfg.eip, cfg.service_port), timeout=3):
-                return True
+                pass
         except OSError as exc:
             LOGGER.info(
                 "TCP 连接失败 account=%s endpoint=%s:%s error=%s: %s",
                 account, cfg.eip, cfg.service_port, type(exc).__name__, exc,
             )
-            return False
+            ok = False
+        else:
+            ok = True
+        self._service_probes[account] = (ok, time.time())
+        return ok
 
     _CRITICAL_NOTIFY_KINDS = frozenset({
         "全局熔断", "切换异常", "超限停机", "抢占恢复", "抢占预警",
@@ -2129,7 +2282,20 @@ class Rotator:
         )
         try:
             if traffic_warning is not None:
-                if not self.tg.send_traffic_warning(*traffic_warning, public_text):
+                tg_enabled = getattr(
+                    self.tg,
+                    "enabled",
+                    bool(self.cfg.tg.enabled and self.cfg.tg.bot_token and self.cfg.tg.chat_ids),
+                )
+                if tg_enabled:
+                    if not self.tg.send_traffic_warning(*traffic_warning, public_text):
+                        return
+                else:
+                    account, month = traffic_warning
+                    try:
+                        self.store.record_traffic_warning_event(account, month, kind, text)
+                    except Exception as e:
+                        LOGGER.warning("事件记录失败: %s", e)
                     return
             elif ttl_sec is not None and self._notify_supports_ttl:
                 self.tg.send(public_text, ttl_sec=ttl_sec)
