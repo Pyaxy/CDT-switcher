@@ -69,8 +69,8 @@ function Facts({ fields, scope, overrides, columns = 2 }: {
   />
 }
 
-export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResponse; order: string[]; onAuth: () => Promise<void>; onTelegram: () => void }) {
-  const config = useRequest('config', () => api.getConfig())
+export function Settings({ auth, order, onLogout, onTelegram }: { auth: AuthMeResponse; order: string[]; onLogout: (all?: boolean) => Promise<void>; onTelegram: () => void }) {
+  const config = useRequest('config', signal => api.getConfig({ signal }))
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
@@ -79,11 +79,9 @@ export function Settings({ auth, order, onAuth, onTelegram }: { auth: AuthMeResp
     if (busy || !auth.auth_required) return
     setBusy(true)
     try {
-      const result = await api.logout(all)
-      if (!result.ok) throw new Error(result.error || result.message || '注销失败')
+      await onLogout(all)
       setConfirm(false)
       toast.success(all ? '已注销所有设备' : '已退出登录')
-      await onAuth()
     } catch (error) { toast.error(messageOf(error)) }
     finally { setBusy(false) }
   }

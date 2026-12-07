@@ -311,11 +311,15 @@ class PublicMaskingAndEndpointsTests(unittest.TestCase):
         )
         self.assertEqual(st_post_off, 404)
 
-        # Root page emits X-Robots-Tag: noindex, nofollow when public_access=False
+        # Root page emits X-Robots-Tag: noindex, nofollow when public_access=False; /robots.txt disallows /
         st_root, hdrs_root, _ = self._req(srv, "GET", "/")
         self.assertEqual(st_root, 200)
         self.assertEqual(hdrs_root.get("X-Robots-Tag"), "noindex, nofollow")
         self.assertEqual(hdrs_root.get("Server"), "cdt-switcher")
+        self.assertNotIn("unsafe-inline", (hdrs_root.get("Content-Security-Policy") or "").split("script-src", 1)[-1].split(";", 1)[0])
+        st_rob_priv, _, raw_rob_priv = self._req(srv, "GET", "/robots.txt")
+        self.assertEqual(st_rob_priv, 200)
+        self.assertEqual(raw_rob_priv, b"User-agent: *\nDisallow: /\n")
 
     def test_public_endpoints_strict_masking_and_auth_isolation(self):
         srv, _, store, _, _ = self._build_env(public_access=True)
@@ -363,14 +367,22 @@ class PublicMaskingAndEndpointsTests(unittest.TestCase):
         self.assertEqual(st_post, 405)
         self.assertEqual(hdrs_post.get("Allow"), "GET, HEAD")
 
-        # /admin sets X-Robots-Tag: noindex, nofollow; / does not; /robots.txt disallows /admin
+        # /admin and non-root subpaths set X-Robots-Tag: noindex, nofollow; / does not; /robots.txt disallows /admin
         st_root, hdrs_root, _ = self._req(srv, "GET", "/")
         self.assertEqual(st_root, 200)
         self.assertIsNone(hdrs_root.get("X-Robots-Tag"))
+        csp_root = hdrs_root.get("Content-Security-Policy") or ""
+        self.assertIn("script-src 'sha256-", csp_root)
 
-        st_adm, hdrs_adm, _ = self._req(srv, "GET", "/admin")
-        self.assertEqual(st_adm, 200)
-        self.assertEqual(hdrs_adm.get("X-Robots-Tag"), "noindex, nofollow")
+        for non_root in ("/admin", "/admin/login", "/unknown-path"):
+            st_nr, hdrs_nr, _ = self._req(srv, "GET", non_root)
+            self.assertEqual(st_nr, 200)
+            self.assertEqual(hdrs_nr.get("X-Robots-Tag"), "noindex, nofollow")
+
+        st_me_h, hdrs_me_h, _ = self._req(srv, "GET", "/api/auth/me")
+        self.assertEqual(st_me_h, 200)
+        self.assertEqual(hdrs_me_h.get("Vary"), "Cookie")
+        self.assertEqual(hdrs_me_h.get("X-Robots-Tag"), "noindex, nofollow")
 
         st_rob, hdrs_rob, raw_rob = self._req(srv, "GET", "/robots.txt")
         self.assertEqual(st_rob, 200)
