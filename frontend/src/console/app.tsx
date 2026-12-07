@@ -19,7 +19,7 @@ import { Settings } from './settings'
 import { SchedulerStatus } from './scheduler-status'
 import { useLastPresent, useMotionInput, useSelectionMarker } from './motion'
 import { Brand, Empty, Notice, Pending } from './shared'
-import { messageOf, nextCandidates, nodeName, restoreFocus, useSession, useSnapshot, useTheme } from './state'
+import { messageOf, nextCandidates, nodeName, restoreFocus, useSession, useSnapshot, useTheme, type LogoutOutcome } from './state'
 
 type ConsoleScreen = NavTab | 'telegram'
 type PublicScreen = 'overview' | 'state' | 'analytics'
@@ -198,7 +198,7 @@ const actionText = {
   breaker: { title: '全局保护停机', description: '所有受管实例将进入节省停机，转发服务会中断。', button: '立即停机' },
 }
 
-function Workspace({ auth, onLogout, themeNode }: { auth: AuthMeResponse; onLogout: (all?: boolean) => Promise<void>; themeNode: ReactNode }) {
+function Workspace({ auth, onLogout, themeNode }: { auth: AuthMeResponse; onLogout: (all?: boolean) => Promise<LogoutOutcome>; themeNode: ReactNode }) {
   const [route, setRoute] = useState(currentRoute)
   const active = route.screen === 'telegram' && !auth.telegram_enabled ? 'activity' : route.screen
   const { snapshot, error, stale, now, refresh, refreshing } = useSnapshot(active === 'state')

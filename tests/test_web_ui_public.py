@@ -24,7 +24,7 @@ from cdt_switcher.web.public import (
     project_public_status,
     project_public_traffic,
 )
-from cdt_switcher.web.server import start_web_server
+from cdt_switcher.web.server import _compute_html_csp, start_web_server
 from cdt_switcher.web.snapshot import StatusSnapshotStore
 from tests.mock_e2e import make_world
 
@@ -643,6 +643,15 @@ class PublicMaskingAndEndpointsTests(unittest.TestCase):
         self.assertEqual(proj_m["accounts"][0]["name"], "节点 1")
         self.assertIsNone(proj_m["data"]["2026-12"]["node-1"]["billing_usd"])
         self.assertNotIn("99.99", json.dumps(proj_m))
+
+    def test_compute_html_csp_normalizes_crlf_and_cr_line_endings(self):
+        lf_html = b"<!doctype html><script type=\"module\">const a = 1;\nconsole.log(a);\n</script>"
+        crlf_html = lf_html.replace(b"\n", b"\r\n")
+        cr_html = lf_html.replace(b"\n", b"\r")
+        csp_lf = _compute_html_csp(lf_html)
+        self.assertIn("script-src 'sha256-", csp_lf)
+        self.assertEqual(_compute_html_csp(crlf_html), csp_lf)
+        self.assertEqual(_compute_html_csp(cr_html), csp_lf)
 
 
 if __name__ == "__main__":

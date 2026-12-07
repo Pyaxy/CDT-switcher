@@ -432,8 +432,10 @@ def _compute_html_csp(raw: bytes) -> str:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return _API_CSP
+    # HTML input-stream preprocessing normalizes CRLF and lone CR to LF before hashing inline scripts.
+    normalized_html = text.replace("\r\n", "\n").replace("\r", "\n")
     hashes: list[str] = []
-    for match in _INLINE_SCRIPT_RE.finditer(text):
+    for match in _INLINE_SCRIPT_RE.finditer(normalized_html):
         body = match.group(1)
         if not body:
             continue
