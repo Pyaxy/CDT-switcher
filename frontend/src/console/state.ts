@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, ApiError, setUnauthorizedHandler } from '@/api/client'
+import { api, ApiError, bumpSessionGeneration, setUnauthorizedHandler } from '@/api/client'
 import type { AccountStatus, AuthMeResponse, StatusResponse } from '@/types/api'
 import { formatDateTime, nodeColor, parseIsoMs } from '@/utils/format'
 
@@ -38,19 +38,26 @@ export function restoreFocus(element: HTMLElement | null) {
   window.requestAnimationFrame(() => { if (element?.isConnected) element.focus({ preventScroll: true }) })
 }
 
-export function useRequest<T>(key: string, load: () => Promise<T>) {
+export function useRequest<T>(key: string, load: (signal: AbortSignal) => Promise<T>) {
   const [revision, setRevision] = useState(0)
   const [result, setResult] = useState<{ key: string; data?: T; error?: string; busy: boolean }>({ key, busy: true })
   const loader = useRef(load)
   useEffect(() => { loader.current = load }, [load])
   useEffect(() => {
     let active = true
+    const controller = new AbortController()
     setResult(previous => previous.key === key ? { ...previous, busy: true, error: undefined } : { key, busy: true })
-    void loader.current().then(
+    void loader.current(controller.signal).then(
       data => { if (active) setResult({ key, data, busy: false }) },
-      error => { if (active) setResult({ key, error: messageOf(error), busy: false }) },
+      error => {
+        if (!active || (error instanceof Error && error.name === 'AbortError')) return
+        setResult({ key, error: messageOf(error), busy: false })
+      },
     )
-    return () => { active = false }
+    return () => {
+      active = false
+      controller.abort()
+    }
   }, [key, revision])
   return {
     ...(result.key === key ? result : { key, busy: true, data: undefined, error: undefined }),
@@ -58,18 +65,60 @@ export function useRequest<T>(key: string, load: () => Promise<T>) {
   }
 }
 
+const authSyncKey = 'cdt_switcher_auth_sync'
+
+function broadcastAuthSync(kind: 'login' | 'logout') {
+  try {
+    localStorage.setItem(authSyncKey, `${kind}:${Date.now()}:${Math.random().toString(36).slice(2, 8)}`)
+  } catch { /* Storage may be disabled. */ }
+}
+
+function minimalUnauth(publicAccess: boolean): AuthMeResponse {
+  return {
+    authenticated: false,
+    auth_required: true,
+    public_access: publicAccess,
+    read_only: true,
+    version: '',
+    telegram_enabled: false,
+    billing_enabled: false,
+    billing_guard_enabled: false,
+    realtime_traffic_enabled: false,
+    managed_by_systemd: false,
+  }
+}
+
+function resetPublicUrlIfNeeded(publicAccess: boolean) {
+  if (!publicAccess) return
+  if (window.location.pathname !== '/' || window.location.hash !== '#overview' || window.location.search) {
+    window.history.replaceState(null, '', '/#overview')
+  }
+}
+
+export type LogoutOutcome = 'logged_out' | 'all_revoked' | 'session_expired'
+
 export function useSession() {
   const [auth, setAuth] = useState<AuthMeResponse | null>(null)
   const [checking, setChecking] = useState(true)
   const [authError, setAuthError] = useState('')
+  const [expiredCount, setExpiredCount] = useState(0)
   const checked = useRef(0)
+  const hasAuthRef = useRef(false)
+  const authedRef = useRef(false)
+  const publicAccessRef = useRef(false)
+
   const checkAuth = useCallback(async () => {
     const ticket = ++checked.current
     setChecking(true)
     setAuthError('')
     try {
       const me = await api.getAuthMe()
-      if (ticket === checked.current) setAuth(me)
+      if (ticket === checked.current) {
+        hasAuthRef.current = true
+        authedRef.current = Boolean(me.authenticated)
+        publicAccessRef.current = Boolean(me.public_access)
+        setAuth(me)
+      }
     } catch (error) {
       if (ticket === checked.current) setAuthError(messageOf(error))
     } finally {
@@ -77,15 +126,100 @@ export function useSession() {
     }
   }, [])
 
-  useEffect(() => {
-    setUnauthorizedHandler(() => {
-      setAuth(previous => previous && { ...previous, auth_required: true, authenticated: false })
-    })
-    void checkAuth()
-    return () => { checked.current += 1; setUnauthorizedHandler(null) }
+  const notifyLogin = useCallback(async () => {
+    bumpSessionGeneration()
+    await checkAuth()
+    if (authedRef.current) broadcastAuthSync('login')
   }, [checkAuth])
 
-  return { auth, checking, authError, checkAuth, ready: Boolean(auth && (auth.authenticated || !auth.auth_required)) }
+  const logout = useCallback(async (all = false): Promise<LogoutOutcome> => {
+    authedRef.current = false
+    bumpSessionGeneration()
+    let sessionExpired = false
+    try {
+      const result = await api.logout(all)
+      if (!result.ok) throw new Error(result.error || result.message || '注销失败')
+    } catch (error) {
+      if (all && error instanceof ApiError && error.status === 401) {
+        sessionExpired = true
+      } else {
+        // Restore auth check if network/server failed unexpectedly.
+        await checkAuth()
+        throw error
+      }
+    }
+    const pub = publicAccessRef.current
+    resetPublicUrlIfNeeded(pub)
+    broadcastAuthSync('logout')
+    checked.current += 1
+    setChecking(false)
+    setAuthError('')
+    hasAuthRef.current = true
+    setAuth(minimalUnauth(pub))
+    return sessionExpired ? 'session_expired' : all ? 'all_revoked' : 'logged_out'
+  }, [checkAuth])
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      const wasAuthed = authedRef.current
+      authedRef.current = false
+      bumpSessionGeneration()
+      const pub = publicAccessRef.current
+      resetPublicUrlIfNeeded(pub)
+      if (wasAuthed) setExpiredCount(count => count + 1)
+      setAuth(previous => previous ? minimalUnauth(Boolean(previous.public_access)) : previous)
+    })
+
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        bumpSessionGeneration()
+        void checkAuth()
+      }
+    }
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.key !== authSyncKey || !event.newValue) return
+      if (event.newValue.startsWith('logout:')) {
+        authedRef.current = false
+        bumpSessionGeneration()
+        if (!hasAuthRef.current) {
+          // Tab hasn't received /api/auth/me yet (doesn't know public_access); re-query cleanly.
+          void checkAuth()
+          return
+        }
+        const pub = publicAccessRef.current
+        resetPublicUrlIfNeeded(pub)
+        checked.current += 1
+        setChecking(false)
+        setAuthError('')
+        setAuth(previous => previous ? minimalUnauth(Boolean(previous.public_access)) : previous)
+      } else if (event.newValue.startsWith('login:')) {
+        bumpSessionGeneration()
+        void checkAuth()
+      }
+    }
+
+    window.addEventListener('pageshow', onPageShow)
+    window.addEventListener('storage', onStorage)
+    void checkAuth()
+    return () => {
+      checked.current += 1
+      setUnauthorizedHandler(null)
+      window.removeEventListener('pageshow', onPageShow)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [checkAuth])
+
+  return {
+    auth,
+    checking,
+    authError,
+    checkAuth,
+    notifyLogin,
+    logout,
+    expiredCount,
+    ready: Boolean(auth && (auth.authenticated || !auth.auth_required)),
+  }
 }
 
 export function useSnapshot(followCursor = false, publicMode = false) {

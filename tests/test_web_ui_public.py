@@ -24,7 +24,7 @@ from cdt_switcher.web.public import (
     project_public_status,
     project_public_traffic,
 )
-from cdt_switcher.web.server import start_web_server
+from cdt_switcher.web.server import _compute_html_csp, start_web_server
 from cdt_switcher.web.snapshot import StatusSnapshotStore
 from tests.mock_e2e import make_world
 
@@ -311,11 +311,15 @@ class PublicMaskingAndEndpointsTests(unittest.TestCase):
         )
         self.assertEqual(st_post_off, 404)
 
-        # Root page emits X-Robots-Tag: noindex, nofollow when public_access=False
+        # Root page emits X-Robots-Tag: noindex, nofollow when public_access=False; /robots.txt disallows /
         st_root, hdrs_root, _ = self._req(srv, "GET", "/")
         self.assertEqual(st_root, 200)
         self.assertEqual(hdrs_root.get("X-Robots-Tag"), "noindex, nofollow")
         self.assertEqual(hdrs_root.get("Server"), "cdt-switcher")
+        self.assertNotIn("unsafe-inline", (hdrs_root.get("Content-Security-Policy") or "").split("script-src", 1)[-1].split(";", 1)[0])
+        st_rob_priv, _, raw_rob_priv = self._req(srv, "GET", "/robots.txt")
+        self.assertEqual(st_rob_priv, 200)
+        self.assertEqual(raw_rob_priv, b"User-agent: *\nDisallow: /\n")
 
     def test_public_endpoints_strict_masking_and_auth_isolation(self):
         srv, _, store, _, _ = self._build_env(public_access=True)
@@ -363,14 +367,22 @@ class PublicMaskingAndEndpointsTests(unittest.TestCase):
         self.assertEqual(st_post, 405)
         self.assertEqual(hdrs_post.get("Allow"), "GET, HEAD")
 
-        # /admin sets X-Robots-Tag: noindex, nofollow; / does not; /robots.txt disallows /admin
+        # /admin and non-root subpaths set X-Robots-Tag: noindex, nofollow; / does not; /robots.txt disallows /admin
         st_root, hdrs_root, _ = self._req(srv, "GET", "/")
         self.assertEqual(st_root, 200)
         self.assertIsNone(hdrs_root.get("X-Robots-Tag"))
+        csp_root = hdrs_root.get("Content-Security-Policy") or ""
+        self.assertIn("script-src 'sha256-", csp_root)
 
-        st_adm, hdrs_adm, _ = self._req(srv, "GET", "/admin")
-        self.assertEqual(st_adm, 200)
-        self.assertEqual(hdrs_adm.get("X-Robots-Tag"), "noindex, nofollow")
+        for non_root in ("/admin", "/admin/login", "/unknown-path"):
+            st_nr, hdrs_nr, _ = self._req(srv, "GET", non_root)
+            self.assertEqual(st_nr, 200)
+            self.assertEqual(hdrs_nr.get("X-Robots-Tag"), "noindex, nofollow")
+
+        st_me_h, hdrs_me_h, _ = self._req(srv, "GET", "/api/auth/me")
+        self.assertEqual(st_me_h, 200)
+        self.assertEqual(hdrs_me_h.get("Vary"), "Cookie")
+        self.assertEqual(hdrs_me_h.get("X-Robots-Tag"), "noindex, nofollow")
 
         st_rob, hdrs_rob, raw_rob = self._req(srv, "GET", "/robots.txt")
         self.assertEqual(st_rob, 200)
@@ -631,6 +643,24 @@ class PublicMaskingAndEndpointsTests(unittest.TestCase):
         self.assertEqual(proj_m["accounts"][0]["name"], "节点 1")
         self.assertIsNone(proj_m["data"]["2026-12"]["node-1"]["billing_usd"])
         self.assertNotIn("99.99", json.dumps(proj_m))
+
+    def test_compute_html_csp_normalizes_crlf_and_handles_quoted_gt_in_script_attrs(self):
+        lf_html = b"<!doctype html><script type=\"module\">const a = 1 < 2 && 3 > 2;\nconsole.log('&amp; </foo>');\n</script>"
+        crlf_html = lf_html.replace(b"\n", b"\r\n")
+        cr_html = lf_html.replace(b"\n", b"\r")
+        quoted_gt_html = lf_html.replace(
+            b'<script type="module">',
+            b'<script type="module" data-label="CDT > 0">',
+        )
+        with_external_script = (
+            b'<script src="/app.js">ignored</script>' + quoted_gt_html
+        )
+        csp_lf = _compute_html_csp(lf_html)
+        self.assertIn("script-src 'sha256-", csp_lf)
+        self.assertEqual(_compute_html_csp(crlf_html), csp_lf)
+        self.assertEqual(_compute_html_csp(cr_html), csp_lf)
+        self.assertEqual(_compute_html_csp(quoted_gt_html), csp_lf)
+        self.assertEqual(_compute_html_csp(with_external_script), csp_lf)
 
 
 if __name__ == "__main__":

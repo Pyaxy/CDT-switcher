@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import hashlib
 import importlib.metadata
@@ -15,6 +16,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -55,17 +57,22 @@ MAX_BODY_SIZE = 64 * 1024
 _BRACKETED_LISTEN_RE = re.compile(r"^\[([^\]]+)\]:([0-9]+)$")
 _DIGITS_RE = re.compile(r"^[0-9]+$")
 
-_COMMON_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
+_BASE_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
     ("X-Frame-Options", "DENY"),
     ("Referrer-Policy", "no-referrer"),
-    (
-        "Content-Security-Policy",
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
-        "img-src 'self' data:; connect-src 'self'; font-src 'self' data:; "
-        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-    ),
 )
+
+
+def _build_csp(script_src: str) -> str:
+    return (
+        f"default-src 'none'; style-src 'unsafe-inline'; script-src {script_src}; "
+        "img-src 'self' data:; connect-src 'self'; font-src 'self' data:; "
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+    )
+
+
+_API_CSP = _build_csp("'none'")
 
 _FALLBACK_HTML = """<!doctype html>
 <html lang="zh-CN">
@@ -110,7 +117,8 @@ _PUBLIC_GET_API_PATHS = frozenset({
 
 _GET_ONLY_API_PATHS = _ADMIN_GET_ONLY_API_PATHS | _PUBLIC_GET_API_PATHS
 
-_ROBOTS_TXT_BYTES = b"User-agent: *\nDisallow: /admin\nDisallow: /api/\n"
+_ROBOTS_TXT_PUBLIC_BYTES = b"User-agent: *\nDisallow: /admin\nDisallow: /api/\n"
+_ROBOTS_TXT_PRIVATE_BYTES = b"User-agent: *\nDisallow: /\n"
 
 _POST_ONLY_API_PATHS = frozenset({
     "/api/auth/login",
@@ -247,6 +255,7 @@ class _HtmlBundle:
     raw: bytes
     gzipped: bytes
     etag: str
+    csp: str = _API_CSP
 
 
 @dataclass(frozen=True)
@@ -418,6 +427,56 @@ class _PublicResponseCache:
             return bundle
 
 
+class _InlineScriptExtractor(HTMLParser):
+    """Extract raw inline <script> text bodies using stdlib HTML parsing."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._in_inline_script = False
+        self._chunks: list[str] = []
+        self.scripts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        if tag.lower() != "script":
+            return
+        has_src = any(name.lower() == "src" for name, _ in attrs)
+        if not has_src:
+            self._in_inline_script = True
+            self._chunks = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_inline_script:
+            self._chunks.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_inline_script:
+            body = "".join(self._chunks)
+            if body:
+                self.scripts.append(body)
+            self._in_inline_script = False
+            self._chunks = []
+
+
+def _compute_html_csp(raw: bytes) -> str:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return _API_CSP
+    # HTML input-stream preprocessing normalizes CRLF and lone CR to LF before hashing inline scripts.
+    normalized_html = text.replace("\r\n", "\n").replace("\r", "\n")
+    extractor = _InlineScriptExtractor()
+    extractor.feed(normalized_html)
+    extractor.close()
+    hashes: list[str] = []
+    for body in extractor.scripts:
+        digest = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
+        token = f"'sha256-{digest}'"
+        if token not in hashes:
+            hashes.append(token)
+    script_src = " ".join(hashes) if hashes else "'none'"
+    return _build_csp(script_src)
+
+
 def _load_html_bundle(static_path: str = "") -> _HtmlBundle:
     target = (
         Path(static_path).expanduser()
@@ -431,7 +490,7 @@ def _load_html_bundle(static_path: str = "") -> _HtmlBundle:
         raw = _FALLBACK_HTML.encode("utf-8")
     gzipped = gzip.compress(raw, compresslevel=6)
     etag = f'"{hashlib.sha256(raw).hexdigest()[:16]}"'
-    return _HtmlBundle(raw=raw, gzipped=gzipped, etag=etag)
+    return _HtmlBundle(raw=raw, gzipped=gzipped, etag=etag, csp=_compute_html_csp(raw))
 
 
 @dataclass
@@ -541,10 +600,11 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
         def version_string(self) -> str:
             return "cdt-switcher"
 
-        def _send_security_headers(self, *, cache_control: str) -> None:
+        def _send_security_headers(self, *, cache_control: str, csp: str = _API_CSP) -> None:
             self.send_header("Cache-Control", cache_control)
-            for name, value in _COMMON_SECURITY_HEADERS:
+            for name, value in _BASE_SECURITY_HEADERS:
                 self.send_header(name, value)
+            self.send_header("Content-Security-Policy", csp)
 
         def _send_bytes(
             self,
@@ -554,12 +614,13 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
             *,
             head_only: bool = False,
             cache_control: str = "no-store",
+            csp: str = _API_CSP,
             extra_headers: tuple[tuple[str, str], ...] = (),
         ) -> None:
             self.send_response(status_code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self._send_security_headers(cache_control=cache_control)
+            self._send_security_headers(cache_control=cache_control, csp=csp)
             for name, value in extra_headers:
                 self.send_header(name, value)
             self.end_headers()
@@ -575,13 +636,18 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
             extra_headers: tuple[tuple[str, str], ...] = (),
         ) -> None:
             body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            base_extra = (
+                ("Vary", "Cookie"),
+                ("X-Robots-Tag", "noindex, nofollow"),
+            )
             self._send_bytes(
                 status_code,
                 "application/json; charset=utf-8",
                 body,
                 head_only=head_only,
                 cache_control="no-store",
-                extra_headers=extra_headers,
+                csp=_API_CSP,
+                extra_headers=base_extra + extra_headers,
             )
 
         def _peer_ip(self) -> str:
@@ -795,7 +861,7 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                 common_extra = common_extra + (("X-Robots-Tag", "noindex, nofollow"),)
             if _etag_matches(inm, html_bundle.etag):
                 self.send_response(304)
-                self._send_security_headers(cache_control="no-cache")
+                self._send_security_headers(cache_control="no-cache", csp=html_bundle.csp)
                 for name, value in common_extra:
                     self.send_header(name, value)
                 self.send_header("Content-Length", "0")
@@ -809,6 +875,7 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                     html_bundle.gzipped,
                     head_only=head_only,
                     cache_control="no-cache",
+                    csp=html_bundle.csp,
                     extra_headers=common_extra + (("Content-Encoding", "gzip"),),
                 )
             else:
@@ -818,6 +885,7 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                     html_bundle.raw,
                     head_only=head_only,
                     cache_control="no-cache",
+                    csp=html_bundle.csp,
                     extra_headers=common_extra,
                 )
 
@@ -831,23 +899,21 @@ def _make_web_handler(ctx: WebUIContext) -> type[BaseHTTPRequestHandler]:
                 return
             path, query = target
 
+            public_enabled = bool(getattr(web_cfg, "public_access", False))
+
             if path == "/robots.txt":
                 self._send_bytes(
                     200,
                     "text/plain; charset=utf-8",
-                    _ROBOTS_TXT_BYTES,
+                    _ROBOTS_TXT_PUBLIC_BYTES if public_enabled else _ROBOTS_TXT_PRIVATE_BYTES,
                     head_only=head_only,
-                    cache_control="public, max-age=3600",
+                    cache_control="no-cache",
                 )
                 return
 
-            public_enabled = bool(getattr(web_cfg, "public_access", False))
-
-            # Non-/api/* paths serve the SPA shell.
+            # Non-/api/* paths serve the SPA shell; only "/" is indexable when public_access is enabled.
             if not path.startswith("/api/") and path != "/api":
-                norm_path = path.lower()
-                is_admin = norm_path in ("/admin", "/admin/")
-                self._serve_spa(head_only=head_only, noindex=(is_admin or not public_enabled))
+                self._serve_spa(head_only=head_only, noindex=(path != "/" or not public_enabled))
                 return
 
             if path in _POST_ONLY_API_PATHS:

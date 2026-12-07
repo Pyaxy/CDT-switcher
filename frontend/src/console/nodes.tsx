@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ArrowLeftRight, ArrowRight, RefreshCw, Search } from 'lucide-react'
 import { toast } from 'sonner'
-import { api } from '@/api/client'
+import { api, ApiError } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet'
@@ -277,7 +277,9 @@ function NodeDetails({ node, current, auth, locked, breaker, stale, maxAge, now,
       if (!result.ok) throw new Error(result.error || result.message || '账单刷新失败')
       toast.success('账单查询已提交')
       refresh()
-    } catch (error) { toast.error(messageOf(error)) }
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) toast.error(messageOf(error))
+    }
     finally { setRefreshing(false) }
   }
 

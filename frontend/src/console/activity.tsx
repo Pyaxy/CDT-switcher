@@ -41,7 +41,7 @@ function Events() {
   const [offset, setOffset] = useState(0)
   const [kinds, setKinds] = useState<string[]>([])
   const query = useDebounced(search)
-  const result = useRequest(JSON.stringify([filter, query, offset]), () => api.getEvents({ limit: pageSize, offset, kind: filter, q: query }))
+  const result = useRequest(JSON.stringify([filter, query, offset]), signal => api.getEvents({ limit: pageSize, offset, kind: filter, q: query }, { signal }))
   useEffect(() => {
     if (result.data?.kinds?.length) setKinds(previous => Array.from(new Set([...previous, ...result.data!.kinds])))
   }, [result.data])
@@ -193,7 +193,7 @@ function Logs() {
 
 export function TelegramView() {
   const [filter, setFilter] = useState('')
-  const result = useRequest('telegram-' + filter, () => api.getTelegramOutbox({ status: filter, limit: 100 }))
+  const result = useRequest('telegram-' + filter, signal => api.getTelegramOutbox({ status: filter, limit: 100 }, { signal }))
   const names: Record<string, string> = { pending: '待发送', sent: '已发送', dead: '发送失败' }
   return <><PageHeader title="Telegram 发件箱" controls={<div className="toolbar">
     <ChoiceMenu label="发送状态" value={filter} onChange={setFilter}
