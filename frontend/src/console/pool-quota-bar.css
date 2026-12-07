@@ -1,7 +1,8 @@
 /* Full-Pool Seamless CDT Quota Bar — Cardless Swiss Typography + v5 Seamless Craft */
 .pool-hero {
   position: relative;
-  z-index: 20;
+  isolation: isolate;
+  z-index: 1;
   display: grid;
   gap: 14px;
 }
@@ -93,7 +94,7 @@
 /* Main Seamless Unified Bar Stage (zero triangle pointer headroom, crisp ±5px pin clearance) */
 .pool-bar-stage {
   position: relative;
-  z-index: 25;
+  z-index: 2;
   padding-block: 6px;
 }
 
@@ -521,6 +522,45 @@
   gap: 8px;
 }
 
+@media (max-width: 960px) {
+  .pool-legend-btn {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    padding: 6px 8px;
+  }
+
+  .pool-legend-id {
+    width: 100%;
+  }
+
+  .pool-legend-val {
+    padding-left: 12.5px;
+  }
+}
+
 @media (max-width: 680px) {
   .pool-hover-card { display: none; }
+
+  .pool-legend-grid {
+    grid-template-columns: repeat(var(--pool-cols-sm, 2), minmax(0, 1fr));
+    gap: 6px 10px;
+  }
+
+  .pool-legend-btn {
+    padding: 6px 8px;
+  }
+
+  .pool-legend-btn:nth-child(odd) {
+    padding-left: 2px;
+  }
+
+  .pool-legend-btn + .pool-legend-btn::before {
+    display: none;
+  }
+
+  .pool-legend-btn:nth-child(even)::before {
+    display: block;
+    left: -5px;
+  }
 }

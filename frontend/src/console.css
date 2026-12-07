@@ -661,7 +661,7 @@
 
 /* Shell layout */
 .console-layout { --frame: 1120px; --gutter: 32px; min-height: 100svh; }
-.console-top { position: sticky; top: 0; z-index: 10; background: color-mix(in srgb, var(--background) 88%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); }
+.console-top { position: sticky; top: 0; z-index: 30; background: color-mix(in srgb, var(--background) 88%, transparent); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); }
 .console-top-inner { min-height: 56px; max-width: calc(var(--frame) + var(--gutter) * 2); margin-inline: auto; padding-inline: var(--gutter); display: flex; align-items: center; gap: 28px; }
 .brand-home { display: inline-flex; flex: none; align-items: center; }
 .console-nav { align-self: stretch; display: flex; align-items: stretch; gap: 22px; }
@@ -1139,6 +1139,32 @@
   .system-facts div:nth-child(even) { border-right: none; padding-right: 0; }
 }
 
+@media (max-width: 680px) {
+  .log-list { overflow-x: hidden; }
+  .log-row {
+    min-width: 0;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    gap: 4px 10px;
+    align-items: baseline;
+    padding: 10px 0;
+  }
+  .log-row > time { font-size: 11.5px; white-space: nowrap; }
+  .log-row .logger-name {
+    font-size: 11.5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .log-row > :last-child {
+    grid-column: 1 / -1;
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--foreground);
+    overflow-wrap: anywhere;
+  }
+}
+
 @media (max-width: 640px) {
   [data-slot="table-head"]:first-child, [data-slot="table-cell"]:first-child { padding-left: 8px; }
   [data-slot="table-head"]:last-child, [data-slot="table-cell"]:last-child { padding-right: 8px; }
@@ -1146,10 +1172,26 @@
 
 @media (max-width: 560px) {
   .console-layout { --gutter: 14px; }
-  .console-top-inner { gap: 10px; min-height: 49px; }
-  .console-top .brand-wordmark { display: none; }
-  .console-nav { gap: 8px; }
-  .console-nav a { padding: 0 4px; font-size: 13px; }
+  .console-top-inner {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0 10px;
+    min-height: 0;
+    padding-top: 4px;
+  }
+  .brand-home { grid-column: 1; grid-row: 1; min-height: 40px; min-width: 0; }
+  .console-tools { grid-column: 2; grid-row: 1; justify-self: end; min-height: 40px; margin-left: 0; flex: none; }
+  .console-nav {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    min-width: 0;
+    width: 100%;
+    height: 38px;
+    gap: 14px;
+    border-top: 1px solid var(--rule-row);
+  }
+  .console-nav a { padding: 0 2px; font-size: 13px; flex: none; }
   .fleet-mini-row { grid-template-columns: 1fr auto; gap: 6px 10px; padding: 12px 14px; }
   .fleet-mini-cdt-col, .fleet-mini-elig { display: none; }
   .overview-event-list li { grid-template-columns: 1fr auto; gap: 4px 8px; padding: 11px 14px; }
