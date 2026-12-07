@@ -432,7 +432,14 @@ export function PoolQuotaBar({
       </div>
 
       {/* Bidirectional Per-Node Legend (Flush on Canvas) */}
-      <div className="pool-legend-grid" style={{ ['--pool-cols' as string]: Math.max(1, Math.min(4, metrics.items.length)) }} onMouseLeave={() => focusNode(null)}>
+      <div
+        className="pool-legend-grid"
+        style={{
+          ['--pool-cols' as string]: Math.max(1, Math.min(4, metrics.items.length)),
+          ['--pool-cols-sm' as string]: Math.max(1, Math.min(2, metrics.items.length)),
+        }}
+        onMouseLeave={() => focusNode(null)}
+      >
         {metrics.items.map(item => {
           const val = mode === 'used' ? item.used : item.remain
           const isDimmed = hoveredKey != null && hoveredKey !== item.node.key
