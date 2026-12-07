@@ -128,11 +128,15 @@ function currentRoute() {
   return { screen, account: screen === 'analytics' ? new URLSearchParams(query).get('node') ?? undefined : undefined, animate: false }
 }
 
+const PUBLIC_NODE_KEY_RE = /^node-\d+$/
+
 function currentPublicRoute() {
   const [id, query] = window.location.hash.slice(1).split('?')
   const screens: PublicScreen[] = ['overview', 'state', 'analytics']
   const screen = screens.find(item => item === id) ?? 'overview'
-  return { screen, account: screen === 'analytics' ? new URLSearchParams(query).get('node') ?? undefined : undefined, animate: false }
+  const rawNode = screen === 'analytics' ? new URLSearchParams(query).get('node') : null
+  const account = rawNode && PUBLIC_NODE_KEY_RE.test(rawNode) ? rawNode : undefined
+  return { screen, account, animate: false }
 }
 
 function Shell({ auth, items = navigation, publicMode = false, children, active, navigate, themeNode, snapshotTime, stale, error, refresh, refreshing }: {
@@ -194,7 +198,7 @@ const actionText = {
   breaker: { title: '全局保护停机', description: '所有受管实例将进入节省停机，转发服务会中断。', button: '立即停机' },
 }
 
-function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; checkAuth: () => Promise<void>; themeNode: ReactNode }) {
+function Workspace({ auth, onLogout, themeNode }: { auth: AuthMeResponse; onLogout: (all?: boolean) => Promise<void>; themeNode: ReactNode }) {
   const [route, setRoute] = useState(currentRoute)
   const active = route.screen === 'telegram' && !auth.telegram_enabled ? 'activity' : route.screen
   const { snapshot, error, stale, now, refresh, refreshing } = useSnapshot(active === 'state')
@@ -279,7 +283,9 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
       settleTimer.current = window.setTimeout(() => setSettling(false), 2500)
       refresh(true)
       toast.success(operation.kind === 'switch' ? '轮换请求已提交' : operation.kind === 'resume' ? '恢复请求已提交' : '保护停机请求已提交')
-    } catch (error) { toast.error(messageOf(error)) }
+    } catch (error) {
+      if (!(error instanceof ApiError && error.status === 401)) toast.error(messageOf(error))
+    }
     finally { setBusy(false) }
   }
 
@@ -293,7 +299,7 @@ function Workspace({ auth, checkAuth, themeNode }: { auth: AuthMeResponse; check
         snapshot={snapshot} initialAccount={route.account} locked={Boolean(auth.read_only || stale || error || moving || busy || settling)} onRefresh={() => refresh(true)} />
       : active === 'state' ? <SchedulerStatus snapshot={snapshot} stale={stale} now={now} error={error} retry={() => refresh()} />
       : active === 'activity' ? <ActivityView />
-      : active === 'settings' ? <Settings auth={auth} order={order} onAuth={checkAuth} onTelegram={() => navigate('telegram')} />
+      : active === 'settings' ? <Settings auth={auth} order={order} onLogout={onLogout} onTelegram={() => navigate('telegram')} />
       : active === 'telegram' ? <TelegramView />
       : !snapshot ? error ? <Empty text={error} retry={() => refresh()} /> : <Pending text="正在获取调度状态…" />
       : active === 'overview' ? <Overview snapshot={snapshot} auth={auth} locked={locked} breakerLocked={breakerLocked} stale={stale || Boolean(error)} now={now}
@@ -343,10 +349,14 @@ function PublicWorkspace({ themeNode }: { themeNode: ReactNode }) {
 
   useEffect(() => {
     const sync = () => {
-      const [id] = window.location.hash.slice(1).split('?')
+      const rawHash = window.location.hash.slice(1)
+      const [id, query] = rawHash.split('?')
       const next = currentPublicRoute()
-      if (id && id !== next.screen) {
-        window.history.replaceState(null, '', '#overview')
+      const expectedHash = next.screen === 'analytics' && next.account
+        ? `analytics?node=${next.account}`
+        : next.screen
+      if ((id && id !== next.screen) || (query !== undefined && rawHash !== expectedHash)) {
+        window.history.replaceState(null, '', '#' + expectedHash)
       }
       setRoute(next)
     }
@@ -402,6 +412,7 @@ export function App() {
   const session = useSession()
   const { theme, setTheme } = useTheme()
   const [adminRoute, setAdminRoute] = useState(isAdminPath)
+  const handledExpiredRef = useRef(0)
   useEffect(() => {
     const syncPath = () => setAdminRoute(isAdminPath())
     window.addEventListener('popstate', syncPath)
@@ -411,7 +422,22 @@ export function App() {
   const themeNode = <ChoiceMenu label="切换外观" value={theme} onChange={setTheme} choices={themes} align="end" iconOnly
     triggerIcon={isLight ? <Moon size={15} strokeWidth={1.5} aria-hidden="true" /> : <Sun size={15} strokeWidth={1.5} aria-hidden="true" />}
     className="tool-icon-btn" />
-  const usePublicProbe = Boolean(session.auth?.public_access && !adminRoute)
+  // In public_access mode, /admin is the login entry; once authenticated, / directly renders the full admin console.
+  const usePublicProbe = Boolean(session.auth?.public_access && !session.ready && !adminRoute)
+  useEffect(() => {
+    if (session.auth?.public_access && session.ready && adminRoute) {
+      window.history.replaceState(null, '', '/' + window.location.hash)
+      setAdminRoute(false)
+    }
+  }, [session.auth?.public_access, session.ready, adminRoute])
+  useEffect(() => {
+    if (session.expiredCount > handledExpiredRef.current) {
+      handledExpiredRef.current = session.expiredCount
+      if (session.auth?.public_access && !session.ready && !adminRoute) {
+        toast.info('登录已过期，已切换为公开视图')
+      }
+    }
+  }, [session.expiredCount, session.auth?.public_access, session.ready, adminRoute])
   useEffect(() => {
     if (!session.auth) return
     document.title = usePublicProbe ? 'CDT-switcher 状态' : 'CDT-switcher 控制台'
@@ -420,8 +446,8 @@ export function App() {
     {session.checking ? <div className="boot-screen"><Brand /><Pending text="正在连接服务…" /></div>
       : session.authError ? <div className="boot-screen"><Brand /><Empty text={session.authError} retry={session.checkAuth} /></div>
       : usePublicProbe ? <PublicWorkspace themeNode={themeNode} />
-      : !session.ready || !session.auth ? <Login checkAuth={session.checkAuth} theme={themeNode} />
-        : <Workspace auth={session.auth} checkAuth={session.checkAuth} themeNode={themeNode} />}
+      : !session.ready || !session.auth ? <Login checkAuth={session.notifyLogin} theme={themeNode} />
+        : <Workspace auth={session.auth} onLogout={session.logout} themeNode={themeNode} />}
     <Toaster theme={theme} position="bottom-right" />
   </>
 }

@@ -2,7 +2,7 @@ import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } fr
 import { CloudDownload } from 'lucide-react'
 import { Area, AreaChart, CartesianGrid, ReferenceArea, ReferenceLine, XAxis, YAxis, usePlotArea, useXAxisScale, useYAxisScale, type LabelProps } from 'recharts'
 import { toast } from 'sonner'
-import { api } from '@/api/client'
+import { api, ApiError } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { ChartContainer, ChartTooltip, type ChartConfig } from '@/components/ui/chart'
 import { Table, TableBody, TableCell, TableFooter, TableHead, TableHeader, TableRow } from '@/components/ui/table'
@@ -344,7 +344,7 @@ const TrafficPlot = memo(function TrafficPlot({ series, threshold, order, endLab
 function useTraffic(range: TrafficRange, publicMode: boolean) {
   return useRequest<TrafficAnalyticsResponse>(
     (publicMode ? 'public-traffic-' : 'traffic-') + range,
-    () => (publicMode ? api.getPublicTrafficAnalytics(range) : api.getTrafficAnalytics(range)),
+    signal => (publicMode ? api.getPublicTrafficAnalytics(range, { signal }) : api.getTrafficAnalytics(range, { signal })),
   )
 }
 
@@ -481,7 +481,7 @@ export function Analytics({ order, billing, publicMode = false, snapshot, initia
   const switchingRange = shownTraffic != null && shownTraffic.range !== range
   const monthly = useRequest(
     (publicMode ? 'public-monthly-' : 'monthly-') + monthsCount,
-    () => (publicMode ? api.getPublicMonthlyAnalytics(Number(monthsCount)) : api.getMonthlyAnalytics(Number(monthsCount))),
+    signal => (publicMode ? api.getPublicMonthlyAnalytics(Number(monthsCount), { signal }) : api.getMonthlyAnalytics(Number(monthsCount), { signal })),
   )
   const options = snapshot?.accounts.length
     ? snapshot.accounts.map(node => ({ account: node.key, name: node.name || node.key }))
@@ -526,7 +526,7 @@ export function Analytics({ order, billing, publicMode = false, snapshot, initia
       toast.success('已提交 CDT 采集请求')
       onRefresh()
     } catch (error) {
-      toast.error(messageOf(error))
+      if (!(error instanceof ApiError && error.status === 401)) toast.error(messageOf(error))
     } finally {
       setRequesting(false)
     }

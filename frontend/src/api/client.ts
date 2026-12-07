@@ -33,9 +33,15 @@ export class ApiError extends Error {
 
 type UnauthorizedHandler = () => void
 let unauthorizedHandler: UnauthorizedHandler | null = null
+let sessionGeneration = 0
 
 export function setUnauthorizedHandler(fn: UnauthorizedHandler | null) {
   unauthorizedHandler = fn
+}
+
+export function bumpSessionGeneration() {
+  sessionGeneration += 1
+  return sessionGeneration
 }
 
 async function parseJsonSafe(res: Response): Promise<any> {
@@ -69,6 +75,7 @@ async function request<T>(
     }
   }
 
+  const reqGen = sessionGeneration
   let res: Response
   try {
     res = await fetch(url, {
@@ -89,7 +96,7 @@ async function request<T>(
 
   const data = await parseJsonSafe(res)
 
-  if (res.status === 401 && !options.skipUnauthorizedRedirect) {
+  if (res.status === 401 && !options.skipUnauthorizedRedirect && reqGen === sessionGeneration) {
     unauthorizedHandler?.()
   }
 
@@ -154,39 +161,44 @@ export const api = {
     })
   },
 
-  getTrafficAnalytics(range: '7d' | '30d' | 'month') {
+  getTrafficAnalytics(range: '7d' | '30d' | 'month', options?: { signal?: AbortSignal }) {
     return request<TrafficAnalyticsResponse>(
-      `/api/analytics/traffic?range=${encodeURIComponent(range)}`
+      `/api/analytics/traffic?range=${encodeURIComponent(range)}`,
+      options
     )
   },
 
-  getPublicTrafficAnalytics(range: '7d' | '30d' | 'month') {
+  getPublicTrafficAnalytics(range: '7d' | '30d' | 'month', options?: { signal?: AbortSignal }) {
     return request<TrafficAnalyticsResponse>(
       `/api/public/analytics/traffic?range=${encodeURIComponent(range)}`,
-      { skipUnauthorizedRedirect: true }
+      { ...options, skipUnauthorizedRedirect: true }
     )
   },
 
-  getMonthlyAnalytics(months = 6) {
+  getMonthlyAnalytics(months = 6, options?: { signal?: AbortSignal }) {
     return request<MonthlyAnalyticsResponse>(
-      `/api/analytics/monthly?months=${encodeURIComponent(String(months))}`
+      `/api/analytics/monthly?months=${encodeURIComponent(String(months))}`,
+      options
     )
   },
 
-  getPublicMonthlyAnalytics(months = 6) {
+  getPublicMonthlyAnalytics(months = 6, options?: { signal?: AbortSignal }) {
     return request<MonthlyAnalyticsResponse>(
       `/api/public/analytics/monthly?months=${encodeURIComponent(String(months))}`,
-      { skipUnauthorizedRedirect: true }
+      { ...options, skipUnauthorizedRedirect: true }
     )
   },
 
-  getEvents(params: { limit?: number; offset?: number; kind?: string; q?: string }) {
+  getEvents(
+    params: { limit?: number; offset?: number; kind?: string; q?: string },
+    options?: { signal?: AbortSignal }
+  ) {
     const qs = new URLSearchParams()
     if (params.limit !== undefined) qs.set('limit', String(params.limit))
     if (params.offset !== undefined) qs.set('offset', String(params.offset))
     if (params.kind) qs.set('kind', params.kind)
     if (params.q) qs.set('q', params.q)
-    return request<EventsPageResponse>(`/api/events?${qs.toString()}`)
+    return request<EventsPageResponse>(`/api/events?${qs.toString()}`, options)
   },
 
   getLogs(
@@ -203,18 +215,22 @@ export const api = {
     })
   },
 
-  getTelegramOutbox(params: { status?: string; limit?: number } = {}) {
+  getTelegramOutbox(
+    params: { status?: string; limit?: number } = {},
+    options?: { signal?: AbortSignal }
+  ) {
     const qs = new URLSearchParams()
     if (params.status) qs.set('status', params.status)
     if (params.limit !== undefined) qs.set('limit', String(params.limit))
     const query = qs.toString()
     return request<TelegramOutboxResponse>(
-      `/api/telegram/outbox${query ? `?${query}` : ''}`
+      `/api/telegram/outbox${query ? `?${query}` : ''}`,
+      options
     )
   },
 
-  getConfig() {
-    return request<ConfigResponse>('/api/config')
+  getConfig(options?: { signal?: AbortSignal }) {
+    return request<ConfigResponse>('/api/config', options)
   },
 
   actionSwitch(account?: string) {
