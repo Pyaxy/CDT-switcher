@@ -95,12 +95,15 @@ function resetPublicUrlIfNeeded(publicAccess: boolean) {
   }
 }
 
+export type LogoutOutcome = 'logged_out' | 'all_revoked' | 'session_expired'
+
 export function useSession() {
   const [auth, setAuth] = useState<AuthMeResponse | null>(null)
   const [checking, setChecking] = useState(true)
   const [authError, setAuthError] = useState('')
   const [expiredCount, setExpiredCount] = useState(0)
   const checked = useRef(0)
+  const hasAuthRef = useRef(false)
   const authedRef = useRef(false)
   const publicAccessRef = useRef(false)
 
@@ -111,6 +114,7 @@ export function useSession() {
     try {
       const me = await api.getAuthMe()
       if (ticket === checked.current) {
+        hasAuthRef.current = true
         authedRef.current = Boolean(me.authenticated)
         publicAccessRef.current = Boolean(me.public_access)
         setAuth(me)
@@ -128,14 +132,17 @@ export function useSession() {
     if (authedRef.current) broadcastAuthSync('login')
   }, [checkAuth])
 
-  const logout = useCallback(async (all = false) => {
+  const logout = useCallback(async (all = false): Promise<LogoutOutcome> => {
     authedRef.current = false
     bumpSessionGeneration()
+    let sessionExpired = false
     try {
       const result = await api.logout(all)
       if (!result.ok) throw new Error(result.error || result.message || '注销失败')
     } catch (error) {
-      if (!(all && error instanceof ApiError && error.status === 401)) {
+      if (all && error instanceof ApiError && error.status === 401) {
+        sessionExpired = true
+      } else {
         // Restore auth check if network/server failed unexpectedly.
         await checkAuth()
         throw error
@@ -147,7 +154,9 @@ export function useSession() {
     checked.current += 1
     setChecking(false)
     setAuthError('')
+    hasAuthRef.current = true
     setAuth(minimalUnauth(pub))
+    return sessionExpired ? 'session_expired' : all ? 'all_revoked' : 'logged_out'
   }, [checkAuth])
 
   useEffect(() => {
@@ -173,6 +182,11 @@ export function useSession() {
       if (event.newValue.startsWith('logout:')) {
         authedRef.current = false
         bumpSessionGeneration()
+        if (!hasAuthRef.current) {
+          // Tab hasn't received /api/auth/me yet (doesn't know public_access); re-query cleanly.
+          void checkAuth()
+          return
+        }
         const pub = publicAccessRef.current
         resetPublicUrlIfNeeded(pub)
         checked.current += 1

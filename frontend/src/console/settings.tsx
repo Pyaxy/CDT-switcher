@@ -9,7 +9,7 @@ import type { AuthMeResponse } from '@/types/api'
 import { STRATEGY_LABELS } from '@/utils/format'
 import { Empty, NodeMark, PageHeader, Pending } from './shared'
 import { KeyValueGrid, MetricStrip, Section } from './primitives'
-import { colorFor, messageOf, useRequest } from './state'
+import { colorFor, messageOf, useRequest, type LogoutOutcome } from './state'
 
 const labels: Record<string, [string, string?]> = {
   scheduling_strategy: ['调度策略'],
@@ -69,7 +69,7 @@ function Facts({ fields, scope, overrides, columns = 2 }: {
   />
 }
 
-export function Settings({ auth, order, onLogout, onTelegram }: { auth: AuthMeResponse; order: string[]; onLogout: (all?: boolean) => Promise<void>; onTelegram: () => void }) {
+export function Settings({ auth, order, onLogout, onTelegram }: { auth: AuthMeResponse; order: string[]; onLogout: (all?: boolean) => Promise<LogoutOutcome>; onTelegram: () => void }) {
   const config = useRequest('config', signal => api.getConfig({ signal }))
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -79,9 +79,13 @@ export function Settings({ auth, order, onLogout, onTelegram }: { auth: AuthMeRe
     if (busy || !auth.auth_required) return
     setBusy(true)
     try {
-      await onLogout(all)
+      const outcome = await onLogout(all)
       setConfirm(false)
-      toast.success(all ? '已注销所有设备' : '已退出登录')
+      if (outcome === 'session_expired') {
+        toast.warning('当前会话已过期，未能注销其他设备，请重新登录后再执行全设备注销')
+      } else {
+        toast.success(outcome === 'all_revoked' ? '已注销所有设备' : '已退出登录')
+      }
     } catch (error) { toast.error(messageOf(error)) }
     finally { setBusy(false) }
   }
