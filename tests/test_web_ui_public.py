@@ -644,14 +644,23 @@ class PublicMaskingAndEndpointsTests(unittest.TestCase):
         self.assertIsNone(proj_m["data"]["2026-12"]["node-1"]["billing_usd"])
         self.assertNotIn("99.99", json.dumps(proj_m))
 
-    def test_compute_html_csp_normalizes_crlf_and_cr_line_endings(self):
-        lf_html = b"<!doctype html><script type=\"module\">const a = 1;\nconsole.log(a);\n</script>"
+    def test_compute_html_csp_normalizes_crlf_and_handles_quoted_gt_in_script_attrs(self):
+        lf_html = b"<!doctype html><script type=\"module\">const a = 1 < 2 && 3 > 2;\nconsole.log('&amp; </foo>');\n</script>"
         crlf_html = lf_html.replace(b"\n", b"\r\n")
         cr_html = lf_html.replace(b"\n", b"\r")
+        quoted_gt_html = lf_html.replace(
+            b'<script type="module">',
+            b'<script type="module" data-label="CDT > 0">',
+        )
+        with_external_script = (
+            b'<script src="/app.js">ignored</script>' + quoted_gt_html
+        )
         csp_lf = _compute_html_csp(lf_html)
         self.assertIn("script-src 'sha256-", csp_lf)
         self.assertEqual(_compute_html_csp(crlf_html), csp_lf)
         self.assertEqual(_compute_html_csp(cr_html), csp_lf)
+        self.assertEqual(_compute_html_csp(quoted_gt_html), csp_lf)
+        self.assertEqual(_compute_html_csp(with_external_script), csp_lf)
 
 
 if __name__ == "__main__":
