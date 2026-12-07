@@ -16,6 +16,7 @@ import socket
 import threading
 import time
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -55,7 +56,6 @@ LOGGER = logging.getLogger("cdt_switcher.web")
 MAX_BODY_SIZE = 64 * 1024
 _BRACKETED_LISTEN_RE = re.compile(r"^\[([^\]]+)\]:([0-9]+)$")
 _DIGITS_RE = re.compile(r"^[0-9]+$")
-_INLINE_SCRIPT_RE = re.compile(r"<script\b[^>]*>(.*?)</script>", re.S | re.I)
 
 _BASE_SECURITY_HEADERS: tuple[tuple[str, str], ...] = (
     ("X-Content-Type-Options", "nosniff"),
@@ -427,6 +427,36 @@ class _PublicResponseCache:
             return bundle
 
 
+class _InlineScriptExtractor(HTMLParser):
+    """Extract raw inline <script> text bodies using stdlib HTML parsing."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=False)
+        self._in_inline_script = False
+        self._chunks: list[str] = []
+        self.scripts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        if tag.lower() != "script":
+            return
+        has_src = any(name.lower() == "src" for name, _ in attrs)
+        if not has_src:
+            self._in_inline_script = True
+            self._chunks = []
+
+    def handle_data(self, data: str) -> None:
+        if self._in_inline_script:
+            self._chunks.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script" and self._in_inline_script:
+            body = "".join(self._chunks)
+            if body:
+                self.scripts.append(body)
+            self._in_inline_script = False
+            self._chunks = []
+
+
 def _compute_html_csp(raw: bytes) -> str:
     try:
         text = raw.decode("utf-8")
@@ -434,11 +464,11 @@ def _compute_html_csp(raw: bytes) -> str:
         return _API_CSP
     # HTML input-stream preprocessing normalizes CRLF and lone CR to LF before hashing inline scripts.
     normalized_html = text.replace("\r\n", "\n").replace("\r", "\n")
+    extractor = _InlineScriptExtractor()
+    extractor.feed(normalized_html)
+    extractor.close()
     hashes: list[str] = []
-    for match in _INLINE_SCRIPT_RE.finditer(normalized_html):
-        body = match.group(1)
-        if not body:
-            continue
+    for body in extractor.scripts:
         digest = base64.b64encode(hashlib.sha256(body.encode("utf-8")).digest()).decode("ascii")
         token = f"'sha256-{digest}'"
         if token not in hashes:
