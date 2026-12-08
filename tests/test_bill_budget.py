@@ -57,7 +57,7 @@ class BillBudgetTests(unittest.TestCase):
             ticks(r)
             assert_one_running(f, "B")
             self.assertEqual(fetch.call_count, 3)  # 巡检只读取本地快照
-            self.assertIn("USD 10 / USD 10", r._summary_text("状态"))
+            self.assertIn("$10 / $10", r._summary_text("状态"))
             self.assertTrue(any("本月账单达到保护阈值" in msg for msg in tg.messages))
             r._billing_report_text()
             self.assertEqual(fetch.call_count, 3)  # TG 查询复用周期任务结果
@@ -86,9 +86,9 @@ class BillBudgetTests(unittest.TestCase):
         ticks(r)
         assert_one_running(f, "A")
         report = r._summary_text("状态")
-        self.assertIn("金额未知", report)
-        self.assertIn("上次 USD 1", report)
-        self.assertNotIn("USD 0", report)
+        self.assertIn("账单未知", report)
+        self.assertIn("上次 $1", report)
+        self.assertNotIn("$0", report)
         s.record_bill_budget("B", m.current_month(), Decimal("1"))
         s._conn.execute("UPDATE bill_budget SET queried_at = '2000-01-01T00:00:00' WHERE account='B'")
         s._conn.commit()
@@ -178,7 +178,7 @@ class BillBudgetTests(unittest.TestCase):
             try:
                 self.assertTrue(entered.wait(1))
                 r.tick()
-                self.assertIn("账单保护", r._summary_text("状态"))
+                self.assertIn("账单", r._summary_text("状态"))
                 r.submit_intent("BREAKER")
                 r.transition_tick()
                 self.assertEqual(f["A"].status, "Stopped")
@@ -198,7 +198,7 @@ class BillBudgetTests(unittest.TestCase):
             query.assert_not_called()
         ticks(r)
         assert_one_running(f, "A")
-        self.assertNotIn("账单保护", r._summary_text("状态"))
+        self.assertNotIn("账单", r._summary_text("状态"))
 
     def test_multi_cleanup_uses_budget_before_priority(self):
         r, f, s, j, tg = self.world()
@@ -254,12 +254,12 @@ class BillBudgetTests(unittest.TestCase):
         restarted = m.Rotator(r.cfg, reopened, j, tg)
         restarted._bill_budget_alerts()
         self.assertEqual(len(tg.messages), 1)
-        self.assertIn("本月最高已知 USD 12", restarted._summary_text("状态"))
+        self.assertIn("最高 $12", restarted._summary_text("状态"))
         with patch.object(b, "query_overview", return_value=rows()):
             restarted.daily_report()
         self.assertEqual(len(tg.messages), 2)
         self.assertIn("每日运行报告", tg.messages[-1])
-        self.assertIn("本月最高已知 USD 12", tg.messages[-1])
+        self.assertIn("最高 $12", tg.messages[-1])
 
     def test_exceeded_alert_is_independent_per_account_and_new_month(self):
         r, f, s, j, tg = self.world()

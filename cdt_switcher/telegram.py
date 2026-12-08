@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html as _html
 import math
 import queue
 import threading
@@ -13,6 +14,66 @@ import requests
 from . import clock
 from .models import LOGGER, TGCfg
 from .storage import StateStore
+
+
+class FormattedMessage(str):
+    """Plain-text string carrying a pre-escaped, line-balanced Telegram HTML payload."""
+
+    html: str
+
+    def __new__(cls, plain: str, html_text: str) -> "FormattedMessage":
+        obj = super().__new__(cls, plain)
+        obj.html = html_text
+        return obj
+
+
+def escape_html(text: object) -> str:
+    return _html.escape(str(text), quote=False)
+
+
+class MessageBuilder:
+    """Line-aligned builder producing balanced Telegram HTML and clean plain text."""
+
+    def __init__(self) -> None:
+        self._plain: list[str] = []
+        self._html: list[str] = []
+
+    def line(self, plain: str = "", html_text: Optional[str] = None) -> "MessageBuilder":
+        self._plain.append(plain)
+        self._html.append(escape_html(plain) if html_text is None else html_text)
+        return self
+
+    def blank(self) -> "MessageBuilder":
+        return self.line("", "")
+
+    def bold(self, text: str) -> "MessageBuilder":
+        lines = str(text).splitlines() or [""]
+        for ln in lines:
+            self.line(ln, f"<b>{escape_html(ln)}</b>")
+        return self
+
+    def extend(self, other: str) -> "MessageBuilder":
+        if isinstance(other, FormattedMessage):
+            self._plain.extend(str(other).splitlines())
+            self._html.extend(other.html.splitlines())
+        else:
+            for ln in str(other).splitlines():
+                self.line(ln)
+        return self
+
+    def build(self) -> FormattedMessage:
+        return FormattedMessage("\n".join(self._plain), "\n".join(self._html))
+
+
+def _escape_plain_chunks(text: str, limit: int = 1800) -> Iterator[str]:
+    while text:
+        end = min(len(text), limit)
+        if end < len(text):
+            newline = text.rfind("\n", 0, end)
+            if newline >= 0:
+                end = newline + 1
+        chunk, text = text[:end], text[end:]
+        yield chunk.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 class TGClient:
@@ -185,17 +246,35 @@ class TGClient:
 
     @staticmethod
     def _message_chunks(text: str) -> Iterator[str]:
-        # 全部通知均为纯文本：统一转义 & < >，防止内容含特殊字符导致 TG 400 静默丢失
-        # 产品明细可能超出单条消息上限；先按原文分段，再转义，避免切断 HTML 实体。
         # 1800 个 Unicode 字符最多占 3600 个 UTF-16 单元，留出余量。
-        while text:
-            end = min(len(text), 1800)
-            if end < len(text):
-                newline = text.rfind("\n", 0, end)
-                if newline >= 0:
-                    end = newline + 1
-            chunk, text = text[:end], text[end:]
-            yield chunk.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        # 普通 str 保持纯文本全转义；FormattedMessage 按行切分预转义 HTML，
+        # 避免跨段截断标签导致 Telegram 返回 HTTP 400。
+        if isinstance(text, FormattedMessage):
+            html_lines = text.html.splitlines(keepends=True)
+            plain_lines = str(text).splitlines(keepends=True)
+            if len(html_lines) != len(plain_lines):
+                yield from _escape_plain_chunks(str(text))
+                return
+            buf: list[str] = []
+            buf_len = 0
+            for html_line, plain_line in zip(html_lines, plain_lines):
+                if len(html_line) > 1800:
+                    if buf:
+                        yield "".join(buf)
+                        buf.clear()
+                        buf_len = 0
+                    yield from _escape_plain_chunks(plain_line)
+                    continue
+                if buf and buf_len + len(html_line) > 1800:
+                    yield "".join(buf)
+                    buf.clear()
+                    buf_len = 0
+                buf.append(html_line)
+                buf_len += len(html_line)
+            if buf:
+                yield "".join(buf)
+            return
+        yield from _escape_plain_chunks(text)
 
     def send(self, text: str, ttl_sec: Optional[float] = None) -> None:
         # 发送线程与状态机解耦；网络失败进入重试队列，绝不拖死或打断切换。

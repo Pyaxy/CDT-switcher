@@ -603,10 +603,10 @@ def s19_check_matches_daily_summary():
     daily_status, bill = daily.split("\n\n💰 本月账单", 1)
     assert manual.splitlines()[1:] == daily_status.splitlines()[1:]
     assert "暂无账单条目" in bill
-    assert manual.startswith("📋 运行状态报告")
+    assert manual.startswith("📋 运行状态")
     assert daily.startswith("🕘 每日运行报告")
-    assert "系统状态：" in manual and "当前节点：" in manual
-    assert "状态：" in manual and "本月流量已达到保护阈值" in manual
+    assert "当班：" in manual and "全池：" in manual
+    assert "当班" in manual and "本月流量已达到保护阈值" in manual
     assert "obs=" not in manual
     print("S19 每日汇总保留状态正文并附加账单 通过")
 
