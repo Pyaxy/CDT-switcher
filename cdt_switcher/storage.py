@@ -187,17 +187,23 @@ class StateStore:
         """写入一条 CDT 用量快照（趋势 / 阈值守卫 / 每日汇总数据源）。"""
         self.add_traffic_batch({account: gb})
 
-    def add_traffic_batch(self, items: dict[str, float]) -> None:
-        """在同一 SQLite 事务中原子提交一整轮 CDT 快照，避免跨月首轮出现半批缺样。"""
+    def add_traffic_batch(
+        self,
+        items: "dict[str, float] | list[tuple[str, float, str]]",
+    ) -> None:
+        """在同一 SQLite 事务中原子提交一整轮 CDT 快照（异常时自动回滚），保留每笔采样时间。"""
         if not items:
             return
-        stamp = clock.now_iso()
-        with self._lock:
+        if isinstance(items, dict):
+            stamp = clock.now_iso()
+            rows = [(stamp, account, gb) for account, gb in items.items()]
+        else:
+            rows = [(ts, account, gb) for account, gb, ts in items]
+        with self._lock, self._conn:
             self._conn.executemany(
                 "INSERT INTO traffic_snapshots (ts, account, gb) VALUES (?, ?, ?)",
-                [(stamp, account, gb) for account, gb in items.items()],
+                rows,
             )
-            self._conn.commit()
 
     def latest_traffic_details(self) -> dict[str, tuple[float, str]]:
         """每账号按自增 id 取唯一最新快照，返回 gb 与采集时间。"""
@@ -247,7 +253,7 @@ class StateStore:
                 if not amount.is_finite() or amount < 0:
                     raise ValueError("无效账单保护金额")
         stamp = clock.now_iso()
-        with self._lock:
+        with self._lock, self._conn:
             for account, month, amount, error in entries:
                 row = self._conn.execute(
                     "SELECT amount, highwater, queried_at FROM bill_budget "
@@ -265,7 +271,6 @@ class StateStore:
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (account, month, old_amount, highwater, queried_at, stamp, error),
                 )
-            self._conn.commit()
 
     def get_bill_budget(self, account: str) -> Optional[BillBudgetSnapshot]:
         with self._lock:

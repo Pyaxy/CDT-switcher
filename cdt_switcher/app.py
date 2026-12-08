@@ -253,6 +253,7 @@ def _run(cfg: Config) -> None:
         if scheduler.running:
             cleanup("调度器", lambda: scheduler.shutdown(wait=True))
         cleanup("实时流量客户端", rotator.close_realtime_client)
+        cleanup("后台流量刷新", rotator.wait_for_traffic_refresh)
         cleanup("手动账单查询", rotator.wait_for_billing)
         cleanup("Telegram 发件箱", tg.stop)
         if snapshot_store is not None:

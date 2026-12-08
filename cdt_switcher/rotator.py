@@ -232,26 +232,43 @@ class Rotator:
             finally:
                 self._tick_lock.release()
 
+    @staticmethod
+    def _query_account_traffic_with_timestamp(cli) -> tuple[float, str]:
+        """查询单账号 CDT 用量并保留各自采样时间；单次请求横跨午夜月界时在新账期重查一次。"""
+        for attempt in range(2):
+            start_ts = clock.now_iso()
+            gb = cli.get_traffic_gb()
+            end_ts = clock.now_iso()
+            if not math.isfinite(gb) or gb < 0:
+                raise ValueError(f"CDT 返回非法流量值: {gb!r}")
+            if start_ts[:7] == end_ts[:7]:
+                return gb, end_ts
+            if attempt == 0:
+                LOGGER.info(
+                    "CDT 流量查询横跨月界 (%s -> %s)，将在新账期重查",
+                    start_ts[:7], end_ts[:7],
+                )
+        raise CloudAPIError("CDT 流量查询持续横跨月界，放弃本次模糊样本")
+
     def _refresh_traffic(self) -> tuple[dict[str, float], dict[str, str]]:
-        """串行查询全部账号 CDT 用量并原子落库，避免半批写入误触发无候选熔断。"""
-        values: dict[str, float] = {}
+        """串行查询全部账号 CDT 用量并原子落库，保留各自采样时间以防跨午夜错账与半批缺样。"""
+        samples: list[tuple[str, float, str]] = []
         errors: dict[str, str] = {}
         with self._traffic_lock:
             for name, cli in self.clients.items():
                 try:
-                    gb = cli.get_traffic_gb()
-                    if not math.isfinite(gb) or gb < 0:
-                        raise ValueError(f"CDT 返回非法流量值: {gb!r}")
-                    values[name] = gb
+                    gb, sample_ts = self._query_account_traffic_with_timestamp(cli)
+                    samples.append((name, gb, sample_ts))
                 except Exception as e:
                     errors[name] = str(e)
                     LOGGER.warning("流量查询 %s 失败: %s", name, e)
-            if values:
-                self.store.add_traffic_batch(values)
+            if samples:
+                self.store.add_traffic_batch(samples)
             self._traffic_errors = dict(errors)
             st = self.sj.load()
             duty = st.get("duty_account")
             month = clock.current_month()
+            values = {name: gb for name, gb, ts in samples if ts[:7] == month}
             traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
             if duty in traffic and traffic[duty] >= self.cfg.th.traffic_threshold_gb:
                 self.submit_intent("TRAFFIC", account=duty)
@@ -272,7 +289,7 @@ class Rotator:
             self._publish_status_snapshot()
 
     def _trigger_background_traffic_refresh(self, *, notify_tg: bool = False) -> bool:
-        """在独立后台线程单飞执行 CDT 刷新（供跨月补刷、Web 与 TG 手动刷新共用），绝不阻塞 _tick_lock / 紧急熔断。"""
+        """在独立后台线程单飞执行 CDT 刷新（供跨月补刷、恢复、Web 与 TG 手动刷新共用），绝不阻塞 _tick_lock / 紧急熔断。"""
         with self._traffic_refresh_lock:
             if notify_tg:
                 self._traffic_refresh_notify_tg = True
@@ -283,6 +300,8 @@ class Rotator:
             self._traffic_refresh_rerun = False
 
             def run() -> None:
+                me = threading.current_thread()
+                completed_normally = False
                 try:
                     while True:
                         with self._traffic_refresh_lock:
@@ -300,13 +319,19 @@ class Rotator:
                             self._tg_traffic(values, errors, title="📡 实时流量报告")
                         with self._traffic_refresh_lock:
                             if not (self._traffic_refresh_notify_tg or self._traffic_refresh_rerun):
-                                self._traffic_refresh_inflight = False
+                                if self._traffic_refresh_thread is me:
+                                    self._traffic_refresh_inflight = False
+                                    self._traffic_refresh_thread = None
+                                completed_normally = True
                                 return
                 finally:
-                    with self._traffic_refresh_lock:
-                        self._traffic_refresh_inflight = False
-                        self._traffic_refresh_notify_tg = False
-                        self._traffic_refresh_rerun = False
+                    if not completed_normally:
+                        with self._traffic_refresh_lock:
+                            if self._traffic_refresh_thread is me:
+                                self._traffic_refresh_inflight = False
+                                self._traffic_refresh_notify_tg = False
+                                self._traffic_refresh_rerun = False
+                                self._traffic_refresh_thread = None
 
             t = threading.Thread(target=run, name="traffic-refresh", daemon=True)
             self._traffic_refresh_thread = t
@@ -316,6 +341,7 @@ class Rotator:
                 self._traffic_refresh_inflight = False
                 self._traffic_refresh_notify_tg = False
                 self._traffic_refresh_rerun = False
+                self._traffic_refresh_thread = None
                 raise
             return True
 
@@ -791,11 +817,19 @@ class Rotator:
             return
         if st.get("transition") or st.get("global_state") != GS_BREAKER:
             return
-        # 用量可能延迟或请求失败：保持保护，每隔一段时间重试。
+        # 用量可能延迟或请求失败：异步触发后台刷新并等待完成，绝不在控制锁内同步等待 CDT。
+        if self._breaker_requested.is_set():
+            return
         now = time.time()
         if now >= self._cooldown.get("_month_refresh", 0):
             self._cooldown["_month_refresh"] = now + max(60, self.cfg.th.stop_retry_interval_sec)
-            self._refresh_traffic()
+            self._trigger_background_traffic_refresh()
+            return
+        with self._traffic_refresh_lock:
+            if self._traffic_refresh_inflight:
+                return
+        if self._breaker_requested.is_set():
+            return
         to = self._select_target(self.store.get_runtimes())
         if to is not None:
             self._start_transition(to=to, reason="month_reset", origin_state=GS_BREAKER)

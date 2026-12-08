@@ -31,6 +31,8 @@ class MonthRecoveryTests(unittest.TestCase):
         self.old_breaker(r, journal)
         store.set_runtime('A', 1234)
         r._reconcile_month()
+        r.wait_for_traffic_refresh(timeout=2.0)
+        r._reconcile_month()
         self.assertEqual(store.get_runtimes()['A'], 1234)
         self.assertEqual(journal.load()['month_processed'], m.current_month())
         tr = journal.load()['transition']
@@ -45,11 +47,15 @@ class MonthRecoveryTests(unittest.TestCase):
         for cli in f.values():
             cli.traffic_gb = r.cfg.th.traffic_threshold_gb
         r._reconcile_month()
+        r.wait_for_traffic_refresh(timeout=2.0)
+        r._reconcile_month()
         self.assertTrue(journal.load()['breaker_latched'])
         self.assertIsNone(journal.load()['transition'])
         for cli in f.values():
             cli.traffic_gb = 0.3
         r._cooldown['_month_refresh'] = 0
+        r._reconcile_month()
+        r.wait_for_traffic_refresh(timeout=2.0)
         r._reconcile_month()
         self.assertEqual(journal.load()['transition']['meta']['reason'], 'month_reset')
         self.assertEqual(store.latest_traffic()['A'], 0.3)
@@ -82,6 +88,8 @@ class MonthRecoveryTests(unittest.TestCase):
         r._reconcile_month()
         self.assertTrue(journal.load()['transition']['breaker'])
         ticks(r)
+        r.wait_for_traffic_refresh(timeout=2.0)
+        ticks(r)
         self.assertEqual(journal.load()['global_state'], m.GS_STEADY)
 
     def test_before_0005_and_month_intent_do_not_release_current_breaker(self):
@@ -93,6 +101,8 @@ class MonthRecoveryTests(unittest.TestCase):
             self.assertTrue(journal.load()['breaker_latched'])
             self.assertIsNone(journal.load()['transition'])
         r._reconcile_month()
+        r.wait_for_traffic_refresh(timeout=2.0)
+        r._reconcile_month()
         self.assertEqual(journal.load()['transition']['meta']['reason'], 'month_reset')
 
     def test_restart_retries_prior_breaker(self):
@@ -101,6 +111,8 @@ class MonthRecoveryTests(unittest.TestCase):
         r2 = m.Rotator(r.cfg, store, journal, tg)
         r2.clients = f
         r2._probe_service = lambda a: True
+        ticks(r2)
+        r2.wait_for_traffic_refresh(timeout=2.0)
         ticks(r2)
         self.assertEqual(journal.load()['global_state'], m.GS_STEADY)
 

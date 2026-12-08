@@ -592,6 +592,8 @@ class MonthRolloverTests(unittest.TestCase):
             # 00:05: CDT still lags at 195.0 GB -> stays safely latched in BREAKER, zero bill spam.
             wc.set(datetime(2026, 12, 1, 0, 5, 0, tzinfo=clock.APP_TZ))
             r.tick()
+            r.wait_for_traffic_refresh(timeout=2.0)
+            r.tick()
             self.assertEqual(sj.load()["global_state"], m.GS_BREAKER)
             self.assertTrue(sj.load()["breaker_latched"])
             self.assertIsNone(sj.load()["transition"])
@@ -602,6 +604,8 @@ class MonthRolloverTests(unittest.TestCase):
             for acc in ("A", "B"):
                 fakes[acc].traffic_gb = 0.0
             r._cooldown["_month_refresh"] = 0
+            r.tick()
+            r.wait_for_traffic_refresh(timeout=2.0)
             ticks(r)
             self.assertEqual(sj.load()["global_state"], m.GS_STEADY)
             self.assertFalse(sj.load()["breaker_latched"])
@@ -625,6 +629,8 @@ class MonthRolloverTests(unittest.TestCase):
             with patch.object(billing, "query_overview", return_value=[]):
                 r2.billing_job()
             tg2.messages.clear()
+            r2.tick()
+            r2.wait_for_traffic_refresh(timeout=2.0)
             ticks(r2)
             self.assertEqual(sj2.load()["global_state"], m.GS_STEADY)
             assert_one_running(fakes2, "A")
@@ -1228,6 +1234,218 @@ class TelegramFormattingAndOutboxTests(unittest.TestCase):
             r._tg_traffic()
             for msg in tg.messages:
                 self.assertIn("全池：295.0 / 380.0 GB（余 90.0 GB）", msg)
+
+    def test_midnight_straddling_cdt_batch_preserves_sample_months_and_requeries_ambiguous(self):
+        """[CR R3 P1] A queried at 23:59 (195 GB) + B failing after 00:00 MUST NOT stamp A into new month or latch BREAKER."""
+        t_late = datetime(2026, 11, 30, 23, 59, 58, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t_late) as wc:
+            r, fakes, store, sj, tg = make_rt_world(self, account_names=("A", "B"))
+            ticks(r)
+            assert_one_running(fakes, "A")
+
+            # A returns 195 GB in Nov; B crosses midnight into Dec and fails.
+            def a_nov_query():
+                wc.set(datetime(2026, 11, 30, 23, 59, 59, tzinfo=clock.APP_TZ))
+                return 195.0
+
+            def b_cross_fail():
+                wc.set(datetime(2026, 12, 1, 0, 0, 2, tzinfo=clock.APP_TZ))
+                raise m.CloudAPIError("midnight timeout")
+
+            with patch.object(fakes["A"], "get_traffic_gb", side_effect=a_nov_query), \
+                    patch.object(fakes["B"], "get_traffic_gb", side_effect=b_cross_fail):
+                values, errors = r._refresh_traffic()
+
+            self.assertEqual(values, {})  # A belonged to Nov, not Dec!
+            self.assertIn("B", errors)
+            # Stored row for A keeps its 2026-11 timestamp, so Dec latest_traffic does NOT see 195 GB!
+            details = store.latest_traffic_details()
+            self.assertEqual(details["A"][0], 195.0)
+            self.assertTrue(details["A"][1].startswith("2026-11-30T23:59:59"))
+            self.assertEqual(store.latest_traffic(r.cfg.th.traffic_stale_sec), {})
+            # Scheduler MUST NOT latch December BREAKER!
+            r.tick()
+            r.wait_for_traffic_refresh(timeout=2.0)
+            self.assertFalse(sj.load().get("breaker_latched"))
+            self.assertNotEqual(sj.load().get("global_state"), m.GS_BREAKER)
+
+        # Case 2: Individual account query straddling midnight (starts 23:59:59, finishes 00:00:01) -> re-queried in Dec!
+        with freeze_wall_clock(datetime(2026, 11, 30, 23, 59, 59, tzinfo=clock.APP_TZ)) as wc:
+            r2, fakes2, store2, sj2, tg2 = make_rt_world(self, account_names=("A",))
+            calls = []
+
+            def straddling_query():
+                calls.append(wc.current.isoformat())
+                if len(calls) == 1:
+                    wc.set(datetime(2026, 12, 1, 0, 0, 1, tzinfo=clock.APP_TZ))
+                    return 195.0  # Ambiguous straddling value (could be Nov!)
+                wc.set(datetime(2026, 12, 1, 0, 0, 2, tzinfo=clock.APP_TZ))
+                return 0.0  # Clean Dec value
+
+            with patch.object(fakes2["A"], "get_traffic_gb", side_effect=straddling_query):
+                values2, errors2 = r2._refresh_traffic()
+
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(errors2, {})
+            self.assertEqual(values2, {"A": 0.0})
+            self.assertEqual(store2.latest_traffic(r2.cfg.th.traffic_stale_sec), {"A": 0.0})
+
+    def test_prior_month_breaker_recovery_does_not_block_manual_breaker_or_auto_recover_over_it(self):
+        """[CR R3 P2] Prior-month breaker recovery refreshes CDT off _tick_lock and respects concurrent manual BREAKER."""
+        import threading
+
+        t_nov = datetime(2026, 11, 30, 23, 50, 0, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t_nov) as wc:
+            r, fakes, store, sj, tg = make_rt_world(self, account_names=("A", "B"))
+            ticks(r)
+            for acc in ("A", "B"):
+                fakes[acc].traffic_gb = 195.0
+                store.add_traffic(acc, 195.0)
+            ticks(r)
+            self.assertEqual(sj.load()["global_state"], m.GS_BREAKER)
+            self.assertEqual(sj.load()["breaker_month"], "2026-11")
+
+            entered = threading.Event()
+            release = threading.Event()
+
+            def hung_cdt():
+                entered.set()
+                if not release.wait(timeout=3.0):
+                    raise RuntimeError("hung CDT timeout")
+                return 0.0
+
+            wc.set(datetime(2026, 12, 1, 0, 5, 0, tzinfo=clock.APP_TZ))
+            with patch.object(fakes["A"], "get_traffic_gb", side_effect=hung_cdt), \
+                    patch.object(fakes["B"], "get_traffic_gb", return_value=0.0):
+                try:
+                    # 00:05 tick triggers background refresh and returns immediately (no _tick_lock stall).
+                    r.tick()
+                    self.assertTrue(entered.wait(timeout=1.5))
+
+                    # Operator submits THIS MONTH's manual breaker while CDT is still hung!
+                    r.submit_intent("BREAKER")
+                    r.transition_tick()
+                    self.assertEqual(sj.load()["breaker_month"], "2026-12")
+                    self.assertTrue(sj.load()["breaker_latched"])
+                finally:
+                    release.set()
+                    r.wait_for_traffic_refresh(timeout=3.0)
+
+            # After CDT finishes with 0.0 GB, December manual breaker MUST remain latched (never auto-recovers!).
+            ticks(r)
+            self.assertEqual(sj.load()["global_state"], m.GS_BREAKER)
+            self.assertEqual(sj.load()["breaker_month"], "2026-12")
+            self.assertTrue(all(c.status == "Stopped" for c in fakes.values()))
+
+    def test_batch_writes_rollback_atomically_on_mid_batch_failure(self):
+        """[CR R3 P2] Mid-batch SQLite failure rolls back row 1 so subsequent unrelated commits never persist a half batch."""
+        r, fakes, store, sj, tg = make_rt_world(self, account_names=("A", "B"))
+        with store._lock, store._conn:
+            store._conn.execute("DELETE FROM traffic_snapshots")
+            store._conn.execute("DELETE FROM bill_budget")
+            store._conn.execute(
+                "CREATE TRIGGER fail_traffic_b BEFORE INSERT ON traffic_snapshots "
+                "WHEN NEW.account = 'B' BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            )
+            store._conn.execute(
+                "CREATE TRIGGER fail_bill_b BEFORE INSERT ON bill_budget "
+                "WHEN NEW.account = 'B' BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            )
+
+        with self.assertRaises(Exception):
+            store.add_traffic_batch([
+                ("A", 12.3, "2026-12-08T10:00:00"),
+                ("B", 45.6, "2026-12-08T10:00:00"),
+            ])
+        # Unrelated commit on same SQLite connection MUST NOT commit rolled-back row A!
+        store.log_event("info", "unrelated event")
+        self.assertEqual(store.latest_traffic_details(), {})
+
+        with self.assertRaises(Exception):
+            store.record_bill_budgets([
+                ("A", "2026-12", Decimal("1.50"), ""),
+                ("B", "2026-12", Decimal("2.50"), ""),
+            ])
+        store.log_event("info", "unrelated event 2")
+        self.assertEqual(store.get_all_bill_budgets("2026-12"), {})
+
+    def test_exiting_traffic_refresh_thread_never_clobbers_new_thread_tg_request(self):
+        """[CR R3 P2] Exiting background thread releases state atomically and never wipes a newer thread's TG request."""
+        import threading
+
+        r, fakes, store, sj, tg = make_rt_world(self, account_names=("A", "B"))
+        ticks(r)
+        tg.messages.clear()
+
+        # Run rapid interleaved triggers (rollover + TG /traffic) to verify no TG report is dropped.
+        first_entered = threading.Event()
+        first_release = threading.Event()
+        call_count = 0
+
+        orig_refresh = r._refresh_traffic
+
+        def tracked_refresh():
+            nonlocal call_count
+            call_count += 1
+            if call_count == 1:
+                first_entered.set()
+                first_release.wait(timeout=3.0)
+            return orig_refresh()
+
+        with patch.object(r, "_refresh_traffic", side_effect=tracked_refresh):
+            r._trigger_background_traffic_refresh(notify_tg=False)
+            self.assertTrue(first_entered.wait(timeout=1.5))
+            # Trigger TG report while thread 1 is running -> coalesced into rerun with notify_tg=True
+            r._trigger_background_traffic_refresh(notify_tg=True)
+            first_release.set()
+            r.wait_for_traffic_refresh(timeout=3.0)
+
+        self.assertTrue(any("实时流量报告" in msg for msg in tg.messages), f"Missing TG report: {tg.messages}")
+        # Thread ownership check: start a fresh TG refresh immediately after previous finishes.
+        tg.messages.clear()
+        r._trigger_background_traffic_refresh(notify_tg=True)
+        r.wait_for_traffic_refresh(timeout=3.0)
+        self.assertEqual(len(tg.messages), 1)
+        self.assertIn("实时流量报告", tg.messages[0])
+        self.assertFalse(r._traffic_refresh_inflight)
+        self.assertIsNone(r._traffic_refresh_thread)
+
+    def test_app_shutdown_waits_for_background_traffic_refresh_before_closing_store(self):
+        """[CR R3 P2] app._run waits for background traffic refresh BEFORE stopping TG outbox and closing SQLite."""
+        order: list[str] = []
+        with tempfile.TemporaryDirectory() as d:
+            cfg = m.Config(
+                accounts={"A": m.AccountCfg("A", "cn-hongkong", "k", "s", "i-a", "127.0.0.1", 443)},
+                tg=m.TGCfg(""),
+                th=m.Thresholds(db_path=str(Path(d) / "db"), state_path=str(Path(d) / "state")),
+            )
+            handlers = {}
+            scheduler = Mock(running=True)
+            scheduler.start.side_effect = lambda: handlers[signal.SIGTERM](signal.SIGTERM, None)
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(app, "BackgroundScheduler", return_value=scheduler))
+                stack.enter_context(patch.object(signal, "signal", side_effect=lambda s, h: handlers.update({s: h})))
+                stack.enter_context(patch.object(m.Rotator, "tick"))
+                stack.enter_context(patch.object(m.Rotator, "traffic_job"))
+                stack.enter_context(
+                    patch.object(m.Rotator, "wait_for_traffic_refresh", side_effect=lambda *a, **kw: order.append("wait_traffic"))
+                )
+                stack.enter_context(
+                    patch.object(m.Rotator, "wait_for_billing", side_effect=lambda *a, **kw: order.append("wait_billing"))
+                )
+                stack.enter_context(
+                    patch.object(m.TGClient, "stop", side_effect=lambda *a, **kw: order.append("tg_stop"))
+                )
+                orig_close = m.StateStore.close
+                def tracked_close(self_store):
+                    order.append("store_close")
+                    return orig_close(self_store)
+                stack.enter_context(patch.object(m.StateStore, "close", autospec=True, side_effect=tracked_close))
+                app._run(cfg)
+
+        self.assertIn("wait_traffic", order)
+        self.assertLess(order.index("wait_traffic"), order.index("tg_stop"))
+        self.assertLess(order.index("wait_traffic"), order.index("store_close"))
 
 
 if __name__ == "__main__":
