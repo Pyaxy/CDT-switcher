@@ -445,6 +445,7 @@ class MonthRolloverTests(unittest.TestCase):
             fakes["A"].traffic_gb = 0.0
             fakes["B"].traffic_gb = 0.0
             r.tick()
+            r.wait_for_traffic_refresh(timeout=2.0)
 
             self.assertEqual(store.latest_traffic(r.cfg.th.traffic_stale_sec).get("A"), 0.0)
             self.assertEqual(store.latest_traffic(r.cfg.th.traffic_stale_sec).get("B"), 0.0)
@@ -465,12 +466,14 @@ class MonthRolloverTests(unittest.TestCase):
             wc.set(datetime(2026, 12, 1, 0, 0, 35, tzinfo=clock.APP_TZ))
             with patch.object(fakes["A"], "get_traffic_gb", side_effect=m.CloudAPIError("transient")):
                 r.tick()
+                r.wait_for_traffic_refresh(timeout=2.0)
                 self.assertEqual(tg.messages, [])
 
                 # Past rollover grace (traffic_interval_min=15 -> grace=20min) with no new-month snapshot -> MUST alert.
                 wc.set(datetime(2026, 12, 1, 0, 25, 0, tzinfo=clock.APP_TZ))
                 r._cooldown.clear()
                 r.tick()
+                r.wait_for_traffic_refresh(timeout=2.0)
                 self.assertEqual(len(tg.messages), 1)
                 self.assertIn("没有更新", tg.messages[0])
 
@@ -843,6 +846,205 @@ class TelegramFormattingAndOutboxTests(unittest.TestCase):
                 check_msg,
             )
             self.assertIn("账单 15:30（非实时）", check_msg)
+
+    def test_rollover_cdt_refresh_does_not_block_emergency_breaker(self):
+        """[CR P1] Month-rollover CDT refresh runs off _tick_lock so manual breaker fires immediately."""
+        import threading
+
+        t_before = datetime(2026, 11, 30, 23, 50, 0, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t_before) as wc:
+            r, fakes, store, sj, tg = make_rt_world(self)
+            for acc in ("A", "B"):
+                store.add_traffic(acc, 40.0)
+            ticks(r)
+            assert_one_running(fakes, "A")
+            tg.messages.clear()
+
+            entered = threading.Event()
+            release = threading.Event()
+
+            def hung_cdt():
+                entered.set()
+                if not release.wait(timeout=3.0):
+                    raise RuntimeError("hung CDT test timeout")
+                return 0.0
+
+            wc.set(datetime(2026, 12, 1, 0, 0, 34, tzinfo=clock.APP_TZ))
+            with patch.object(fakes["A"], "get_traffic_gb", side_effect=hung_cdt):
+                try:
+                    # tick() triggers background CDT refresh and returns immediately without holding _tick_lock.
+                    r.tick()
+                    self.assertTrue(entered.wait(timeout=1.5))
+
+                    # Emergency breaker submitted while CDT is STILL hung must execute immediately!
+                    r.submit_intent("BREAKER")
+                    r.transition_tick()
+                    self.assertTrue(sj.load()["breaker_latched"])
+                    self.assertEqual(fakes["A"].status, "Stopped")
+                finally:
+                    release.set()
+                    r.wait_for_traffic_refresh(timeout=3.0)
+
+    def test_empty_bill_alerts_after_valid_bill_and_after_day1_cutoff(self):
+        """[CR P2] Empty bill after a valid same-month bill OR past Day-1 fixed cutoff MUST alert."""
+        # Case A: Mid-month regression after a valid $4 bill -> must alert immediately!
+        t_mid = datetime(2026, 12, 15, 10, 0, 0, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t_mid) as wc:
+            r, fakes, store, sj, tg = make_rt_world(
+                self,
+                billing_cfg=m.BillingCfg(enabled=True, threshold_usd=Decimal("10"), stale_sec=14400),
+            )
+            store.record_bill_budget("A", "2026-12", Decimal("4"))
+            store.record_bill_budget("B", "2026-12", Decimal("1"))
+            ticks(r)
+            assert_one_running(fakes, "A")
+            tg.messages.clear()
+
+            def query_empty_for_a(account, month):
+                if account.key == "A":
+                    return []
+                return [billing.BillRow("ECS", "PayAsYouGoBill", "USD", Decimal("1"))]
+
+            with patch.object(billing, "query_overview", side_effect=query_empty_for_a):
+                r.billing_job()
+            r._bill_budget_alerts()
+            self.assertEqual(len(tg.messages), 1)
+            self.assertIn("暂无账单条目", tg.messages[0])
+            self.assertIn("A", tg.messages[0])
+
+            r._tg_check()
+            check_msg = tg.messages[-1]
+            self.assertIn("账单未知（上次 $4）", check_msg)
+            self.assertIn("账单异常（暂无账单条目", check_msg)
+
+        # Case B: Fresh empty bill silent on Day 1, MUST alert once crossing into Day 2 (fixed cutoff).
+        t_day1 = datetime(2026, 12, 1, 12, 0, 0, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t_day1) as wc:
+            r2, fakes2, store2, sj2, tg2 = make_rt_world(
+                self,
+                billing_cfg=m.BillingCfg(enabled=True, threshold_usd=Decimal("10"), stale_sec=14400),
+            )
+            with patch.object(billing, "query_overview", return_value=[]):
+                r2.billing_job()
+            ticks(r2)
+            tg2.messages.clear()
+            r2._bill_budget_alerts()
+            self.assertEqual(tg2.messages, [])
+
+            # Advance to Day 2 00:05 and refresh empty bill again -> fresh attempted_at, past Day-1 cutoff -> MUST alert!
+            wc.set(datetime(2026, 12, 2, 0, 5, 0, tzinfo=clock.APP_TZ))
+            with patch.object(billing, "query_overview", return_value=[]):
+                r2.billing_job()
+            r2._bill_budget_alerts()
+            self.assertEqual(len(tg2.messages), 1)
+            self.assertIn("2 个节点", tg2.messages[0])
+            self.assertIn("暂无账单条目", tg2.messages[0])
+
+    def test_billing_batch_commit_and_expanded_failure_set_alert(self):
+        """[CR P2] Full-batch bill commit prevents half-batch race; independent expansion re-notifies immediately."""
+        import threading
+
+        t0 = datetime(2026, 12, 5, 12, 0, 0, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t0):
+            r, fakes, store, sj, tg = make_rt_world(
+                self,
+                account_names=("A", "B", "C", "D"),
+                billing_cfg=m.BillingCfg(enabled=True, threshold_usd=Decimal("10")),
+            )
+            for acc in ("A", "B", "C", "D"):
+                store.record_bill_budget(acc, "2026-12", Decimal("1"))
+            ticks(r)
+            tg.messages.clear()
+
+            b_entered = threading.Event()
+            b_release = threading.Event()
+
+            def query_all_fail(account, month):
+                if account.key == "B":
+                    b_entered.set()
+                    if not b_release.wait(timeout=3.0):
+                        raise RuntimeError("test timeout")
+                raise billing.BillingError("超时")
+
+            worker = threading.Thread(target=r.billing_job)
+            with patch.object(billing, "query_overview", side_effect=query_all_fail):
+                worker.start()
+                try:
+                    self.assertTrue(b_entered.wait(timeout=1.5))
+                    # While A has failed and B is still mid-batch, tick/_bill_budget_alerts sees NO partial failure!
+                    r._bill_budget_alerts()
+                    self.assertEqual(tg.messages, [])
+                finally:
+                    b_release.set()
+                    worker.join(timeout=3.0)
+            self.assertFalse(worker.is_alive())
+
+            # After batch completes, ONE aggregated alert reports all 4 nodes.
+            r._bill_budget_alerts()
+            self.assertEqual(len(tg.messages), 1)
+            self.assertIn("4 个节点", tg.messages[0])
+            for acc in ("A", "B", "C", "D"):
+                self.assertIn(acc, tg.messages[0])
+
+            # Sub-case 2: Staggered independent failure expansion (fresh incident):
+            # A fails alone -> alerts; B fails shortly after within throttle window -> MUST re-notify!
+            for acc in ("A", "B", "C", "D"):
+                store.record_bill_budget(acc, "2026-12", Decimal("1"))
+            r._bill_budget_alerts()  # Clears last failing set
+            r._notification_last.clear()  # Start a fresh incident outside prior throttle window
+            tg.messages.clear()
+
+            store.record_bill_budget("A", "2026-12", None, "网络超时")
+            r._bill_budget_alerts()
+            self.assertEqual(len(tg.messages), 1)
+            self.assertIn("A", tg.messages[0])
+            self.assertNotIn("B", tg.messages[0])
+
+            # Same set within throttle window -> suppressed
+            r._bill_budget_alerts()
+            self.assertEqual(len(tg.messages), 1)
+
+            # B also fails within throttle window -> expanded set {A, B} MUST re-notify immediately!
+            store.record_bill_budget("B", "2026-12", None, "网络超时")
+            r._bill_budget_alerts()
+            self.assertEqual(len(tg.messages), 2)
+            self.assertIn("2 个节点", tg.messages[1])
+            self.assertIn("A", tg.messages[1])
+            self.assertIn("B", tg.messages[1])
+
+            # Repeated tick with same {A, B} -> throttled again
+            r._bill_budget_alerts()
+            self.assertEqual(len(tg.messages), 2)
+
+    def test_tg_pool_remaining_clamps_per_node_and_excludes_unsampled_nodes(self):
+        """[CR P2] Pool remaining sums per-node clamped remainders over sampled nodes only and labels coverage."""
+        t0 = datetime(2026, 12, 8, 12, 0, 0, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t0):
+            r, fakes, store, sj, tg = make_rt_world(self, account_names=("A", "B"))
+            r.cfg.th.traffic_threshold_gb = 190.0
+            ticks(r)
+
+            # Case A: Only A sampled (100 GB); B has NO snapshot -> must report 1/2 coverage and 90 GB remaining (NOT 280 GB!).
+            with store._lock:
+                store._conn.execute("DELETE FROM traffic_snapshots")
+                store._conn.commit()
+            store.add_traffic("A", 100.0)
+            tg.messages.clear()
+            r._tg_check()
+            r._tg_traffic()
+            for msg in tg.messages:
+                self.assertIn("已采样（1/2 节点）：100.0 / 190.0 GB（余 90.0 GB）", msg)
+                self.assertNotIn("280.0", msg)
+
+            # Case B: A over-limit (220 GB > 190 GB), B healthy (30 GB) -> remaining must be 160.0 GB (NOT 130.0 GB!).
+            store.add_traffic("A", 220.0)
+            store.add_traffic("B", 30.0)
+            tg.messages.clear()
+            r._tg_check()
+            r._tg_traffic()
+            for msg in tg.messages:
+                self.assertIn("全池：250.0 / 380.0 GB（余 160.0 GB）", msg)
+                self.assertNotIn("余 130.0 GB", msg)
 
 
 if __name__ == "__main__":
