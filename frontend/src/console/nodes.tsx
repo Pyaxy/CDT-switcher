@@ -57,8 +57,7 @@ export function Nodes({ snapshot, auth, locked, stale, onDetail, onSwitch }: {
   const showActions = !auth.read_only
   const stoppedKmNodes = snapshot.accounts.filter(node => node.status === 'STOPPED_KM')
 
-  const rows = [...snapshot.accounts].sort((a, b) =>
-    Number(b.key === snapshot.duty) - Number(a.key === snapshot.duty) || (a.priority ?? 100) - (b.priority ?? 100)).filter(node => {
+  const rows = snapshot.accounts.filter(node => {
     if (multiple && filter === 'eligible' && (stale || node.key === snapshot.duty || node.eligibility_reasons.length)) return false
     return !needle || [node.key, node.name, node.region, node.eip, node.instance_id].some(value => value?.toLowerCase().includes(needle))
   })

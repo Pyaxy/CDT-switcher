@@ -167,10 +167,8 @@ export function PoolQuotaBar({
     return () => window.clearTimeout(t)
   }, [])
 
-  const fleet = useMemo(() => {
-    return [...snapshot.accounts].sort((a, b) =>
-      Number(b.key === snapshot.duty) - Number(a.key === snapshot.duty) || (a.priority ?? 100) - (b.priority ?? 100))
-  }, [snapshot.accounts, snapshot.duty])
+  // Keep fixed config.yaml declaration order so slots never shuffle across duty handovers.
+  const fleet = snapshot.accounts
 
   const candidates = useMemo(() => nextCandidates(snapshot), [snapshot])
   const strategy = snapshot.scheduling_strategy ? STRATEGY_LABELS[snapshot.scheduling_strategy] || snapshot.scheduling_strategy : null
