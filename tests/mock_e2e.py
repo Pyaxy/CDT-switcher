@@ -487,6 +487,7 @@ def s14_tg_traffic_refresh():
         "TG 回调线程不得直接调用云 API"
     assert "已收到流量查询请求" in tg.messages[-1]
     r.tick()
+    r.wait_for_traffic_refresh(timeout=2.0)
     assert all(f.traffic_calls == before[name] + 1 for name, f in fakes.items()), \
         "下一 tick 应对每个账号实时查询一次"
     latest = store.latest_traffic()

@@ -986,14 +986,14 @@ class TelegramFormattingAndOutboxTests(unittest.TestCase):
             for acc in ("A", "B", "C", "D"):
                 self.assertIn(acc, tg.messages[0])
 
-            # Sub-case 2: Staggered independent failure expansion (fresh incident):
-            # A fails alone -> alerts; B fails shortly after within throttle window -> MUST re-notify!
+            # Sub-case 2: Full recovery clears throttle, so a new account failing within 30m MUST alert immediately,
+            # and a subsequent expansion within the same incident also re-notifies immediately!
             for acc in ("A", "B", "C", "D"):
                 store.record_bill_budget(acc, "2026-12", Decimal("1"))
-            r._bill_budget_alerts()  # Clears last failing set
-            r._notification_last.clear()  # Start a fresh incident outside prior throttle window
+            r._bill_budget_alerts()  # Full recovery clears both last_accounts and throttle window
             tg.messages.clear()
 
+            # Without touching r._notification_last, A failing right after recovery MUST alert immediately.
             store.record_bill_budget("A", "2026-12", None, "网络超时")
             r._bill_budget_alerts()
             self.assertEqual(len(tg.messages), 1)
@@ -1015,6 +1015,16 @@ class TelegramFormattingAndOutboxTests(unittest.TestCase):
             # Repeated tick with same {A, B} -> throttled again
             r._bill_budget_alerts()
             self.assertEqual(len(tg.messages), 2)
+
+            # Sub-case 3: Recover again, then a brand-new account C fails within 30m -> MUST alert immediately!
+            for acc in ("A", "B", "C", "D"):
+                store.record_bill_budget(acc, "2026-12", Decimal("1"))
+            r._bill_budget_alerts()
+            tg.messages.clear()
+            store.record_bill_budget("C", "2026-12", None, "权限异常")
+            r._bill_budget_alerts()
+            self.assertEqual(len(tg.messages), 1)
+            self.assertIn("C", tg.messages[0])
 
     def test_tg_pool_remaining_clamps_per_node_and_excludes_unsampled_nodes(self):
         """[CR P2] Pool remaining sums per-node clamped remainders over sampled nodes only and labels coverage."""
@@ -1045,6 +1055,179 @@ class TelegramFormattingAndOutboxTests(unittest.TestCase):
             for msg in tg.messages:
                 self.assertIn("全池：250.0 / 380.0 GB（余 160.0 GB）", msg)
                 self.assertNotIn("余 130.0 GB", msg)
+
+    def test_rollover_half_batch_cdt_does_not_latch_false_breaker(self):
+        """[CR R2 P1] Rollover CDT commits all accounts atomically so a mid-flight batch never latches false BREAKER."""
+        import threading
+
+        t_before = datetime(2026, 11, 30, 23, 50, 0, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t_before) as wc:
+            r, fakes, store, sj, tg = make_rt_world(self, account_names=("A", "B"))
+            for acc in ("A", "B"):
+                store.add_traffic(acc, 50.0)
+            ticks(r)
+            assert_one_running(fakes, "A")
+            tg.messages.clear()
+
+            b_entered = threading.Event()
+            b_release = threading.Event()
+
+            def b_slow_cdt():
+                b_entered.set()
+                if not b_release.wait(timeout=3.0):
+                    raise RuntimeError("test timeout")
+                return 0.0
+
+            wc.set(datetime(2026, 12, 1, 0, 0, 34, tzinfo=clock.APP_TZ))
+            # A reports exceeded (195 GB) immediately while B is still querying (will return 0.0 GB).
+            fakes["A"].traffic_gb = 195.0
+            with patch.object(fakes["B"], "get_traffic_gb", side_effect=b_slow_cdt):
+                try:
+                    r.tick()  # Triggers background rollover CDT refresh
+                    self.assertTrue(b_entered.wait(timeout=1.5))
+
+                    # Tick while A finished (195 GB) and B is still querying -> MUST NOT commit partial batch or latch BREAKER!
+                    r.tick()
+                    self.assertFalse(sj.load().get("breaker_latched"))
+                    self.assertNotEqual(sj.load().get("global_state"), m.GS_BREAKER)
+                    self.assertEqual(store.latest_traffic(r.cfg.th.traffic_stale_sec), {})
+                finally:
+                    b_release.set()
+                    r.wait_for_traffic_refresh(timeout=3.0)
+
+            # Once batch commits atomically ({A: 195.0, B: 0.0}), scheduler switches cleanly A -> B instead of BREAKER!
+            self.assertEqual(store.latest_traffic(r.cfg.th.traffic_stale_sec), {"A": 195.0, "B": 0.0})
+            ticks(r)
+            self.assertFalse(sj.load().get("breaker_latched"))
+            self.assertEqual(sj.load().get("global_state"), m.GS_STEADY)
+            assert_one_running(fakes, "B")
+
+    def test_manual_web_traffic_refresh_overlapping_hung_rollover_does_not_block_breaker(self):
+        """[CR R2 P1] Web/TG manual TRAFFIC_REFRESH overlapping a hung rollover refresh never blocks emergency BREAKER."""
+        import threading
+
+        t_before = datetime(2026, 11, 30, 23, 50, 0, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t_before) as wc:
+            r, fakes, store, sj, tg = make_rt_world(self, account_names=("A", "B"))
+            for acc in ("A", "B"):
+                store.add_traffic(acc, 40.0)
+            ticks(r)
+            assert_one_running(fakes, "A")
+            tg.messages.clear()
+
+            entered = threading.Event()
+            release = threading.Event()
+
+            def hung_cdt():
+                entered.set()
+                if not release.wait(timeout=3.0):
+                    raise RuntimeError("test timeout")
+                return 0.0
+
+            wc.set(datetime(2026, 12, 1, 0, 0, 34, tzinfo=clock.APP_TZ))
+            with patch.object(fakes["A"], "get_traffic_gb", side_effect=hung_cdt):
+                try:
+                    r.tick()
+                    self.assertTrue(entered.wait(timeout=1.5))
+
+                    # Web triggers manual traffic refresh AND operator submits emergency BREAKER while rollover CDT is hung!
+                    ok, _ = r.web_refresh_traffic()
+                    self.assertTrue(ok)
+                    r.submit_intent("BREAKER")
+
+                    # transition_tick MUST NOT block on _traffic_lock; breaker executes immediately!
+                    r.transition_tick()
+                    self.assertTrue(sj.load()["breaker_latched"])
+                    self.assertEqual(fakes["A"].status, "Stopped")
+                finally:
+                    release.set()
+                    r.wait_for_traffic_refresh(timeout=3.0)
+
+    def test_billing_batch_commit_single_transaction_and_consistent_read(self):
+        """[CR R2 P2] Full-batch bill budget commits in ONE SQLite transaction and alerts read ONE snapshot."""
+        t0 = datetime(2026, 12, 5, 12, 0, 0, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t0):
+            r, fakes, store, sj, tg = make_rt_world(
+                self,
+                account_names=("A", "B", "C", "D"),
+                billing_cfg=m.BillingCfg(enabled=True, threshold_usd=Decimal("10")),
+            )
+            for acc in ("A", "B", "C", "D"):
+                store.record_bill_budget(acc, "2026-12", Decimal("1"))
+            ticks(r)
+            tg.messages.clear()
+
+            with patch.object(store, "record_bill_budgets", wraps=store.record_bill_budgets) as batch_write, \
+                    patch.object(store, "get_all_bill_budgets", wraps=store.get_all_bill_budgets) as batch_read, \
+                    patch.object(billing, "query_overview", side_effect=billing.BillingError("超时")):
+                r.billing_job()
+                # All 4 accounts committed in a single batch call (1 SQLite transaction).
+                self.assertEqual(batch_write.call_count, 1)
+                self.assertEqual(len(batch_write.call_args.args[0]), 4)
+
+                r._bill_budget_alerts()
+                self.assertEqual(batch_read.call_count, 1)
+                self.assertEqual(len(tg.messages), 1)
+                self.assertIn("4 个节点", tg.messages[0])
+
+    def test_tg_pool_remaining_excludes_stale_non_breached_komari_but_keeps_breached(self):
+        """[CR R2 P2] Stale Komari sample below threshold is excluded from pool remaining; breached stale sample still counts."""
+        t0 = datetime(2026, 12, 8, 12, 0, 0, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t0) as wc:
+            r, fakes, store, sj, tg = make_rt_world(self, account_names=("A", "B"))
+            r.cfg.th.traffic_threshold_gb = 190.0
+            r.cfg.realtime_traffic.stale_sec = 300
+            ticks(r)
+
+            # Seed B with a 1-hour-old (stale) Komari sample of 20 GB, and NO CDT snapshot for B.
+            stale_ts = datetime(2026, 12, 8, 11, 0, 0, tzinfo=clock.APP_TZ).isoformat()
+            store.save_realtime_traffic(
+                "B", "2026-12",
+                m.RealtimeTrafficState(
+                    month_bytes=int(20.0 * GiB),
+                    last_raw_bytes=int(20.0 * GiB),
+                    last_uptime=3600,
+                    last_sample_time=stale_ts,
+                    updated_at=stale_ts,
+                    attempted_at=wc.current.isoformat(),
+                    error=KOMARI_OFFLINE_ERROR,
+                    counter_timezone="Asia/Shanghai",
+                    source_uuid="uuid-b",
+                ),
+            )
+            with store._lock:
+                store._conn.execute("DELETE FROM traffic_snapshots")
+                store._conn.commit()
+            store.add_traffic("A", 100.0)
+
+            tg.messages.clear()
+            r._tg_check()
+            r._tg_traffic()
+            for msg in tg.messages:
+                # B's 1-hour-old 20 GB Komari sample MUST NOT inflate remaining to 260 GB!
+                self.assertIn("已采样（1/2 节点）：100.0 / 190.0 GB（余 90.0 GB）", msg)
+                self.assertNotIn("260.0", msg)
+
+            # Now B's 1-hour-old Komari sample is 195 GB (breached >= 190 GB) -> counted as breached (0 remaining).
+            store.save_realtime_traffic(
+                "B", "2026-12",
+                m.RealtimeTrafficState(
+                    month_bytes=int(195.0 * GiB),
+                    last_raw_bytes=int(195.0 * GiB),
+                    last_uptime=3600,
+                    last_sample_time=stale_ts,
+                    updated_at=stale_ts,
+                    attempted_at=wc.current.isoformat(),
+                    error=KOMARI_OFFLINE_ERROR,
+                    counter_timezone="Asia/Shanghai",
+                    source_uuid="uuid-b",
+                ),
+            )
+            tg.messages.clear()
+            r._tg_check()
+            r._tg_traffic()
+            for msg in tg.messages:
+                self.assertIn("全池：295.0 / 380.0 GB（余 90.0 GB）", msg)
 
 
 if __name__ == "__main__":

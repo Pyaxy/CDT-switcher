@@ -101,6 +101,8 @@ class Rotator:
         self._traffic_lock = threading.Lock()
         self._traffic_refresh_lock = threading.Lock()
         self._traffic_refresh_inflight = False
+        self._traffic_refresh_notify_tg = False
+        self._traffic_refresh_rerun = False
         self._traffic_refresh_thread: Optional[threading.Thread] = None
         self._realtime_traffic_lock = threading.Lock()
         self._realtime_client = (
@@ -231,7 +233,7 @@ class Rotator:
                 self._tick_lock.release()
 
     def _refresh_traffic(self) -> tuple[dict[str, float], dict[str, str]]:
-        """串行刷新全部账号 CDT 快照，返回本轮成功值与错误。"""
+        """串行查询全部账号 CDT 用量并原子落库，避免半批写入误触发无候选熔断。"""
         values: dict[str, float] = {}
         errors: dict[str, str] = {}
         with self._traffic_lock:
@@ -240,11 +242,12 @@ class Rotator:
                     gb = cli.get_traffic_gb()
                     if not math.isfinite(gb) or gb < 0:
                         raise ValueError(f"CDT 返回非法流量值: {gb!r}")
-                    self.store.add_traffic(name, gb)
                     values[name] = gb
                 except Exception as e:
                     errors[name] = str(e)
                     LOGGER.warning("流量查询 %s 失败: %s", name, e)
+            if values:
+                self.store.add_traffic_batch(values)
             self._traffic_errors = dict(errors)
             st = self.sj.load()
             duty = st.get("duty_account")
@@ -268,26 +271,51 @@ class Rotator:
         finally:
             self._publish_status_snapshot()
 
-    def _trigger_background_traffic_refresh(self) -> bool:
-        """在独立后台线程单飞执行 CDT 刷新，绝不在 _tick_lock 内同步阻塞紧急熔断。"""
+    def _trigger_background_traffic_refresh(self, *, notify_tg: bool = False) -> bool:
+        """在独立后台线程单飞执行 CDT 刷新（供跨月补刷、Web 与 TG 手动刷新共用），绝不阻塞 _tick_lock / 紧急熔断。"""
         with self._traffic_refresh_lock:
+            if notify_tg:
+                self._traffic_refresh_notify_tg = True
             if self._traffic_refresh_inflight:
+                self._traffic_refresh_rerun = True
                 return False
             self._traffic_refresh_inflight = True
+            self._traffic_refresh_rerun = False
 
             def run() -> None:
                 try:
-                    self.traffic_job()
+                    while True:
+                        with self._traffic_refresh_lock:
+                            send_tg = self._traffic_refresh_notify_tg
+                            self._traffic_refresh_notify_tg = False
+                            self._traffic_refresh_rerun = False
+                        try:
+                            values, errors = self._refresh_traffic()
+                        except Exception:
+                            LOGGER.exception("后台流量刷新异常")
+                            values, errors = {}, {}
+                        finally:
+                            self._publish_status_snapshot()
+                        if send_tg:
+                            self._tg_traffic(values, errors, title="📡 实时流量报告")
+                        with self._traffic_refresh_lock:
+                            if not (self._traffic_refresh_notify_tg or self._traffic_refresh_rerun):
+                                self._traffic_refresh_inflight = False
+                                return
                 finally:
                     with self._traffic_refresh_lock:
                         self._traffic_refresh_inflight = False
+                        self._traffic_refresh_notify_tg = False
+                        self._traffic_refresh_rerun = False
 
-            t = threading.Thread(target=run, name="traffic-rollover-refresh", daemon=True)
+            t = threading.Thread(target=run, name="traffic-refresh", daemon=True)
             self._traffic_refresh_thread = t
             try:
                 t.start()
             except Exception:
                 self._traffic_refresh_inflight = False
+                self._traffic_refresh_notify_tg = False
+                self._traffic_refresh_rerun = False
                 raise
             return True
 
@@ -423,14 +451,15 @@ class Rotator:
             self._publish_status_snapshot()
 
     def _consume_traffic_refresh_requests(self) -> None:
-        """在 tick 单写者上下文处理实时查询，避免 TG/Web 线程直接调用云 API。"""
+        """将 TG/Web 手动流量刷新交给后台单飞任务，绝不在控制锁内同步等待 CDT 或阻塞紧急熔断。"""
+        if self._breaker_requested.is_set():
+            return
         refresh_intents = [it for it in self._pending if it.get("type") == "TRAFFIC_REFRESH"]
         if not refresh_intents:
             return
         self._pending = [it for it in self._pending if it.get("type") != "TRAFFIC_REFRESH"]
-        values, errors = self._refresh_traffic()
-        if any(it.get("source") != "web" for it in refresh_intents):
-            self._tg_traffic(values, errors, title="📡 实时流量报告")
+        want_tg = any(it.get("source") != "web" for it in refresh_intents)
+        self._trigger_background_traffic_refresh(notify_tg=want_tg)
 
     def daily_report(self) -> None:
         # 调度器线程查询账单，不占用 tick 锁；已启用保护时顺便更新预算快照。
@@ -581,8 +610,10 @@ class Rotator:
                             self._bill_cache.clear()
                 rendered_entries.append((name, cached, reuse))
             if pending_budgets and datetime.now(billing.BILL_TZ).strftime("%Y-%m") == month:
-                for b_name, b_amount, b_err in pending_budgets:
-                    self.store.record_bill_budget(b_name, month, b_amount, b_err)
+                self.store.record_bill_budgets([
+                    (b_name, month, b_amount, b_err)
+                    for b_name, b_amount, b_err in pending_budgets
+                ])
             for name, cached, reuse in rendered_entries:
                 mb.blank().bold(self._account_label(name))
                 if cached.error:
@@ -2190,11 +2221,11 @@ class Rotator:
     def _bill_guard_enabled(self) -> bool:
         return self.cfg.billing.enabled and self.cfg.billing.threshold_usd is not None
 
-    def _bill_budget_status(self, account: str) -> tuple[str, Optional[BillBudgetSnapshot]]:
-        """控制路径只读 SQLite，不等待网络查询锁。已知超额不因过期或失败失效。"""
+    def _eval_bill_budget_status(
+        self, snapshot: Optional[BillBudgetSnapshot]
+    ) -> tuple[str, Optional[BillBudgetSnapshot]]:
         if not self._bill_guard_enabled():
             return "disabled", None
-        snapshot = self.store.get_bill_budget(account)
         if snapshot is None:
             return "unknown", None
         if snapshot.highwater is not None and snapshot.highwater >= self.cfg.billing.threshold_usd:
@@ -2209,6 +2240,12 @@ class Rotator:
         if not -300 <= age <= self.cfg.billing.stale_sec:
             return "unknown", snapshot
         return "ok", snapshot
+
+    def _bill_budget_status(self, account: str) -> tuple[str, Optional[BillBudgetSnapshot]]:
+        """控制路径只读 SQLite，不等待网络查询锁。已知超额不因过期或失败失效。"""
+        if not self._bill_guard_enabled():
+            return "disabled", None
+        return self._eval_bill_budget_status(self.store.get_bill_budget(account))
 
     def _bill_exceeded(self, account: str) -> bool:
         return self._bill_budget_status(account)[0] == "exceeded"
@@ -2234,9 +2271,10 @@ class Rotator:
             return
         now_dt = datetime.now(clock.APP_TZ)
         month = clock.current_month()
+        snapshots = self.store.get_all_bill_budgets(month)
         alertable_unknown: list[tuple[str, str]] = []
         for account in self.cfg.accounts:
-            status, snapshot = self._bill_budget_status(account)
+            status, snapshot = self._eval_bill_budget_status(snapshots.get(account))
             if status == "exceeded":
                 if self.store.claim_bill_budget_alert(account, month):
                     limit = self.cfg.billing.threshold_usd
@@ -2285,6 +2323,7 @@ class Rotator:
                 self._bill_unknown_last_accounts = failing_set
         else:
             self._bill_unknown_last_accounts = frozenset()
+            self._notification_last.pop("bill-budget:unknown", None)
 
     def _pick_candidate(self, candidates: list[str], runtimes: dict) -> Optional[str]:
         """只对已筛选的候选择优；完全相同时保持原候选顺序。"""
@@ -2602,6 +2641,14 @@ class Rotator:
             else:
                 d["quota_exceeded"] = None
 
+    def _is_realtime_fresh(
+        self, rt_st: Optional[RealtimeTrafficState], now_dt: datetime
+    ) -> bool:
+        if rt_st is None or rt_st.updated_at is None:
+            return False
+        age = self._ts_age_sec(rt_st.updated_at, now_dt)
+        return age is not None and -5 <= age <= self.cfg.realtime_traffic.stale_sec
+
     def _pool_traffic_summary(
         self,
         traffic: dict[str, float],
@@ -2609,8 +2656,13 @@ class Rotator:
         rt_map: dict[str, RealtimeTrafficState],
         *,
         rt_enabled: bool,
+        now_dt: Optional[datetime] = None,
     ) -> tuple[dict[str, Optional[float]], Optional[tuple[str, str]]]:
-        """按有效采样节点逐台 clamp 余量后汇总，避免缺样节点伪装成满余量或超限节点吃掉健康节点余量。"""
+        """按有效采样节点逐台 clamp 余量后汇总，与 Web 口径一致：
+        - 过期 CDT 不计入可用余量；
+        - 过期 Komari 仅保留已超限证据（余量 0），未超限时绝不计入可用余量。
+        """
+        ref_dt = now_dt or datetime.now(clock.APP_TZ)
         thresh = self.cfg.th.traffic_threshold_gb
         total_accounts = len(self.cfg.accounts)
         per_node_display: dict[str, Optional[float]] = {}
@@ -2623,7 +2675,11 @@ class Rotator:
             rt_gb = self._realtime_traffic_gb(name, rt_map) if rt_enabled else None
             display_vals = [v for v in (g, rt_gb) if v is not None]
             per_node_display[name] = max(display_vals) if display_vals else None
-            trusted_vals = [v for v in (fresh_g, rt_gb) if v is not None]
+            rt_trusted: Optional[float] = None
+            if rt_gb is not None:
+                if self._is_realtime_fresh(rt_map.get(name), ref_dt) or rt_gb >= thresh:
+                    rt_trusted = rt_gb
+            trusted_vals = [v for v in (fresh_g, rt_trusted) if v is not None]
             if trusted_vals:
                 eff = max(trusted_vals)
                 sampled_count += 1
@@ -2669,7 +2725,7 @@ class Rotator:
         duty = st.get("duty_account")
 
         per_node_eff, pool_line = self._pool_traffic_summary(
-            traffic, fresh_traffic, rt_map, rt_enabled=rt_enabled,
+            traffic, fresh_traffic, rt_map, rt_enabled=rt_enabled, now_dt=now_dt,
         )
 
         mb = MessageBuilder()
@@ -2842,7 +2898,7 @@ class Rotator:
         thresh = self.cfg.th.traffic_threshold_gb
 
         _per_node, pool_line = self._pool_traffic_summary(
-            traffic, fresh, rt_map, rt_enabled=rt_enabled,
+            traffic, fresh, rt_map, rt_enabled=rt_enabled, now_dt=datetime.now(clock.APP_TZ),
         )
 
         mb = MessageBuilder()
