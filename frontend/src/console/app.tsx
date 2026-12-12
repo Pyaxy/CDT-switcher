@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react'
 import { ArrowRight, Eye, EyeOff, Monitor, Moon, RefreshCw, Sun } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, ApiError } from '@/api/client'
+import { api, ApiError, bumpSessionGeneration } from '@/api/client'
 import { AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -139,7 +139,7 @@ function currentPublicRoute() {
   return { screen, account, animate: false }
 }
 
-function Shell({ auth, items = navigation, publicMode = false, children, active, navigate, themeNode, snapshotTime, stale, error, refresh, refreshing }: {
+function Shell({ auth, items = navigation, publicMode = false, children, active, navigate, themeNode, snapshotTime, syncedAt, stale, error, refresh, refreshing }: {
   auth: AuthMeResponse
   items?: ReadonlyArray<{ readonly id: ConsoleScreen; readonly label: string }>
   publicMode?: boolean
@@ -148,6 +148,7 @@ function Shell({ auth, items = navigation, publicMode = false, children, active,
   navigate: (tab: ConsoleScreen) => void
   themeNode: ReactNode
   snapshotTime?: string | null
+  syncedAt?: number
   stale: boolean
   error: string
   refresh: () => void
@@ -155,6 +156,11 @@ function Shell({ auth, items = navigation, publicMode = false, children, active,
 }) {
   const navActive = active === 'telegram' ? 'settings' : active
   const { track, marker } = useSelectionMarker<HTMLElement>(navActive, 'underline')
+  const syncStatus = error ? '正在重连' : stale ? '快照过期' : ''
+  const syncTitle = [
+    syncStatus, snapshotTime && '快照更新于 ' + formatDateTime(snapshotTime),
+    syncedAt && '上次同步于 ' + formatDateTime(new Date(syncedAt).toISOString()),
+  ].filter(Boolean).join('\n')
   const showReadOnlyNotice = !publicMode && auth.read_only
   return <div className="console-layout">
     <a className="skip-link" href="#main-content" onClick={event => {
@@ -172,16 +178,16 @@ function Shell({ auth, items = navigation, publicMode = false, children, active,
             navigate(entry.id)
           }}>{entry.label}</a>)}</nav>
         <div className="console-tools">
-          <Button variant="ghost" size="icon" className="tool-icon-btn" onClick={refresh} aria-label="刷新状态快照" aria-busy={refreshing || undefined}
-            title={snapshotTime ? '快照更新于 ' + formatDateTime(snapshotTime) : '刷新状态快照'}><RefreshCw className="snapshot-refresh-icon" size={15} strokeWidth={1.5} /></Button>
+          <span className="sync-status" role="status">{syncStatus}</span>
+          <Button variant="ghost" size="icon" className="tool-icon-btn" onClick={refresh}
+            aria-label={syncStatus ? syncStatus + '，刷新状态快照' : '刷新状态快照'} aria-busy={refreshing || undefined}
+            title={syncTitle || '刷新状态快照'}><RefreshCw className="snapshot-refresh-icon" size={15} strokeWidth={1.5} /></Button>
           {themeNode}
         </div>
       </div>
     </header>
     <main className="page-frame console-page" data-view={active} id="main-content" tabIndex={-1}>
-      {(stale || (error && snapshotTime) || showReadOnlyNotice) && <Notice tone="amber">
-        {[stale ? '状态快照已过期' : error && snapshotTime ? '状态快照暂时无法更新' : '', showReadOnlyNotice ? '只读模式' : ''].filter(Boolean).join(' · ')}
-      </Notice>}
+      {showReadOnlyNotice && <Notice tone="amber">只读模式</Notice>}
       {children}
     </main>
   </div>
@@ -198,12 +204,16 @@ const actionText = {
   breaker: { title: '全局保护停机', description: '所有受管实例将进入节省停机，转发服务会中断。', button: '立即停机' },
 }
 
-function Workspace({ auth, onLogout, themeNode }: { auth: AuthMeResponse; onLogout: (all?: boolean) => Promise<LogoutOutcome>; themeNode: ReactNode }) {
+type WorkspaceProps = { themeNode: ReactNode; verifySession: (signal: AbortSignal) => Promise<void> }
+
+function Workspace({ auth, onLogout, themeNode, verifySession }: WorkspaceProps & {
+  auth: AuthMeResponse; onLogout: (all?: boolean) => Promise<LogoutOutcome>
+}) {
   const [route, setRoute] = useState(currentRoute)
   const active = route.screen === 'telegram' && !auth.telegram_enabled ? 'activity' : route.screen
-  const { snapshot, error, stale, now, refresh, refreshing } = useSnapshot(active === 'state')
+  const { snapshot, error, stale, now, refresh, refreshing, syncedAt, verified, canSubmit } = useSnapshot(active === 'state', verifySession)
   const [nodeKey, setNodeKey] = useState<string>()
-  const [operation, setOperation] = useState<OperationRequest>()
+  const [operation, setOperation] = useState<OperationRequest & { from?: string | null; expected?: string }>()
   const [token, setToken] = useState('')
   const [busy, setBusy] = useState(false)
   const [settling, setSettling] = useState(false)
@@ -241,8 +251,12 @@ function Workspace({ auth, onLogout, themeNode }: { auth: AuthMeResponse; onLogo
   const display = useLastPresent(operation ? { request: operation, target, duty, token } : undefined)
   const confirm = display && actionText[display.request.kind]
   const opLocked = operation?.kind === 'breaker' ? breakerLocked : locked
-  const cannotSubmit = !operation || opLocked || (operation?.kind === 'breaker' && token !== 'CONFIRM') ||
-    (operation?.kind === 'switch' && (!target || target.key === snapshot?.duty || target.eligibility_reasons.length > 0 || snapshot?.state === 'BREAKER'))
+  const routeChanged = operation?.kind === 'switch' &&
+    (operation.from !== snapshot?.duty || operation.expected !== target?.key)
+  const cannotSubmit = !operation || !verified || routeChanged || opLocked ||
+    (operation.kind === 'resume' && snapshot?.state !== 'BREAKER' && snapshot?.state !== 'DEGRADED_ZERO') ||
+    (operation.kind === 'breaker' && token !== 'CONFIRM') ||
+    (operation.kind === 'switch' && (!target || target.key === snapshot?.duty || target.eligibility_reasons.length > 0 || snapshot?.state === 'BREAKER'))
 
   function navigate(screen: ConsoleScreen, account?: string) {
     if (screen !== route.screen || account !== route.account) {
@@ -265,11 +279,11 @@ function Workspace({ auth, onLogout, themeNode }: { auth: AuthMeResponse; onLogo
     actionAnchor.current = element instanceof HTMLElement && element.getAttribute('role') !== 'menuitem' ? element :
       document.querySelector<HTMLButtonElement>('.page-actions button')
     setToken('')
-    setOperation(request)
+    setOperation({ ...request, from: snapshot?.duty, expected: request.target ?? candidate?.key })
   }
 
   async function runOperation() {
-    if (!operation || cannotSubmit) return
+    if (!operation || cannotSubmit || !canSubmit()) return
     setBusy(true)
     try {
       // Overview auto-switch sends undefined so backend retains NoStock auto-failover;
@@ -293,7 +307,7 @@ function Workspace({ auth, onLogout, themeNode }: { auth: AuthMeResponse; onLogo
     if (event.key === 'Enter' && !cannotSubmit) void runOperation()
   }
 
-  return <Shell auth={auth} active={active} navigate={navigate} themeNode={themeNode} snapshotTime={snapshot?.generated_at}
+  return <Shell auth={auth} active={active} navigate={navigate} themeNode={themeNode} snapshotTime={snapshot?.generated_at} syncedAt={syncedAt}
     stale={stale} error={error} refresh={() => refresh(false, true)} refreshing={refreshing}>
     <div key={active} className="console-view" data-route-enter={route.animate || undefined}>{active === 'analytics' ? <Analytics key={route.account ?? 'usage-default'} order={order} billing={auth.billing_enabled}
         snapshot={snapshot} initialAccount={route.account} locked={Boolean(auth.read_only || stale || error || moving || busy || settling)} onRefresh={() => refresh(true)} />
@@ -302,13 +316,13 @@ function Workspace({ auth, onLogout, themeNode }: { auth: AuthMeResponse; onLogo
       : active === 'settings' ? <Settings auth={auth} order={order} onLogout={onLogout} onTelegram={() => navigate('telegram')} />
       : active === 'telegram' ? <TelegramView />
       : !snapshot ? error ? <Empty text={error} retry={() => refresh()} /> : <Pending text="正在获取调度状态…" />
-      : active === 'overview' ? <Overview snapshot={snapshot} auth={auth} locked={locked} breakerLocked={breakerLocked} stale={stale || Boolean(error)} now={now}
+      : active === 'overview' ? <Overview snapshot={snapshot} auth={auth} locked={locked} breakerLocked={breakerLocked} stale={stale} now={now}
         onAction={openOperation} onNode={openNode} onStatus={() => navigate('state')} onNodes={() => navigate('nodes')}
         onUsage={() => navigate('analytics')} onActivity={() => navigate('activity')} />
-      : <Nodes snapshot={snapshot} auth={auth} locked={locked} stale={stale || Boolean(error)} onDetail={openNode}
+      : <Nodes snapshot={snapshot} auth={auth} locked={locked} stale={stale} onDetail={openNode}
           onSwitch={target => openOperation({ kind: 'switch', target })} />}</div>
-    <NodeSheet node={node} current={node?.key === snapshot?.duty && !stale && !error} auth={auth} locked={locked}
-      breaker={snapshot?.state === 'BREAKER'} stale={stale || Boolean(error)} maxAge={snapshot?.stale_after_sec || 180}
+    <NodeSheet node={node} current={node?.key === snapshot?.duty && !stale} auth={auth} locked={locked}
+      breaker={snapshot?.state === 'BREAKER'} stale={stale} maxAge={snapshot?.stale_after_sec || 180}
       now={now} refresh={() => refresh(true)} onSwitch={target => openOperation({ kind: 'switch', target })}
       onUsage={account => navigate('analytics', account)} onClose={() => setNodeKey(undefined)} focusBack={() => restoreFocus(detailAnchor.current)} />
     <AlertDialog open={Boolean(operation)} onOpenChange={open => { if (!open && !busy) setOperation(undefined) }}>
@@ -324,7 +338,10 @@ function Workspace({ auth, onLogout, themeNode }: { auth: AuthMeResponse; onLogo
               <div><dt>{display.request.target ? '接替节点' : '预计接替'}</dt><dd>{nodeName(display.target)}</dd></div>
             </dl>}
           <AlertDialogDescription className="operation-description">
-            {display.request.kind === 'switch' && !display.duty
+            {routeChanged ? '当班或预计接替节点已变化，请取消后重新发起轮换。'
+              : stale || error ? '暂时无法确认调度状态，请等待同步恢复。'
+              : !verified && refreshing ? '正在核对最新状态…'
+              : display.request.kind === 'switch' && !display.duty
               ? '调度器将启动符合接管条件的节点并探测 TCP 端口。'
               : display.request.kind === 'switch' && display.request.target
                 ? actionText.switch.explicitDescription
@@ -341,10 +358,10 @@ function Workspace({ auth, onLogout, themeNode }: { auth: AuthMeResponse; onLogo
   </Shell>
 }
 
-function PublicWorkspace({ themeNode }: { themeNode: ReactNode }) {
+function PublicWorkspace({ themeNode, verifySession }: WorkspaceProps) {
   const [route, setRoute] = useState(currentPublicRoute)
   const active = route.screen
-  const { snapshot, error, stale, now, refresh, refreshing } = useSnapshot(active === 'state', true)
+  const { snapshot, error, stale, now, refresh, refreshing, syncedAt } = useSnapshot(active === 'state', verifySession, true)
   const previousOrder = useRef<string[]>([])
 
   useEffect(() => {
@@ -391,7 +408,7 @@ function PublicWorkspace({ themeNode }: { themeNode: ReactNode }) {
   const noop = () => {}
 
   return <Shell auth={PUBLIC_AUTH} items={publicNavigation} publicMode active={active} navigate={navigate} themeNode={themeNode}
-    snapshotTime={snapshot?.generated_at} stale={stale} error={error} refresh={() => refresh(false, true)} refreshing={refreshing}>
+    snapshotTime={snapshot?.generated_at} syncedAt={syncedAt} stale={stale} error={error} refresh={() => refresh(false, true)} refreshing={refreshing}>
     <div key={active} className="console-view" data-route-enter={route.animate || undefined}>
       {active === 'analytics'
         ? <Analytics key={route.account ?? 'usage-default'} publicMode order={order} billing={false}
@@ -400,7 +417,7 @@ function PublicWorkspace({ themeNode }: { themeNode: ReactNode }) {
           ? <SchedulerStatus snapshot={snapshot} publicMode stale={stale} now={now} error={error} retry={() => refresh()} />
           : !snapshot
             ? error ? <Empty text={error} retry={() => refresh()} /> : <Pending text="正在获取调度状态…" />
-            : <Overview snapshot={snapshot} auth={PUBLIC_AUTH} publicMode locked breakerLocked stale={stale || Boolean(error)} now={now}
+            : <Overview snapshot={snapshot} auth={PUBLIC_AUTH} publicMode locked breakerLocked stale={stale} now={now}
                 onAction={noop} onNode={key => navigate('analytics', key)} onStatus={() => navigate('state')}
                 onNodes={noop} onUsage={() => navigate('analytics')} onActivity={noop} />}
     </div>
@@ -424,6 +441,18 @@ export function App() {
     className="tool-icon-btn" />
   // In public_access mode, /admin is the login entry; once authenticated, / directly renders the full admin console.
   const usePublicProbe = Boolean(session.auth?.public_access && !session.ready && !adminRoute)
+  // Workspaces revalidate in place. Only the login/boot screen needs a full check.
+  useEffect(() => {
+    if (session.ready || usePublicProbe) return
+    const restore = (event: PageTransitionEvent) => {
+      if (event.persisted) {
+        bumpSessionGeneration()
+        void session.checkAuth()
+      }
+    }
+    window.addEventListener('pageshow', restore)
+    return () => window.removeEventListener('pageshow', restore)
+  }, [session.ready, session.checkAuth, usePublicProbe])
   useEffect(() => {
     if (session.auth?.public_access && session.ready && adminRoute) {
       window.history.replaceState(null, '', '/' + window.location.hash)
@@ -445,9 +474,9 @@ export function App() {
   return <>
     {session.checking ? <div className="boot-screen"><Brand /><Pending text="正在连接服务…" /></div>
       : session.authError ? <div className="boot-screen"><Brand /><Empty text={session.authError} retry={session.checkAuth} /></div>
-      : usePublicProbe ? <PublicWorkspace themeNode={themeNode} />
+      : usePublicProbe ? <PublicWorkspace verifySession={session.verifySession} themeNode={themeNode} />
       : !session.ready || !session.auth ? <Login checkAuth={session.notifyLogin} theme={themeNode} />
-        : <Workspace auth={session.auth} onLogout={session.logout} themeNode={themeNode} />}
+        : <Workspace verifySession={session.verifySession} auth={session.auth} onLogout={session.logout} themeNode={themeNode} />}
     <Toaster theme={theme} position="bottom-right" />
   </>
 }

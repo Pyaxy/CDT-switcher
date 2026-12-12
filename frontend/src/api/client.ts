@@ -96,7 +96,7 @@ async function request<T>(
 
   const data = await parseJsonSafe(res)
 
-  if (res.status === 401 && !options.skipUnauthorizedRedirect && reqGen === sessionGeneration) {
+  if (res.status === 401 && !options.signal?.aborted && !options.skipUnauthorizedRedirect && reqGen === sessionGeneration) {
     unauthorizedHandler?.()
   }
 
@@ -126,8 +126,9 @@ async function request<T>(
 }
 
 export const api = {
-  getAuthMe() {
+  getAuthMe(signal?: AbortSignal) {
     return request<AuthMeResponse>('/api/auth/me', {
+      signal,
       skipUnauthorizedRedirect: true,
     })
   },

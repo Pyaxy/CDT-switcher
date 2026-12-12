@@ -107,24 +107,43 @@ export function useSession() {
   const authedRef = useRef(false)
   const publicAccessRef = useRef(false)
 
+  const applyAuth = useCallback((me: AuthMeResponse) => {
+    if (typeof me?.authenticated !== 'boolean' || typeof me.auth_required !== 'boolean' || typeof me.read_only !== 'boolean') {
+      throw new Error('会话信息格式异常')
+    }
+    hasAuthRef.current = true
+    authedRef.current = Boolean(me.authenticated)
+    publicAccessRef.current = Boolean(me.public_access)
+    setAuth(me)
+  }, [])
+
   const checkAuth = useCallback(async () => {
     const ticket = ++checked.current
     setChecking(true)
     setAuthError('')
     try {
       const me = await api.getAuthMe()
-      if (ticket === checked.current) {
-        hasAuthRef.current = true
-        authedRef.current = Boolean(me.authenticated)
-        publicAccessRef.current = Boolean(me.public_access)
-        setAuth(me)
-      }
+      if (ticket === checked.current) applyAuth(me)
     } catch (error) {
       if (ticket === checked.current) setAuthError(messageOf(error))
     } finally {
       if (ticket === checked.current) setChecking(false)
     }
-  }, [])
+  }, [applyAuth])
+
+  // A foreground check belongs to the current session. Logout or a newer login
+  // invalidates it even if the old response arrives last.
+  const verifySession = useCallback(async (signal: AbortSignal) => {
+    const ticket = checked.current
+    const me = await api.getAuthMe(signal)
+    if (signal.aborted || ticket !== checked.current) return
+    if (authedRef.current && !me.authenticated && me.auth_required) {
+      bumpSessionGeneration()
+      resetPublicUrlIfNeeded(Boolean(me.public_access))
+      setExpiredCount(count => count + 1)
+    }
+    applyAuth(me)
+  }, [applyAuth])
 
   const notifyLogin = useCallback(async () => {
     bumpSessionGeneration()
@@ -161,6 +180,7 @@ export function useSession() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      checked.current += 1
       const wasAuthed = authedRef.current
       authedRef.current = false
       bumpSessionGeneration()
@@ -169,13 +189,6 @@ export function useSession() {
       if (wasAuthed) setExpiredCount(count => count + 1)
       setAuth(previous => previous ? minimalUnauth(Boolean(previous.public_access)) : previous)
     })
-
-    const onPageShow = (event: PageTransitionEvent) => {
-      if (event.persisted) {
-        bumpSessionGeneration()
-        void checkAuth()
-      }
-    }
 
     const onStorage = (event: StorageEvent) => {
       if (event.key !== authSyncKey || !event.newValue) return
@@ -199,13 +212,11 @@ export function useSession() {
       }
     }
 
-    window.addEventListener('pageshow', onPageShow)
     window.addEventListener('storage', onStorage)
     void checkAuth()
     return () => {
       checked.current += 1
       setUnauthorizedHandler(null)
-      window.removeEventListener('pageshow', onPageShow)
       window.removeEventListener('storage', onStorage)
     }
   }, [checkAuth])
@@ -215,6 +226,7 @@ export function useSession() {
     checking,
     authError,
     checkAuth,
+    verifySession,
     notifyLogin,
     logout,
     expiredCount,
@@ -222,77 +234,170 @@ export function useSession() {
   }
 }
 
-export function useSnapshot(followCursor = false, publicMode = false) {
+const REQUEST_TIMEOUT = 8000
+const WAKE_GAP = 5000
+
+function isStale(snapshot: StatusResponse, now: number) {
+  const generated = parseIsoMs(snapshot.generated_at)
+  return generated == null || now - generated > (snapshot.stale_after_sec || 180) * 1000
+}
+
+export function useSnapshot(followCursor: boolean, verifySession: (signal: AbortSignal) => Promise<void>, publicMode = false) {
   const [snapshot, setSnapshot] = useState<StatusResponse | null>(null)
   const [error, setError] = useState('')
   const [now, setNow] = useState(Date.now)
+  const [syncedAt, setSyncedAt] = useState<number>()
   const [refreshing, setRefreshing] = useState(false)
+  const [verified, setVerified] = useState(false)
   const manual = useRef<(boost: boolean, showFeedback: boolean) => void>(() => {})
   const follow = useRef(followCursor)
+  const canSubmit = useRef<(view: StatusResponse | null) => boolean>(() => false)
 
   useEffect(() => {
-    setSnapshot(null)
-    setError('')
-    let active = true
-    let running = false
-    let fastUntil = 0
-    let transition = false
+    let current: StatusResponse | null = null
+    let request: AbortController | undefined
     let timer: number | undefined
-    const requests = new AbortController()
+    let feedback: number | undefined
+    let timeout: number | undefined
+    let fastUntil = 0
+    let lastTick = Date.now()
+    let offset = 0
+    let failures = 0
+    let retries = 0
+    let needsAuth = false
+    let waking = false
 
-    function schedule() {
+    // Presentation stays on the last frame while waking. Confirmations use live time
+    // and require a successful response from this foreground session.
+    canSubmit.current = view => current === view && current != null && !document.hidden && !needsAuth && !failures &&
+      Math.abs(Date.now() - lastTick) < WAKE_GAP && !isStale(current, Date.now() + offset)
+
+    function clearRequest() {
       window.clearTimeout(timer)
-      if (active && !document.hidden) {
-        timer = window.setTimeout(refresh, follow.current || transition || Date.now() < fastUntil ? 2000 : 10000)
-      }
+      window.clearTimeout(timeout)
+      window.clearTimeout(feedback)
+      request?.abort()
+      request = undefined
+      setRefreshing(false)
+    }
+
+    function schedule(retry: boolean) {
+      if (document.hidden) return
+      const fast = follow.current || current?.state === 'TRANSITION' || current?.transition?.step || Date.now() < fastUntil
+      const delay = retry ? [2500, 5000, 10000][Math.min(retries, 2)] : fast ? 2000 : 10000
+      retries = retry ? retries + 1 : 0
+      timer = window.setTimeout(refresh, delay)
     }
 
     async function refresh(showFeedback = false) {
-      if (!active || running || document.hidden) return
+      if (document.hidden) return
+      if (Math.abs(Date.now() - lastTick) >= WAKE_GAP) {
+        wake()
+        return
+      }
+      if (request) {
+        if (showFeedback) setRefreshing(true)
+        return
+      }
       window.clearTimeout(timer)
-      running = true
+      const controller = new AbortController()
+      const { signal } = controller
+      request = controller
       if (showFeedback) setRefreshing(true)
+      else if (current) feedback = window.setTimeout(() => setRefreshing(true), 2000)
+      timeout = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT)
       try {
-        const data = publicMode
-          ? await api.getPublicStatus({ signal: requests.signal })
-          : await api.getStatus({ signal: requests.signal })
-        if (!active) return
-        transition = data.state === 'TRANSITION' || Boolean(data.transition?.step)
+        // A disabled public endpoint can return 404 before auth tells us to show login.
+        // Keep both checks alive, and count time spent waiting for auth against the snapshot TTL.
+        const status = publicMode ? api.getPublicStatus({ signal }) : api.getStatus({ signal })
+        const [result, session] = await Promise.allSettled([
+          status.then(data => ({ data, received: Date.now() })),
+          needsAuth ? verifySession(signal) : undefined,
+        ])
+        if (request !== controller) return
+        if (session.status === 'rejected') throw session.reason
+        if (result.status === 'rejected') throw result.reason
+        const { data, received } = result.value
+        if (signal.aborted || !Array.isArray(data?.accounts) || !Array.isArray(data.events)) {
+          throw new Error('状态快照格式异常')
+        }
+        const server = data.server_time_epoch ? data.server_time_epoch * 1000 : received
+        offset = server - received
+        current = data
+        failures = 0
+        needsAuth = false
+        setVerified(true)
         setSnapshot(data)
+        setSyncedAt(server)
         setError('')
-      } catch (error) {
-        if (active && !(error instanceof ApiError && error.status === 401)) setError(messageOf(error))
+      } catch (cause) {
+        if (request !== controller) return
+        const timedOut = signal.aborted
+        failures++
+        setVerified(false)
+        if (!current || failures > 1 || timedOut) setError(timedOut ? '状态请求超时' : messageOf(cause))
       } finally {
-        running = false
-        if (showFeedback && active) setRefreshing(false)
-        schedule()
+        // A cancelled request must never clear the replacement's timer or change its UI.
+        if (request === controller) {
+          clearRequest()
+          waking = false
+          const time = Date.now() + offset
+          setNow(time)
+          schedule(failures > 0 || Boolean(current && isStale(current, time)))
+        }
       }
     }
 
+    function suspend() {
+      clearRequest()
+      needsAuth = true
+      setVerified(false)
+    }
+    function wake() {
+      suspend()
+      if (document.hidden) return
+      lastTick = Date.now()
+      waking = true
+      void refresh()
+    }
+    function pageShow(event: PageTransitionEvent) {
+      if (event.persisted) wake()
+    }
     function visibility() {
-      if (document.hidden) window.clearTimeout(timer)
-      else {
-        setNow(Date.now())
-        void refresh()
-      }
+      if (document.hidden) suspend()
+      else wake()
     }
 
     manual.current = (boost, showFeedback) => {
       if (boost) fastUntil = Date.now() + 30000
       void refresh(showFeedback)
     }
-    const clock = window.setInterval(() => { if (!document.hidden) setNow(Date.now()) }, 1000)
+    const clock = window.setInterval(() => {
+      if (document.hidden) return
+      const time = Date.now()
+      if (Math.abs(time - lastTick) >= WAKE_GAP) {
+        wake()
+        return
+      }
+      lastTick = time
+      if (!waking) setNow(time + offset)
+    }, 1000)
     document.addEventListener('visibilitychange', visibility)
+    window.addEventListener('pagehide', suspend)
+    window.addEventListener('pageshow', pageShow)
+    window.addEventListener('online', wake)
     void refresh()
     return () => {
-      active = false
-      requests.abort()
-      window.clearTimeout(timer)
+      clearRequest()
       window.clearInterval(clock)
       document.removeEventListener('visibilitychange', visibility)
+      window.removeEventListener('pagehide', suspend)
+      window.removeEventListener('pageshow', pageShow)
+      window.removeEventListener('online', wake)
       manual.current = () => {}
+      canSubmit.current = () => false
     }
-  }, [publicMode])
+  }, [publicMode, verifySession])
 
   useEffect(() => {
     if (follow.current === followCursor) return
@@ -300,11 +405,12 @@ export function useSnapshot(followCursor = false, publicMode = false) {
     if (followCursor) manual.current(false, false)
   }, [followCursor])
 
-  const generated = parseIsoMs(snapshot?.generated_at)
-  const referenceNow = Math.max(now, (snapshot?.server_time_epoch ?? 0) * 1000)
-  const age = generated == null ? null : Math.max(0, Math.floor((referenceNow - generated) / 1000))
-  const stale = snapshot != null && (age == null || age > (snapshot.stale_after_sec || 180))
-  return { snapshot, error, stale, age, now: referenceNow, refreshing, refresh: (boost = false, showFeedback = false) => manual.current(boost, showFeedback) }
+  const stale = snapshot != null && isStale(snapshot, now)
+  return {
+    snapshot, error, stale, now, syncedAt, verified, refreshing,
+    canSubmit: () => canSubmit.current(snapshot),
+    refresh: (boost = false, showFeedback = false) => manual.current(boost, showFeedback),
+  }
 }
 
 export type Theme = 'light' | 'dark' | 'system'

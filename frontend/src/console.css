@@ -668,7 +668,29 @@
 .console-nav a { position: relative; display: flex; align-items: center; padding-inline: 2px; color: var(--muted-foreground); white-space: nowrap; font-size: 13.5px; font-weight: 500; transition: color 150ms var(--overlay-ease); }
 .console-nav a:hover, .console-nav a[aria-current] { color: var(--foreground); }
 .console-nav a[aria-current] { font-weight: 620; }
-.console-tools { display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.console-tools { position: relative; display: flex; align-items: center; gap: 4px; margin-left: auto; }
+.sync-status {
+  position: absolute;
+  right: calc(100% + 8px);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  color: var(--warn);
+  font-size: 12px;
+  font-weight: 540;
+  pointer-events: none;
+}
+.sync-status:not(:empty)::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+}
+@media (max-width: 800px) {
+  .sync-status { right: auto; left: 23px; top: calc(50% - 12px); z-index: 1; font-size: 0; gap: 0; }
+}
 .console-page { max-width: calc(var(--frame) + var(--gutter) * 2); margin-inline: auto; padding: 30px var(--gutter) 44px; outline: none; }
 .console-page > .notice { margin-bottom: 18px; }
 

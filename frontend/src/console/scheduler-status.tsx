@@ -1195,7 +1195,7 @@ function SchedulerMetro({ current, snapshot, publicMode = false, stale, probeOk,
 export function SchedulerStatus({ snapshot, publicMode = false, now, stale, error, retry }: {
   snapshot: StatusResponse | null; publicMode?: boolean; now: number; stale: boolean; error: string; retry: () => void
 }) {
-  const isStale = stale || Boolean(error)
+  const isStale = stale || (!snapshot && Boolean(error))
   const state = currentState(snapshot, isStale)
   const duty = snapshot?.accounts.find(node => node.key === snapshot.duty)
   const probe = probeOf(duty, now, snapshot?.stale_after_sec || 180, isStale)
