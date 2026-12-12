@@ -51,10 +51,10 @@ from .models import (
     _STATE_UI,
     _STEP_UI,
 )
-from .realtime_traffic import KomariTrafficClient, compute_next_state
+from .realtime_traffic import KOMARI_OFFLINE_ERROR, KomariTrafficClient, compute_next_state
 from .web.snapshot import StatusSnapshotStore, build_snapshot
 from .storage import StateJson, StateStore
-from .telegram import TGClient
+from .telegram import FormattedMessage, MessageBuilder, TGClient, escape_html
 
 
 # ===== Section 5: Rotator 状态机核心 =====
@@ -96,8 +96,14 @@ class Rotator:
         self._cooldown: dict = {}         # 账号/特殊键 -> 退避截止 epoch
         self._target_backoff: dict = {}   # 目标账号 -> (连续失败次数, 退避截止 epoch)
         self._notification_last: dict[str, float] = {}  # 重复告警节流
+        self._bill_unknown_last_accounts: frozenset[str] = frozenset()
         self._tick_lock = threading.Lock()
         self._traffic_lock = threading.Lock()
+        self._traffic_refresh_lock = threading.Lock()
+        self._traffic_refresh_inflight = False
+        self._traffic_refresh_notify_tg = False
+        self._traffic_refresh_rerun = False
+        self._traffic_refresh_thread: Optional[threading.Thread] = None
         self._realtime_traffic_lock = threading.Lock()
         self._realtime_client = (
             KomariTrafficClient(cfg.realtime_traffic.base_url, cfg.realtime_traffic.api_key)
@@ -226,25 +232,53 @@ class Rotator:
             finally:
                 self._tick_lock.release()
 
+    @staticmethod
+    def _query_account_traffic_with_timestamp(cli) -> tuple[float, str]:
+        """查询单账号 CDT 用量并保留各自采样时间；单次请求横跨午夜月界时在新账期重查一次。"""
+        for attempt in range(2):
+            start_ts = clock.now_iso()
+            gb = cli.get_traffic_gb()
+            end_ts = clock.now_iso()
+            if not math.isfinite(gb) or gb < 0:
+                raise ValueError(f"CDT 返回非法流量值: {gb!r}")
+            if start_ts[:7] == end_ts[:7]:
+                return gb, end_ts
+            if attempt == 0:
+                LOGGER.info(
+                    "CDT 流量查询横跨月界 (%s -> %s)，将在新账期重查",
+                    start_ts[:7], end_ts[:7],
+                )
+        raise CloudAPIError("CDT 流量查询持续横跨月界，放弃本次模糊样本")
+
     def _refresh_traffic(self) -> tuple[dict[str, float], dict[str, str]]:
-        """串行刷新全部账号 CDT 快照，返回本轮成功值与错误。"""
-        values: dict[str, float] = {}
+        """串行查询全部账号 CDT 用量并原子落库，保留各自采样时间以防跨午夜错账与半批缺样。"""
+        samples: list[tuple[str, float, str]] = []
         errors: dict[str, str] = {}
+
+        def collect(name: str) -> None:
+            try:
+                gb, sample_ts = self._query_account_traffic_with_timestamp(self.clients[name])
+                samples.append((name, gb, sample_ts))
+            except Exception as e:
+                errors[name] = str(e)
+                LOGGER.warning("流量查询 %s 失败: %s", name, e)
+
         with self._traffic_lock:
-            for name, cli in self.clients.items():
-                try:
-                    gb = cli.get_traffic_gb()
-                    if not math.isfinite(gb) or gb < 0:
-                        raise ValueError(f"CDT 返回非法流量值: {gb!r}")
-                    self.store.add_traffic(name, gb)
-                    values[name] = gb
-                except Exception as e:
-                    errors[name] = str(e)
-                    LOGGER.warning("流量查询 %s 失败: %s", name, e)
+            for name in self.clients:
+                collect(name)
+            # 批次跨月时，先查到的备用节点也需要新月样本。只补查一次，
+            # 两个月的样本一并提交，避免选机时只看到当班节点已超额。
+            month = clock.current_month()
+            previous = [name for name, _, ts in samples if ts[:7] < month]
+            for name in previous:
+                collect(name)
+            if samples:
+                self.store.add_traffic_batch(samples)
             self._traffic_errors = dict(errors)
             st = self.sj.load()
             duty = st.get("duty_account")
             month = clock.current_month()
+            values = {name: gb for name, gb, ts in samples if ts[:7] == month}
             traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
             if duty in traffic and traffic[duty] >= self.cfg.th.traffic_threshold_gb:
                 self.submit_intent("TRAFFIC", account=duty)
@@ -263,6 +297,69 @@ class Rotator:
             LOGGER.exception("traffic_job 异常")
         finally:
             self._publish_status_snapshot()
+
+    def _trigger_background_traffic_refresh(self, *, notify_tg: bool = False) -> bool:
+        """在独立后台线程单飞执行 CDT 刷新（供跨月补刷、恢复、Web 与 TG 手动刷新共用），绝不阻塞 _tick_lock / 紧急熔断。"""
+        with self._traffic_refresh_lock:
+            if notify_tg:
+                self._traffic_refresh_notify_tg = True
+            if self._traffic_refresh_inflight:
+                self._traffic_refresh_rerun = True
+                return False
+            self._traffic_refresh_inflight = True
+            self._traffic_refresh_rerun = False
+
+            def run() -> None:
+                me = threading.current_thread()
+                completed_normally = False
+                try:
+                    while True:
+                        with self._traffic_refresh_lock:
+                            send_tg = self._traffic_refresh_notify_tg
+                            self._traffic_refresh_notify_tg = False
+                            self._traffic_refresh_rerun = False
+                        try:
+                            values, errors = self._refresh_traffic()
+                        except Exception:
+                            LOGGER.exception("后台流量刷新异常")
+                            values, errors = {}, {}
+                        finally:
+                            self._publish_status_snapshot()
+                        if send_tg:
+                            self._tg_traffic(values, errors, title="📡 实时流量报告")
+                        with self._traffic_refresh_lock:
+                            if not (self._traffic_refresh_notify_tg or self._traffic_refresh_rerun):
+                                if self._traffic_refresh_thread is me:
+                                    self._traffic_refresh_inflight = False
+                                    self._traffic_refresh_thread = None
+                                completed_normally = True
+                                return
+                finally:
+                    if not completed_normally:
+                        with self._traffic_refresh_lock:
+                            if self._traffic_refresh_thread is me:
+                                self._traffic_refresh_inflight = False
+                                self._traffic_refresh_notify_tg = False
+                                self._traffic_refresh_rerun = False
+                                self._traffic_refresh_thread = None
+
+            t = threading.Thread(target=run, name="traffic-refresh", daemon=True)
+            self._traffic_refresh_thread = t
+            try:
+                t.start()
+            except Exception:
+                self._traffic_refresh_inflight = False
+                self._traffic_refresh_notify_tg = False
+                self._traffic_refresh_rerun = False
+                self._traffic_refresh_thread = None
+                raise
+            return True
+
+    def wait_for_traffic_refresh(self, timeout: Optional[float] = None) -> None:
+        with self._traffic_refresh_lock:
+            t = self._traffic_refresh_thread
+        if t is not None and t.is_alive():
+            t.join(timeout=timeout)
 
     def _realtime_traffic_enabled(self) -> bool:
         cfg = getattr(self, "cfg", None)
@@ -390,26 +487,37 @@ class Rotator:
             self._publish_status_snapshot()
 
     def _consume_traffic_refresh_requests(self) -> None:
-        """在 tick 单写者上下文处理实时查询，避免 TG/Web 线程直接调用云 API。"""
+        """将 TG/Web 手动流量刷新交给后台单飞任务，绝不在控制锁内同步等待 CDT 或阻塞紧急熔断。"""
+        if self._breaker_requested.is_set():
+            return
         refresh_intents = [it for it in self._pending if it.get("type") == "TRAFFIC_REFRESH"]
         if not refresh_intents:
             return
         self._pending = [it for it in self._pending if it.get("type") != "TRAFFIC_REFRESH"]
-        values, errors = self._refresh_traffic()
-        if any(it.get("source") != "web" for it in refresh_intents):
-            self._tg_traffic(values, errors, title="📡 实时流量报告")
+        want_tg = any(it.get("source") != "web" for it in refresh_intents)
+        self._trigger_background_traffic_refresh(notify_tg=want_tg)
 
     def daily_report(self) -> None:
         # 调度器线程查询账单，不占用 tick 锁；已启用保护时顺便更新预算快照。
         try:
-            bill_report = ""
+            bill_report: Optional[str] = None
+            bill_failed = False
             if self.cfg.billing.enabled:
                 try:
-                    bill_report = "\n\n" + self._billing_report_text(force=True)
+                    refreshed = self._billing_report_text(force=True)
+                    # 已启用账单保护时，节点汇总行已内含每节点本月美元总额与更新时间，
+                    # 不再重复拼接整段冗长账单报告；仅在未启用账单保护时附加简洁账单汇总。
+                    if not self._bill_guard_enabled():
+                        bill_report = refreshed
                 except Exception:
-                    bill_report = "\n\n⚠️ 账单查询未完成，金额未知。"
-            report = self._summary_text("🕘 每日运行报告", include_traffic_warning=True) + bill_report
-            self.tg.send(report)
+                    bill_failed = True
+            summary = self._summary_text("🕘 每日运行报告", include_traffic_warning=True)
+            mb = MessageBuilder().extend(summary)
+            if bill_failed:
+                mb.blank().line("⚠️ 账单查询未完成，金额未知。")
+            elif bill_report:
+                mb.blank().extend(bill_report)
+            self.tg.send(mb.build())
             self.store.log_event("daily", "每日汇总已进入发送队列")
         except Exception:
             LOGGER.exception("daily_report 异常")
@@ -467,11 +575,14 @@ class Rotator:
                 if month != self._bill_cache_month:
                     self._bill_cache.clear()
                     self._bill_cache_month = month
-            lines = [f"💰 本月账单 · {month}", "━━━━━━━━━━━━"]
-            names = [selected] if selected is not None else self.cfg.accounts
+            mb = MessageBuilder()
+            mb.bold(f"💰 本月账单 · {month}")
+            names = [selected] if selected is not None else list(self.cfg.accounts)
+            batch_mode = selected is None and self._bill_guard_enabled()
+            pending_budgets: list[tuple[str, Optional[Decimal], str]] = []
+            rendered_entries: list[tuple[str, BillSnapshot, bool]] = []
             for name in names:
                 ac = self.cfg.accounts[name]
-                lines.extend(["", self._account_label(name)])
                 cached = self._bill_cache.get(name)
                 reuse = cached is not None and (
                     cached.attempted_mono >= requested_at
@@ -512,36 +623,53 @@ class Rotator:
                     # 跨月完成的旧账期结果可以返回，但不得留在本月缓存。
                     if datetime.now(billing.BILL_TZ).strftime("%Y-%m") == month:
                         if self._bill_guard_enabled():
-                            self.store.record_bill_budget(
-                                name, month, budget_amount, error or budget_error)
+                            is_exceeded = (
+                                budget_amount is not None
+                                and not (error or budget_error)
+                                and self.cfg.billing.threshold_usd is not None
+                                and budget_amount >= self.cfg.billing.threshold_usd
+                            )
+                            if batch_mode and not is_exceeded:
+                                pending_budgets.append((name, budget_amount, error or budget_error))
+                            else:
+                                self.store.record_bill_budget(
+                                    name, month, budget_amount, error or budget_error
+                                )
                         self.store.save_bill_monthly_total(
                             name, month, total_amount, total_currency, error=error,
                         )
                         with self._bill_cache_lock:
                             self._bill_cache[name] = cached
                     else:
+                        pending_budgets.clear()
                         with self._bill_cache_lock:
                             self._bill_cache.clear()
+                rendered_entries.append((name, cached, reuse))
+            if pending_budgets and datetime.now(billing.BILL_TZ).strftime("%Y-%m") == month:
+                self.store.record_bill_budgets([
+                    (b_name, month, b_amount, b_err)
+                    for b_name, b_amount, b_err in pending_budgets
+                ])
+            for name, cached, reuse in rendered_entries:
+                mb.blank().bold(self._account_label(name))
                 if cached.error:
-                    lines.append(f"  查询失败，当前金额未知：{cached.error}")
-                    lines.append(f"  最近尝试：{cached.attempted_at}")
+                    mb.line(f"  查询失败，当前金额未知：{cached.error}")
+                    mb.line(f"  最近尝试：{cached.attempted_at}")
                     if cached.queried_at is not None:
-                        lines.append(f"  ⚠️ 以下为旧数据，上次成功查询：{cached.queried_at}")
+                        mb.line(f"  ⚠️ 以下为旧数据，上次成功查询：{cached.queried_at}")
                 elif reuse:
-                    lines.append(f"  缓存数据 · 查询时间：{cached.queried_at}")
+                    mb.line(f"  缓存数据 · 查询时间：{cached.queried_at}")
                 else:
-                    lines.append(f"  查询时间：{cached.queried_at}")
+                    mb.line(f"  查询时间：{cached.queried_at}")
                 content = cached.products if selected is not None else cached.summary
                 if content is not None:
-                    lines.append(content)
+                    mb.extend(content)
                 if self._bill_guard_enabled():
-                    lines.append(self._bill_budget_text(name))
-            lines.extend([
-                "", "账户级税前费用，非单台 ECS 成本；不同币种及账单类型分别列示。",
-                "账单有延迟，当月金额未最终确认；暂无条目不代表没有费用。",
-                "查询时间不是计费数据截止时间。",
-            ])
-            return "\n".join(lines)
+                    mb.line(self._bill_budget_text(name))
+            mb.blank()
+            mb.line("┄┄┄┄┄┄┄┄┄┄┄┄")
+            mb.line("账户级税前费用（非单台 ECS 成本）；账单有延迟，暂无条目不代表零费用。")
+            return mb.build()
 
     def _request_bill(self, selected: Optional[str], *, notify_tg: bool = True) -> None:
         if not self.cfg.billing.enabled:
@@ -692,6 +820,7 @@ class Rotator:
             st["month_processed"] = month
             self.sj.save(st)
             self._arrears.clear()
+            self._cooldown.pop("_month_refresh", None)
         elif processed > month:
             return  # 时钟回拨时不能重复处理旧月。
         breaker_month = st.get("breaker_month")
@@ -699,17 +828,28 @@ class Rotator:
             return
         if st.get("transition") or st.get("global_state") != GS_BREAKER:
             return
-        # 用量可能延迟或请求失败：保持保护，每隔一段时间重试。
+        # 首次恢复必须先刷新。后续巡检先消费已完成的结果，避免巡检间隔
+        # 长于重试间隔时，每轮都发起新查询却永远无法选机。
+        if self._breaker_requested.is_set():
+            return
         now = time.time()
-        if now >= self._cooldown.get("_month_refresh", 0):
+        retry_at = self._cooldown.get("_month_refresh")
+        if retry_at is not None:
+            with self._traffic_refresh_lock:
+                if self._traffic_refresh_inflight:
+                    return
+            to = self._select_target(self.store.get_runtimes())
+            if self._breaker_requested.is_set():
+                return
+            if to is not None:
+                self._start_transition(to=to, reason="month_reset", origin_state=GS_BREAKER)
+                self._notify("临时调度", f"本月额度已更新，准备恢复节点：{self._account_label(to)}")
+                return
+            if self._wait_for_cooled_recovery(st):
+                return
+        if retry_at is None or now >= retry_at:
+            self._trigger_background_traffic_refresh()
             self._cooldown["_month_refresh"] = now + max(60, self.cfg.th.stop_retry_interval_sec)
-            self._refresh_traffic()
-        to = self._select_target(self.store.get_runtimes())
-        if to is not None:
-            self._start_transition(to=to, reason="month_reset", origin_state=GS_BREAKER)
-            self._notify("临时调度", f"本月额度已更新，准备恢复节点：{self._account_label(to)}")
-        elif self._select_target(self.store.get_runtimes(), include_cooling=True) is not None:
-            self._wait_for_cooled_recovery(st)
 
     def handle_tg_command(self, cmd: str, chat_id: int, message_date: Optional[int] = None) -> None:
         # 只入队 / 只读查询，绝不直接调云写 API（要求 8/9，TG 线程安全）
@@ -1308,14 +1448,40 @@ class Rotator:
             self._start_transition(from_=duty, reason=reason)
             return
         if duty not in traffic:
-            self._notify_throttled(
-                f"traffic-stale:{duty}",
-                self.cfg.th.alert_repeat_interval_sec,
-                "切换异常",
-                f"节点 {self._account_label(duty)} 的流量数据已超过 "
-                f"{self._duration_label(self.cfg.th.traffic_stale_sec)} 没有更新。\n"
-                "系统不会把过期数据用于选择新节点，请检查 CDT 查询和本地日志。",
-            )
+            # 跨月刚过 00:00 时，latest_traffic 只保留本月快照，可能导致前几分钟暂时为空；
+            # 若最近一次上月快照本身仍在有效期内，异步触发一次后台单飞补刷（绝不阻塞控制锁/紧急熔断），
+            # 并在跨月首轮窗口内抑制误报。
+            should_alert = True
+            now_dt = datetime.now(clock.APP_TZ)
+            month = now_dt.strftime("%Y-%m")
+            details = self.store.latest_traffic_details()
+            prior = details.get(duty)
+            if prior is not None:
+                _prior_gb, prior_ts = prior
+                prior_age = self._ts_age_sec(prior_ts, now_dt)
+                if (
+                    isinstance(prior_ts, str)
+                    and prior_ts[:7] != month
+                    and prior_age is not None
+                    and -300 <= prior_age <= self.cfg.th.traffic_stale_sec
+                ):
+                    if now >= self._cooldown.get("_month_traffic_refresh", 0):
+                        refresh_cd = max(60, min(300, self.cfg.th.traffic_interval_min * 60 // 2))
+                        self._cooldown["_month_traffic_refresh"] = now + refresh_cd
+                        self._trigger_background_traffic_refresh()
+                    if self._is_in_rollover_grace(
+                        now_dt, self.cfg.th.traffic_interval_min * 60 + 300
+                    ):
+                        should_alert = False
+            if should_alert:
+                self._notify_throttled(
+                    f"traffic-stale:{duty}",
+                    self.cfg.th.alert_repeat_interval_sec,
+                    "切换异常",
+                    f"节点 {self._account_label(duty)} 的流量数据已超过 "
+                    f"{self._duration_label(self.cfg.th.traffic_stale_sec)} 没有更新。\n"
+                    "系统不会把过期数据用于选择新节点，请检查 CDT 查询和本地日志。",
+                )
         # 触发：抢占回收预警 / 实例丢失（要求 5）
         if o.lock_recycling:
             self._start_spot_handover(duty, obs)
@@ -1923,8 +2089,7 @@ class Rotator:
         self._notify(
             "调度完成",
             f"当前节点：{self._account_label(to)}\n"
-            f"原节点：{self._account_label(tr.get('from'))}\n"
-            f"切换原因：{self._reason_label(meta.get('reason'))}\n\n"
+            f"原节点：{self._account_label(tr.get('from'))} · 原因：{self._reason_label(meta.get('reason'))}\n"
             "目标服务已确认可用，原节点已确认节省停机。",
         )
         return ns
@@ -2012,14 +2177,103 @@ class Rotator:
 
     # —— 内部：目标选择 / 启动 / 探测 / 通知 ——
 
+    @staticmethod
+    def _ts_age_sec(ts: Optional[str], now_dt: datetime) -> Optional[float]:
+        if not isinstance(ts, str) or not ts:
+            return None
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if dt.tzinfo is not None:
+            dt_naive = dt.astimezone(clock.APP_TZ).replace(tzinfo=None)
+        else:
+            dt_naive = dt
+        return (now_dt.astimezone(clock.APP_TZ).replace(tzinfo=None) - dt_naive).total_seconds()
+
+    @staticmethod
+    def _is_in_rollover_grace(now_dt: datetime, grace_sec: float) -> bool:
+        local = now_dt.astimezone(clock.APP_TZ)
+        if local.day != 1:
+            return False
+        month_start = local.replace(hour=0, minute=0, second=0, microsecond=0)
+        return (local - month_start).total_seconds() < grace_sec
+
+    @staticmethod
+    def _fmt_short_ts(ts: Optional[str], now_dt: datetime) -> Optional[str]:
+        if not isinstance(ts, str) or not ts:
+            return None
+        raw = ts.strip()
+        if raw.endswith(" UTC+8"):
+            raw = raw[:-6].replace(" ", "T")
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        local_dt = dt.astimezone(clock.APP_TZ) if dt.tzinfo is not None else dt.replace(tzinfo=clock.APP_TZ)
+        local_now = now_dt.astimezone(clock.APP_TZ)
+        if local_dt.date() == local_now.date():
+            return local_dt.strftime("%H:%M")
+        return local_dt.strftime("%m-%d %H:%M")
+
+    @staticmethod
+    def _fmt_usd(amount: Decimal) -> str:
+        return f"${amount:f}"
+
+    @staticmethod
+    def _rt_error_for_display(
+        obs_state: Optional[str], rt_st: Optional[RealtimeTrafficState]
+    ) -> Optional[str]:
+        if rt_st is None or not rt_st.error:
+            return None
+        if rt_st.error == KOMARI_OFFLINE_ERROR:
+            if obs_state == OBS_RUNNING:
+                return "Komari 未上报（节点运行中但 Agent 离线）"
+            return None
+        return rt_st.error
+
+    def _bill_unknown_reason(
+        self, snapshot: Optional[BillBudgetSnapshot], now_dt: datetime
+    ) -> Optional[str]:
+        """返回需通知的账单未知原因。
+
+        仅在以下正常月初窗口静默，其余情况必须告警：
+        1. 每月 1 日首个刷新周期内尚无新月快照（snapshot is None）；
+        2. 每月 1 日全天（固定截止到 2 日 00:00）且本月尚未出现过任何有效账单金额/高水位，
+           同时最近一次尝试新鲜且返回标准空账单（EMPTY_BILL_ERROR）。
+        若本月已出现过有效账单后再次返回空列表，或跨过 1 日仍持续空账单，均视为异常并告警。
+        """
+        if snapshot is None:
+            grace_sec = self.cfg.billing.refresh_interval_min * 60 + 300
+            if self._is_in_rollover_grace(now_dt, grace_sec):
+                return None
+            return "暂无有效账单快照"
+        if snapshot.error == billing.EMPTY_BILL_ERROR:
+            had_valid_bill = (
+                snapshot.amount is not None
+                or snapshot.highwater is not None
+                or snapshot.queried_at is not None
+            )
+            if had_valid_bill:
+                return snapshot.error
+            age = self._ts_age_sec(snapshot.attempted_at, now_dt)
+            if age is None or not -300 <= age <= self.cfg.billing.stale_sec:
+                return "账单查询快照已过期"
+            if now_dt.astimezone(clock.APP_TZ).day == 1:
+                return None
+            return snapshot.error
+        if snapshot.error:
+            return snapshot.error
+        return "账单快照已过期"
+
     def _bill_guard_enabled(self) -> bool:
         return self.cfg.billing.enabled and self.cfg.billing.threshold_usd is not None
 
-    def _bill_budget_status(self, account: str) -> tuple[str, Optional[BillBudgetSnapshot]]:
-        """控制路径只读 SQLite，不等待网络查询锁。已知超额不因过期或失败失效。"""
+    def _eval_bill_budget_status(
+        self, snapshot: Optional[BillBudgetSnapshot]
+    ) -> tuple[str, Optional[BillBudgetSnapshot]]:
         if not self._bill_guard_enabled():
             return "disabled", None
-        snapshot = self.store.get_bill_budget(account)
         if snapshot is None:
             return "unknown", None
         if snapshot.highwater is not None and snapshot.highwater >= self.cfg.billing.threshold_usd:
@@ -2034,6 +2288,12 @@ class Rotator:
         if not -300 <= age <= self.cfg.billing.stale_sec:
             return "unknown", snapshot
         return "ok", snapshot
+
+    def _bill_budget_status(self, account: str) -> tuple[str, Optional[BillBudgetSnapshot]]:
+        """控制路径只读 SQLite，不等待网络查询锁。已知超额不因过期或失败失效。"""
+        if not self._bill_guard_enabled():
+            return "disabled", None
+        return self._eval_bill_budget_status(self.store.get_bill_budget(account))
 
     def _bill_exceeded(self, account: str) -> bool:
         return self._bill_budget_status(account)[0] == "exceeded"
@@ -2057,24 +2317,61 @@ class Rotator:
     def _bill_budget_alerts(self) -> None:
         if not self._bill_guard_enabled():
             return
+        now_dt = datetime.now(clock.APP_TZ)
+        month = clock.current_month()
+        snapshots = self.store.get_all_bill_budgets(month)
+        alertable_unknown: list[tuple[str, str]] = []
         for account in self.cfg.accounts:
-            month = clock.current_month()
-            status, _ = self._bill_budget_status(account)
+            status, snapshot = self._eval_bill_budget_status(snapshots.get(account))
             if status == "exceeded":
                 if self.store.claim_bill_budget_alert(account, month):
+                    limit = self.cfg.billing.threshold_usd
+                    highwater = snapshot.highwater if snapshot and snapshot.highwater is not None else limit
                     self._notify(
                         "切换异常",
-                        f"节点 {self._account_label(account)}\n{self._bill_budget_text(account)}\n"
+                        f"节点：{self._account_label(account)}\n"
+                        f"本月账单已超限（最高 {self._fmt_usd(highwater)} / {self._fmt_usd(limit)}），本月禁止选入。\n"
                         "当班节点将按现有流程切换，无候选时执行保护停机。\n"
-                        "本账号本月超额仅通知一次，后续状态请查看每日总结或 /check。",
+                        "本账号本月超额仅通知一次，后续状态请查看 /check。",
                     )
             elif status == "unknown":
-                self._notify_throttled(
-                    f"bill-budget:{account}:{status}",
-                    self.cfg.th.alert_repeat_interval_sec, "切换异常",
-                    f"节点 {self._account_label(account)}\n{self._bill_budget_text(account)}\n"
-                    "不会仅因账单未知停止正常当班节点；请检查账单查询。",
+                reason = self._bill_unknown_reason(snapshot, now_dt)
+                if reason is not None:
+                    alertable_unknown.append((account, reason))
+        if alertable_unknown:
+            failing_set = frozenset(acc for acc, _ in alertable_unknown)
+            if len(alertable_unknown) == 1:
+                acc, reason = alertable_unknown[0]
+                text = (
+                    f"账单查询异常\n"
+                    f"节点：{self._account_label(acc)}\n"
+                    f"原因：{reason}\n"
+                    "暂沿用流量与时长规则，不会仅因账单未知停止当班节点。"
                 )
+            else:
+                nodes = "、".join(self._account_label(acc) for acc, _ in alertable_unknown)
+                reasons = "；".join(dict.fromkeys(r for _, r in alertable_unknown))
+                text = (
+                    f"账单查询异常（{len(alertable_unknown)} 个节点）\n"
+                    f"节点：{nodes}\n"
+                    f"原因：{reasons}\n"
+                    "暂沿用流量与时长规则，不会仅因账单未知停止当班节点。"
+                )
+            expanded = bool(failing_set - self._bill_unknown_last_accounts)
+            if expanded and self._bill_unknown_last_accounts:
+                self._notification_last["bill-budget:unknown"] = time.time()
+                self._notify("切换异常", text)
+                self._bill_unknown_last_accounts = failing_set
+            elif self._notify_throttled(
+                "bill-budget:unknown",
+                self.cfg.th.alert_repeat_interval_sec,
+                "切换异常",
+                text,
+            ):
+                self._bill_unknown_last_accounts = failing_set
+        else:
+            self._bill_unknown_last_accounts = frozenset()
+            self._notification_last.pop("bill-budget:unknown", None)
 
     def _pick_candidate(self, candidates: list[str], runtimes: dict) -> Optional[str]:
         """只对已筛选的候选择优；完全相同时保持原候选顺序。"""
@@ -2263,15 +2560,15 @@ class Rotator:
             kind = "全局熔断"
         if breaker:
             message = (
-                f"触发原因：{self._reason_label(reason)}\n\n"
-                "系统将停止所有实例，并逐一确认它们进入节省停机状态。"
+                f"原因：{self._reason_label(reason)}\n"
+                "系统将停止所有实例，并逐一确认进入节省停机状态。"
             )
         else:
             message = (
                 f"原节点：{self._account_label(from_)}\n"
                 f"目标节点：{self._account_label(to)}\n"
-                f"触发原因：{self._reason_label(reason)}\n\n"
-                "安全顺序：启动目标 → 确认可用 → 停止原节点"
+                f"原因：{self._reason_label(reason)}\n"
+                "顺序：启动目标 → 确认可用 → 停止原节点"
             )
         self._notify(kind, message)
 
@@ -2306,7 +2603,11 @@ class Rotator:
 
     def _notify(self, kind: str, text: str, *, traffic_warning: Optional[tuple[str, str]] = None) -> None:
         emoji, title = _NOTIFY_UI.get(kind, ("ℹ️", "系统通知"))
-        public_text = f"{emoji} {title}\n━━━━━━━━━━━━\n{text}"
+        mb = MessageBuilder()
+        mb.bold(f"{emoji} {title}")
+        mb.extend(text)
+        public_text = mb.build()
+        plain_event_text = str(text)
         ttl_sec = (
             TGClient.CRITICAL_TTL_SEC
             if kind in self._CRITICAL_NOTIFY_KINDS
@@ -2325,7 +2626,7 @@ class Rotator:
                 else:
                     account, month = traffic_warning
                     try:
-                        self.store.record_traffic_warning_event(account, month, kind, text)
+                        self.store.record_traffic_warning_event(account, month, kind, plain_event_text)
                     except Exception as e:
                         LOGGER.warning("事件记录失败: %s", e)
                     return
@@ -2338,7 +2639,7 @@ class Rotator:
             if traffic_warning is not None:
                 return
         try:
-            self.store.log_event(kind, text)
+            self.store.log_event(kind, plain_event_text)
         except Exception as e:
             LOGGER.warning("事件记录失败: %s", e)
 
@@ -2388,156 +2689,336 @@ class Rotator:
             else:
                 d["quota_exceeded"] = None
 
-    def _tg_check(self) -> None:
-        self.tg.send(self._summary_text("📋 运行状态报告"))
+    def _is_realtime_fresh(
+        self, rt_st: Optional[RealtimeTrafficState], now_dt: datetime
+    ) -> bool:
+        if rt_st is None or rt_st.updated_at is None:
+            return False
+        age = self._ts_age_sec(rt_st.updated_at, now_dt)
+        return age is not None and -5 <= age <= self.cfg.realtime_traffic.stale_sec
 
-    def _summary_text(self, title: str, *, include_traffic_warning: bool = False) -> str:
-        """生成 /check 与每日任务共用的状态、用量和阈值汇总。"""
+    def _pool_traffic_summary(
+        self,
+        fresh_traffic: dict[str, float],
+        rt_map: dict[str, RealtimeTrafficState],
+        *,
+        now_dt: datetime,
+    ) -> tuple[dict[str, float], Optional[tuple[str, str]]]:
+        """返回节点明细和全池余量共用的 Komari 用量，以及逐台计算余量后的汇总行。"""
+        thresh = self.cfg.th.traffic_threshold_gb
+        total_accounts = len(self.cfg.accounts)
+        reported_rt: dict[str, float] = {}
+        sampled_count = 0
+        pool_used = 0.0
+        pool_rem = 0.0
+        for name in self.cfg.accounts:
+            fresh_g = fresh_traffic.get(name)
+            rt_gb = self._realtime_traffic_gb(name, rt_map)
+            # 节省停机时 Agent 离线属正常现象。过期读数仅保留本月已超额证据。
+            if rt_gb is not None and (rt_gb >= thresh or self._is_realtime_fresh(rt_map.get(name), now_dt)):
+                reported_rt[name] = rt_gb
+            trusted_vals = [v for v in (fresh_g, reported_rt.get(name)) if v is not None]
+            if trusted_vals:
+                eff = max(trusted_vals)
+                sampled_count += 1
+                pool_used += eff
+                pool_rem += max(0.0, thresh - eff)
+        if sampled_count == 0:
+            return reported_rt, None
+        sampled_total = thresh * sampled_count
+        if sampled_count == total_accounts:
+            plain = f"全池：{pool_used:.1f} / {sampled_total:.1f} GB（余 {pool_rem:.1f} GB）"
+            html = (
+                f"全池：<code>{pool_used:.1f} / {sampled_total:.1f} GB</code>"
+                f"（余 <code>{pool_rem:.1f} GB</code>）"
+            )
+        else:
+            plain = (
+                f"已采样（{sampled_count}/{total_accounts} 节点）："
+                f"{pool_used:.1f} / {sampled_total:.1f} GB（余 {pool_rem:.1f} GB）"
+            )
+            html = (
+                f"已采样（{sampled_count}/{total_accounts} 节点）："
+                f"<code>{pool_used:.1f} / {sampled_total:.1f} GB</code>"
+                f"（余 <code>{pool_rem:.1f} GB</code>）"
+            )
+        return reported_rt, (plain, html)
+
+    def _tg_check(self) -> None:
+        self.tg.send(self._summary_text("📋 运行状态"))
+
+    def _summary_text(self, title: str, *, include_traffic_warning: bool = False) -> FormattedMessage:
+        """生成 /check 与每日任务共用的高密度状态、用量和阈值汇总。"""
         st = self.sj.load()
-        lines = [
-            title,
-            "━━━━━━━━━━━━",
-            f"系统状态：{self._state_label(st.get('global_state'))}",
-            f"当前节点：{self._account_label(st.get('duty_account'))}",
-        ]
-        tr = st.get("transition")
-        if tr:
-            lines.extend([
-                "",
-                "🔄 切换进度",
-                f"阶段：{self._step_label(tr.get('step'))}",
-                f"路径：{self._account_label(tr.get('from'))} → "
-                f"{self._account_label(tr.get('to'))}",
-                f"原因：{self._reason_label(tr.get('meta', {}).get('reason'))}",
-            ])
+        now_dt = datetime.now(clock.APP_TZ)
         runtimes = self.store.get_runtimes()
         traffic = self.store.latest_traffic(current_month_only=True)
         fresh_traffic = self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
         rt_enabled = self._realtime_traffic_enabled()
         rt_map = self._realtime_traffic_map() if rt_enabled else {}
+        bill_guard = self._bill_guard_enabled()
         thresh = self.cfg.th.traffic_threshold_gb
-        tmax = self.cfg.th.tmax_hours * 3600
-        lines.extend(["", "🖥 节点详情"])
+        tmax_hours = self.cfg.th.tmax_hours
+        tmax = tmax_hours * 3600
+        duty = st.get("duty_account")
+
+        reported_rt, pool_line = self._pool_traffic_summary(fresh_traffic, rt_map, now_dt=now_dt)
+
+        mb = MessageBuilder()
+        state_lbl = self._state_label(st.get("global_state"))
+        mb.line(
+            f"{title} · {state_lbl}",
+            f"<b>{escape_html(title)}</b> · {escape_html(state_lbl)}",
+        )
+        duty_lbl = self._account_label(duty)
+        if duty:
+            mb.line(f"当班：{duty_lbl}", f"当班：<b>{escape_html(duty_lbl)}</b>")
+        else:
+            mb.line(f"当班：{duty_lbl}")
+        if pool_line is not None:
+            mb.line(pool_line[0], pool_line[1])
+
+        tr = st.get("transition")
+        if tr:
+            from_lbl = self._account_label(tr.get("from"))
+            to_lbl = self._account_label(tr.get("to"))
+            step_lbl = self._step_label(tr.get("step"))
+            reason_lbl = self._reason_label(tr.get("meta", {}).get("reason"))
+            mb.blank()
+            mb.line(
+                f"🔄 切换中：{from_lbl} → {to_lbl}",
+                f"🔄 <b>切换中</b>：{escape_html(from_lbl)} → {escape_html(to_lbl)}",
+            )
+            mb.line(f"   {step_lbl} · {reason_lbl}")
+
+        latest_bill_ts: Optional[str] = None
         for name in self.cfg.accounts:
             ob = st.get("accounts", {}).get(name, {})
+            obs_state = ob.get("last_observed")
             rt = runtimes.get(name, 0)
-            g = traffic.get(name)
+            g = fresh_traffic.get(name)
             rt_st = rt_map.get(name) if rt_enabled else None
-            rt_gb = self._realtime_traffic_gb(name, rt_map) if rt_enabled else None
-            icon, status_text = self._obs_label(ob.get("last_observed"))
-            if rt_enabled:
-                vals = [v for v in (g, rt_gb) if v is not None]
-                if vals:
-                    eff = max(vals)
-                    cdt_part = f"{g:.1f}" if g is not None else "暂无"
-                    rt_part = f"{rt_gb:.1f}" if rt_gb is not None else "暂无"
-                    traffic_text = f"{eff:.1f} / {thresh:.1f} GB（CDT {cdt_part} · Komari {rt_part}）"
+            rt_gb = reported_rt.get(name)
+            eff = max((v for v in (g, rt_gb) if v is not None), default=None)
+            icon, status_text = self._obs_label(obs_state)
+            is_duty_running = (name == duty and obs_state == OBS_RUNNING)
+            badge = "当班" if is_duty_running else status_text
+            label = self._account_label(name)
+
+            # 流量片段：双口径一致时省略括号，减少视觉噪音
+            if eff is not None:
+                if rt_enabled and g is not None and rt_gb is not None:
+                    show_split = abs(g - rt_gb) >= 0.1 - 1e-9 or (rt_gb >= thresh and g < thresh)
+                    if show_split:
+                        t_plain = f"{eff:.1f} GB（CDT {g:.1f} · Komari {rt_gb:.1f}）"
+                        t_html = f"<code>{eff:.1f} GB</code>（CDT {g:.1f} · Komari {rt_gb:.1f}）"
+                    else:
+                        t_plain = f"{eff:.1f} GB"
+                        t_html = f"<code>{eff:.1f} GB</code>"
+                elif rt_enabled and rt_gb is not None and g is None:
+                    t_plain = f"{eff:.1f} GB（Komari {rt_gb:.1f}）"
+                    t_html = f"<code>{eff:.1f} GB</code>（Komari {rt_gb:.1f}）"
                 else:
-                    traffic_text = f"暂无数据（保护阈值 {thresh:.1f} GB）"
+                    t_plain = f"{eff:.1f} GB"
+                    t_html = f"<code>{eff:.1f} GB</code>"
             else:
-                traffic_text = (
-                    f"{g:.1f} / {thresh:.1f} GB"
-                    if g is not None else f"暂无数据（保护阈值 {thresh:.1f} GB）"
-                )
-            warnings = []
+                t_plain = "流量暂无"
+                t_html = "流量暂无"
+
+            rt_hours_str = f"{rt / 3600:.1f}h"
+            metric_plain_parts = [t_plain, rt_hours_str]
+            metric_html_parts = [t_html, f"<code>{rt_hours_str}</code>"]
+
+            warnings: list[str] = []
             if (name in fresh_traffic and fresh_traffic[name] >= thresh) or (rt_gb is not None and rt_gb >= thresh):
                 warnings.append("本月流量已达到保护阈值")
-            elif include_traffic_warning and name == st.get("duty_account"):
-                warning = self._traffic_warning_text(fresh_traffic.get(name), rt_gb)
+            elif include_traffic_warning and name == duty:
+                warning = self._traffic_warning_text(g, self._realtime_traffic_gb(name, rt_map))
                 if warning:
                     warnings.append(warning)
-            if g is not None and name not in fresh_traffic:
-                warnings.append("流量数据已过期，不会用于自动选择")
-            if rt_st is not None and rt_st.error:
-                warnings.append(f"实时流量异常（{rt_st.error}）")
+            if name in traffic and g is None:
+                warnings.append(f"CDT 流量数据已过期（上次 {traffic[name]:.1f} GB）")
+            rt_err = self._rt_error_for_display(obs_state, rt_st)
+            if rt_err:
+                warnings.append(rt_err)
             if rt >= tmax:
                 warnings.append("本月运行时长已达到上限")
-            lines.extend([
-                "",
-                f"{icon} {self._account_label(name)}",
-                f"   状态：{status_text}",
-                f"   本月运行：{rt / 3600:.1f} 小时",
-                f"   本月流量：{traffic_text}",
-            ])
-            if self._bill_guard_enabled():
-                lines.append(self._bill_budget_text(name))
+
+            if bill_guard:
+                b_status, b_snap = self._bill_budget_status(name)
+                limit = self.cfg.billing.threshold_usd
+                if b_snap is not None and b_snap.queried_at:
+                    if latest_bill_ts is None or b_snap.queried_at > latest_bill_ts:
+                        latest_bill_ts = b_snap.queried_at
+                if b_status == "ok" and b_snap is not None and b_snap.amount is not None:
+                    usd_str = self._fmt_usd(b_snap.amount)
+                    metric_plain_parts.append(usd_str)
+                    metric_html_parts.append(f"<code>{escape_html(usd_str)}</code>")
+                elif b_status == "exceeded" and b_snap is not None and b_snap.highwater is not None:
+                    hw_str = self._fmt_usd(b_snap.highwater)
+                    metric_plain_parts.append(f"最高 {hw_str}")
+                    metric_html_parts.append(f"<code>最高 {escape_html(hw_str)}</code>")
+                    warnings.append(f"本月账单超限（{hw_str} / {self._fmt_usd(limit)}），本月禁止选入")
+                else:
+                    if (
+                        b_snap is not None
+                        and b_snap.error == billing.EMPTY_BILL_ERROR
+                        and b_snap.amount is None
+                        and b_snap.queried_at is None
+                    ):
+                        metric_plain_parts.append("账单暂无条目")
+                        metric_html_parts.append("账单暂无条目")
+                    elif b_snap is not None and b_snap.amount is not None:
+                        old_str = self._fmt_usd(b_snap.amount)
+                        metric_plain_parts.append(f"账单未知（上次 {old_str}）")
+                        metric_html_parts.append(f"账单未知（上次 {escape_html(old_str)}）")
+                    else:
+                        metric_plain_parts.append("账单未知")
+                        metric_html_parts.append("账单未知")
+                    unknown_reason = self._bill_unknown_reason(b_snap, now_dt)
+                    if unknown_reason is not None:
+                        warnings.append(f"账单异常（{unknown_reason}）")
+
+            mb.blank()
+            if is_duty_running:
+                mb.line(
+                    f"{icon} {label} · {badge}",
+                    f"{icon} <b>{escape_html(label)}</b> · {escape_html(badge)}",
+                )
+            else:
+                mb.line(f"{icon} {label} · {badge}")
+            mb.line(
+                "   " + " · ".join(metric_plain_parts),
+                "   " + " · ".join(metric_html_parts),
+            )
             if warnings:
-                lines.append(f"   ⚠️ 提醒：{'；'.join(warnings)}")
-        return "\n".join(lines)
+                warn_text = "；".join(warnings)
+                mb.line(f"   ⚠️ {warn_text}")
+
+        # 底部公共脚注（上限与账单更新时间只写一次）
+        limit_plain = [f"{thresh:g} GB", f"{tmax_hours:g}h"]
+        limit_html = [f"<code>{thresh:g} GB</code>", f"<code>{tmax_hours:g}h</code>"]
+        if bill_guard and self.cfg.billing.threshold_usd is not None:
+            lim_usd = self._fmt_usd(self.cfg.billing.threshold_usd)
+            limit_plain.append(lim_usd)
+            limit_html.append(f"<code>{escape_html(lim_usd)}</code>")
+        footer_plain = "单机上限 " + " · ".join(limit_plain)
+        footer_html = "单机上限 " + " · ".join(limit_html)
+        if bill_guard:
+            short_ts = self._fmt_short_ts(latest_bill_ts, now_dt)
+            if short_ts:
+                footer_plain += f" ｜ 账单 {short_ts}（非实时）"
+                footer_html += f" ｜ 账单 {escape_html(short_ts)}（非实时）"
+            else:
+                footer_plain += " ｜ 账单非实时"
+                footer_html += " ｜ 账单非实时"
+        mb.blank()
+        mb.line("┄┄┄┄┄┄┄┄┄┄┄┄")
+        mb.line(footer_plain, footer_html)
+        return mb.build()
 
     def _tg_traffic(self, traffic: Optional[dict[str, float]] = None,
                     errors: Optional[dict[str, str]] = None,
-                    title: str = "📊 本月流量报告") -> None:
+                    title: str = "📊 本月流量") -> None:
         using_snapshot = traffic is None
         traffic = self.store.latest_traffic(current_month_only=True) if using_snapshot else traffic
         fresh = (
             self.store.latest_traffic(self.cfg.th.traffic_stale_sec)
             if using_snapshot else traffic
         )
+        st = self.sj.load()
+        duty = st.get("duty_account")
         rt_enabled = self._realtime_traffic_enabled()
         rt_map = self._realtime_traffic_map() if rt_enabled else {}
         errors = errors or {}
         thresh = self.cfg.th.traffic_threshold_gb
-        lines = [title, "━━━━━━━━━━━━"]
+
+        reported_rt, pool_line = self._pool_traffic_summary(fresh, rt_map, now_dt=datetime.now(clock.APP_TZ))
+
+        mb = MessageBuilder()
+        mb.bold(title)
+        if pool_line is not None:
+            mb.line(pool_line[0], pool_line[1])
         for name in self.cfg.accounts:
             label = self._account_label(name)
+            ob = st.get("accounts", {}).get(name, {})
+            obs_state = ob.get("last_observed")
             rt_st = rt_map.get(name) if rt_enabled else None
-            rt_gb = self._realtime_traffic_gb(name, rt_map) if rt_enabled else None
-            if name in traffic or rt_gb is not None:
-                g = traffic.get(name)
+            rt_gb = reported_rt.get(name)
+            rt_err = self._rt_error_for_display(obs_state, rt_st)
+            is_duty = (name == duty)
+            g = fresh.get(name)
+            cdt_stale = name in traffic and g is None
+            if g is not None or rt_gb is not None:
                 eff = max(v for v in (g, rt_gb) if v is not None)
                 remaining = max(0.0, thresh - eff)
-                cdt_stale = g is not None and name not in fresh
-                exceeded = (name in fresh and fresh[name] >= thresh) or (rt_gb is not None and rt_gb >= thresh)
-                icon = "🔴" if exceeded else ("🟠" if (cdt_stale and rt_gb is None) else "🟢")
-                lines.extend([
-                    "",
-                    f"{icon} {label}",
-                    f"   已使用：{eff:.1f} GB",
-                ])
+                exceeded = eff >= thresh
+                icon = "🔴" if exceeded else ("🟠" if g is None else "🟢")
+                mb.blank()
+                if is_duty:
+                    mb.line(f"{icon} {label} · 当班", f"{icon} <b>{escape_html(label)}</b> · 当班")
+                else:
+                    mb.line(f"{icon} {label}")
+                split_plain = ""
+                split_html = ""
                 if rt_enabled:
-                    cdt_part = f"{g:.1f}" if g is not None else "暂无"
-                    rt_part = f"{rt_gb:.1f}" if rt_gb is not None else "暂无"
-                    lines.append(f"   明细：CDT {cdt_part} GB · Komari {rt_part} GB")
-                lines.extend([
-                    f"   保护阈值：{thresh:.1f} GB",
-                    f"   剩余缓冲：{remaining:.1f} GB",
-                ])
+                    if g is not None and rt_gb is not None:
+                        if abs(g - rt_gb) >= 0.1 - 1e-9 or (rt_gb >= thresh and g < thresh):
+                            split_plain = f"（CDT {g:.1f} · Komari {rt_gb:.1f}）"
+                            split_html = split_plain
+                    elif rt_gb is not None and g is None:
+                        split_plain = f"（Komari {rt_gb:.1f}）"
+                        split_html = split_plain
+                mb.line(
+                    f"   已用 {eff:.1f} GB · 余 {remaining:.1f} GB{split_plain}",
+                    f"   已用 <code>{eff:.1f} GB</code> · 余 <code>{remaining:.1f} GB</code>{escape_html(split_html)}",
+                )
+                warns: list[str] = []
                 if exceeded:
-                    lines.append("   ⚠️ 已达到保护阈值")
-                if cdt_stale:
-                    lines.append("   ⚠️ CDT 数据已过期，不会用于自动选择" if rt_enabled else "   ⚠️ 数据已过期，不会用于自动选择")
-                if rt_st is not None and rt_st.error:
-                    lines.append(f"   ⚠️ 实时流量异常：{rt_st.error}")
-            elif name in errors:
-                lines.extend([
-                    "",
-                    f"🔴 {label}",
-                    "   查询失败，请查看本地日志了解具体原因。",
-                ])
+                    warns.append("已达到保护阈值")
+                if name in errors:
+                    warns.append("CDT 查询失败")
+                elif cdt_stale:
+                    warns.append("CDT 数据已过期")
+                if rt_err:
+                    warns.append(rt_err)
+                if warns:
+                    mb.line(f"   ⚠️ {'；'.join(warns)}")
             else:
-                lines.extend([
-                    "",
-                    f"⚪️ {label}",
-                    "   暂无数据",
-                    f"   保护阈值：{thresh:.1f} GB",
-                ])
-        self.tg.send("\n".join(lines))
+                mb.blank()
+                icon = "🔴" if name in errors else ("🟠" if cdt_stale else "⚪️")
+                mb.line(f"{icon} {label}")
+                if name in errors:
+                    mb.line("   CDT 查询失败，请查看本地日志。")
+                elif cdt_stale:
+                    mb.line(f"   CDT 数据已过期（上次 {traffic[name]:.1f} GB）")
+                else:
+                    mb.line("   暂无数据")
+                if rt_err:
+                    mb.line(f"   ⚠️ {rt_err}")
+        mb.blank()
+        mb.line("┄┄┄┄┄┄┄┄┄┄┄┄")
+        mb.line(f"单机上限 {thresh:g} GB", f"单机上限 <code>{thresh:g} GB</code>")
+        self.tg.send(mb.build())
 
     def _tg_last(self) -> None:
         evs = self.store.recent_events(10)
-        lines = ["🗂 最近事件", "━━━━━━━━━━━━"]
+        mb = MessageBuilder()
+        mb.bold("🗂 最近事件")
         if not evs:
-            lines.extend(["", "暂时没有调度事件。"])
+            mb.blank().line("暂时没有调度事件。")
         for ts, kind, msg in evs:
             emoji, title = _NOTIFY_UI.get(kind, ("ℹ️", "系统通知"))
             friendly_msg = self._public_event_text(msg)
-            lines.extend([
-                "",
-                f"{emoji} {title} · {ts.replace('T', ' ')}",
-                *[f"   {line}" for line in friendly_msg.splitlines()],
-            ])
-        self.tg.send("\n".join(lines))
+            short_ts = ts.replace("T", " ")
+            mb.blank()
+            mb.line(
+                f"{emoji} {title} · {short_ts}",
+                f"{emoji} <b>{escape_html(title)}</b> · <code>{escape_html(short_ts)}</code>",
+            )
+            for line in friendly_msg.splitlines():
+                mb.line(f"   {line}")
+        self.tg.send(mb.build())
 
     def _public_event_text(self, text: str) -> str:
         """兼容旧数据库事件，避免 /last 再暴露内部状态码和字段名。"""

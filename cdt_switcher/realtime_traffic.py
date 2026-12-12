@@ -14,6 +14,8 @@ from .models import CloudAPIError, LOGGER, RealtimeTrafficState
 
 _FRACTION_RE = re.compile(r"\.(\d+)")
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
+KOMARI_OFFLINE_ERROR = "Komari 节点离线"
+_REBOOT_JITTER_SEC = 30.0
 
 
 @dataclass(frozen=True)
@@ -67,7 +69,7 @@ def compute_next_state(
     if sample is None:
         return unavailable("Komari 未返回有效节点状态，请检查 UUID、访问权限和 Agent 上报")
     if not sample.online:
-        return unavailable("Komari 节点离线", warn=False)
+        return unavailable(KOMARI_OFFLINE_ERROR, warn=False)
     if sample.counter_mode not in (None, "agent"):
         return unavailable("Komari 节点使用服务端流量账期，需要使用 Agent 的月重置计数")
 
@@ -101,10 +103,44 @@ def compute_next_state(
             return replace(existing, attempted_at=attempted_at), None
         month_bytes = trusted.month_bytes
         if prev_dt >= counter_start:
+            elapsed_since_prev = (sample_dt - prev_dt).total_seconds()
             if sample.raw_up_bytes < trusted.last_raw_bytes:
-                return unavailable("Komari 同一账期的累计值回退，暂保留已确认用量")
-            delta -= trusted.last_raw_bytes
-            elapsed = (sample_dt - prev_dt).total_seconds()
+                rebooted = (
+                    sample.uptime_sec is not None
+                    and (
+                        (trusted.last_uptime is not None and sample.uptime_sec < trusted.last_uptime)
+                        or (sample.uptime_sec + _REBOOT_JITTER_SEC < elapsed_since_prev)
+                    )
+                )
+                if rebooted:
+                    LOGGER.info(
+                        "Komari 节点 %s 重启后同账期累计值回退，保留已确认用量并重置基线: "
+                        "month=%d raw=%d prev_raw=%d gap=%d uptime=%s prev_uptime=%s",
+                        uuid,
+                        month_bytes,
+                        sample.raw_up_bytes,
+                        trusted.last_raw_bytes,
+                        trusted.last_raw_bytes - sample.raw_up_bytes,
+                        sample.uptime_sec,
+                        trusted.last_uptime,
+                    )
+                    delta = 0
+                    elapsed = elapsed_since_prev
+                else:
+                    LOGGER.warning(
+                        "Komari 节点 %s 同账期累计值回退(未检测到重启): "
+                        "raw=%d prev_raw=%d uptime=%s prev_uptime=%s elapsed=%.1fs",
+                        uuid,
+                        sample.raw_up_bytes,
+                        trusted.last_raw_bytes,
+                        sample.uptime_sec,
+                        trusted.last_uptime,
+                        elapsed_since_prev,
+                    )
+                    return unavailable("Komari 同一账期的累计值回退，暂保留已确认用量")
+            else:
+                delta -= trusted.last_raw_bytes
+                elapsed = elapsed_since_prev
 
     if delta > max_rate_mbps * 1_000_000 / 8 * elapsed * 1.5:
         return unavailable("Komari 样本增量超过合理速率，暂保留已确认用量")

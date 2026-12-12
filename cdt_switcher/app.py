@@ -190,6 +190,8 @@ def _run(cfg: Config) -> None:
                           coalesce=True, max_instances=1, id="realtime_traffic")
     scheduler.add_job(rotator.daily_report, CronTrigger(hour=23, minute=58, timezone=clock.APP_TZ),
                       coalesce=True, max_instances=1, id="daily")
+    scheduler.add_job(rotator.traffic_job, CronTrigger(day=1, hour=0, minute=1, timezone=clock.APP_TZ),
+                      coalesce=True, max_instances=1, id="month_traffic")
     scheduler.add_job(rotator.month_reset, CronTrigger(day=1, hour=0, minute=5, timezone=clock.APP_TZ),
                       coalesce=True, max_instances=1, id="month")
     scheduler.add_job(rotator.maintenance_job, CronTrigger(hour=0, minute=30, timezone=clock.APP_TZ),
@@ -198,6 +200,10 @@ def _run(cfg: Config) -> None:
         scheduler.add_job(
             rotator.billing_job, "interval", minutes=cfg.billing.refresh_interval_min,
             next_run_time=datetime.now(clock.APP_TZ), coalesce=True, max_instances=1, id="billing",
+        )
+        scheduler.add_job(
+            rotator.billing_job, CronTrigger(day=1, hour=0, minute=2, timezone=clock.APP_TZ),
+            coalesce=True, max_instances=1, id="month_billing",
         )
 
     # TG 命令菜单 + 长轮询（回调只入队/只读；Telegram 禁用时跳过）
@@ -247,6 +253,7 @@ def _run(cfg: Config) -> None:
         if scheduler.running:
             cleanup("调度器", lambda: scheduler.shutdown(wait=True))
         cleanup("实时流量客户端", rotator.close_realtime_client)
+        cleanup("后台流量刷新", rotator.wait_for_traffic_refresh)
         cleanup("手动账单查询", rotator.wait_for_billing)
         cleanup("Telegram 发件箱", tg.stop)
         if snapshot_store is not None:

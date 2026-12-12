@@ -330,7 +330,7 @@ class RealtimeTrafficIntegrationTests(unittest.TestCase):
         r._tg_check()
         r._tg_traffic()
         self.assertIn("Komari 190.0", tg.messages[-2])
-        self.assertIn("Komari 190.0 GB", tg.messages[-1])
+        self.assertIn("Komari 190.0", tg.messages[-1])
 
         snap = build_snapshot(r, {}, sample_ts)
         by_key = {acc["key"]: acc for acc in snap["accounts"]}

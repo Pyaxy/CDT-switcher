@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import html as _html
 import math
+import re
 from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -250,6 +252,15 @@ def build_events_page(
     }
 
 
+_TG_HTML_TAG_RE = re.compile(r"</?(?:b|i|u|s|code|pre|blockquote)>", re.IGNORECASE)
+
+
+def _strip_tg_html(text: str) -> str:
+    if not text:
+        return ""
+    return _html.unescape(_TG_HTML_TAG_RE.sub("", text))
+
+
 def mask_chat_id(chat_id: Any) -> str:
     """Mask Telegram chat ID keeping only the last 4 digits."""
     raw = str(chat_id if chat_id is not None else "").strip()
@@ -282,7 +293,7 @@ def build_tg_outbox_view(
 
     items: list[dict[str, Any]] = []
     for row in rows or []:
-        text = str(row.get("text", "") or "")
+        text = _strip_tg_html(str(row.get("text", "") or ""))
         preview = _scrub_text(text, sec_list)
         if len(preview) > 200:
             preview = preview[:200] + "..."

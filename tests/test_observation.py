@@ -162,8 +162,12 @@ class ObservationTests(unittest.TestCase):
                 state = j.load()
                 state["breaker_month"] = "2000-01"
                 j.save(state)
+                self.addCleanup(r.wait_for_traffic_refresh)
                 with patch.object(clock, "month_recovery_ready", return_value=True):
                     r._perform_month_reset()
+                    r.wait_for_traffic_refresh(timeout=2.0)
+                    self.assertFalse(r._traffic_refresh_inflight)
+                    r._reconcile_month()
                 self.assertEqual(s.get_runtimes(), {a: 10000 for a in f})
                 self.assertEqual(s.latest_traffic(), {a: returned_usage for a in f})
                 ticks(r)

@@ -34,6 +34,7 @@ from ..models import (
     STEP_T5,
     _REASON_UI,
 )
+from ..realtime_traffic import KOMARI_OFFLINE_ERROR
 
 LOGGER = logging.getLogger("cdt_switcher.status_snapshot")
 
@@ -591,8 +592,11 @@ def build_snapshot(
             else:
                 rt_updated_at = None
                 rt_stale = True
+            raw_rt_err = rt_st.error if rt_st is not None else None
+            if raw_rt_err == KOMARI_OFFLINE_ERROR and status != OBS_RUNNING:
+                raw_rt_err = None
             rt_err = _sanitize_error(
-                rt_st.error if rt_st is not None else None,
+                raw_rt_err,
                 secrets,
                 generic_error="实时流量查询异常，请查看本地日志",
             )

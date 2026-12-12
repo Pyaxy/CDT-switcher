@@ -82,7 +82,7 @@ class BillingTests(unittest.TestCase):
                 r.daily_report()
             report = tg.messages[-1]
             self.assertIn("🕘 每日运行报告", report)
-            self.assertIn("本月流量", report)
+            self.assertIn("全池：", report)
             self.assertIn("香港主节点 [A]\n  查询失败，当前金额未知", report)
             self.assertIn("东京备用 [B]", report)
             self.assertIn("USD 3.240", report)

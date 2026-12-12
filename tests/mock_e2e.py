@@ -254,6 +254,8 @@ def s5_breaker_and_resume():
     sj.save(st)
     with patch.object(clock, "month_recovery_ready", return_value=True):
         r.month_reset()
+        r.tick()
+        r.wait_for_traffic_refresh(timeout=2.0)
         ticks(r)
     duty2 = steady_duty(sj)
     assert_one_running(fakes, duty2)
@@ -487,6 +489,7 @@ def s14_tg_traffic_refresh():
         "TG 回调线程不得直接调用云 API"
     assert "已收到流量查询请求" in tg.messages[-1]
     r.tick()
+    r.wait_for_traffic_refresh(timeout=2.0)
     assert all(f.traffic_calls == before[name] + 1 for name, f in fakes.items()), \
         "下一 tick 应对每个账号实时查询一次"
     latest = store.latest_traffic()
@@ -603,10 +606,10 @@ def s19_check_matches_daily_summary():
     daily_status, bill = daily.split("\n\n💰 本月账单", 1)
     assert manual.splitlines()[1:] == daily_status.splitlines()[1:]
     assert "暂无账单条目" in bill
-    assert manual.startswith("📋 运行状态报告")
+    assert manual.startswith("📋 运行状态")
     assert daily.startswith("🕘 每日运行报告")
-    assert "系统状态：" in manual and "当前节点：" in manual
-    assert "状态：" in manual and "本月流量已达到保护阈值" in manual
+    assert "当班：" in manual and "全池：" in manual
+    assert "当班" in manual and "本月流量已达到保护阈值" in manual
     assert "obs=" not in manual
     print("S19 每日汇总保留状态正文并附加账单 通过")
 

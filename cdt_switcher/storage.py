@@ -185,12 +185,25 @@ class StateStore:
 
     def add_traffic(self, account: str, gb: float) -> None:
         """写入一条 CDT 用量快照（趋势 / 阈值守卫 / 每日汇总数据源）。"""
-        with self._lock:
-            self._conn.execute(
+        self.add_traffic_batch({account: gb})
+
+    def add_traffic_batch(
+        self,
+        items: "dict[str, float] | list[tuple[str, float, str]]",
+    ) -> None:
+        """在同一 SQLite 事务中原子提交一整轮 CDT 快照（异常时自动回滚），保留每笔采样时间。"""
+        if not items:
+            return
+        if isinstance(items, dict):
+            stamp = clock.now_iso()
+            rows = [(stamp, account, gb) for account, gb in items.items()]
+        else:
+            rows = [(ts, account, gb) for account, gb, ts in items]
+        with self._lock, self._conn:
+            self._conn.executemany(
                 "INSERT INTO traffic_snapshots (ts, account, gb) VALUES (?, ?, ?)",
-                (clock.now_iso(), account, gb),
+                rows,
             )
-            self._conn.commit()
 
     def latest_traffic_details(self) -> dict[str, tuple[float, str]]:
         """每账号按自增 id 取唯一最新快照，返回 gb 与采集时间。"""
@@ -227,27 +240,37 @@ class StateStore:
     def record_bill_budget(self, account: str, month: str,
                            amount: Optional[Decimal], error: str = "") -> None:
         """保存本次状态及同月最高已知费用；失败不清除历史超额证据。"""
-        stamp = clock.now_iso()
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT amount, highwater, queried_at FROM bill_budget "
-                "WHERE account = ? AND month = ?", (account, month),
-            ).fetchone()
-            old_amount, highwater, queried_at = row or (None, None, None)
+        self.record_bill_budgets([(account, month, amount, error)])
+
+    def record_bill_budgets(
+        self, entries: list[tuple[str, str, Optional[Decimal], str]]
+    ) -> None:
+        """在单一 SQLite 事务中原子写入整批账单预算快照，避免并发巡检读到半批结果。"""
+        if not entries:
+            return
+        for _account, _month, amount, error in entries:
             if amount is not None and not error:
                 if not amount.is_finite() or amount < 0:
                     raise ValueError("无效账单保护金额")
-                highwater = str(max(amount, Decimal(highwater))) if highwater is not None else str(amount)
-                old_amount, queried_at = str(amount), stamp
-            else:
-                error = error or "保护金额未知"
-            self._conn.execute(
-                "INSERT OR REPLACE INTO bill_budget "
-                "(account, month, amount, highwater, queried_at, attempted_at, error) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (account, month, old_amount, highwater, queried_at, stamp, error),
-            )
-            self._conn.commit()
+        stamp = clock.now_iso()
+        with self._lock, self._conn:
+            for account, month, amount, error in entries:
+                row = self._conn.execute(
+                    "SELECT amount, highwater, queried_at FROM bill_budget "
+                    "WHERE account = ? AND month = ?", (account, month),
+                ).fetchone()
+                old_amount, highwater, queried_at = row or (None, None, None)
+                if amount is not None and not error:
+                    highwater = str(max(amount, Decimal(highwater))) if highwater is not None else str(amount)
+                    old_amount, queried_at = str(amount), stamp
+                else:
+                    error = error or "保护金额未知"
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO bill_budget "
+                    "(account, month, amount, highwater, queried_at, attempted_at, error) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (account, month, old_amount, highwater, queried_at, stamp, error),
+                )
 
     def get_bill_budget(self, account: str) -> Optional[BillBudgetSnapshot]:
         with self._lock:
@@ -261,6 +284,24 @@ class StateStore:
         return BillBudgetSnapshot(
             Decimal(row[0]) if row[0] is not None else None,
             Decimal(row[1]) if row[1] is not None else None, *row[2:])
+
+    def get_all_bill_budgets(self, month: Optional[str] = None) -> dict[str, BillBudgetSnapshot]:
+        """一次 SELECT 读取当月全部账号账单预算快照，保证聚合告警读取一致视图。"""
+        target_month = month or clock.current_month()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT account, amount, highwater, queried_at, attempted_at, error "
+                "FROM bill_budget WHERE month = ?",
+                (target_month,),
+            ).fetchall()
+        return {
+            row[0]: BillBudgetSnapshot(
+                Decimal(row[1]) if row[1] is not None else None,
+                Decimal(row[2]) if row[2] is not None else None,
+                *row[3:],
+            )
+            for row in rows
+        }
 
     def claim_bill_budget_alert(self, account: str, month: str) -> bool:
         """每账号每月只认领一次超额通知；独立于可刷新的预算快照。"""
