@@ -244,7 +244,7 @@
 /* ================================================================
    DISTINCT 3-LINE VISUAL GRAMMAR
    1. Node Divider Seam -> 3px flush cutout notch matching canvas bg
-   2. 85% Warning Line  -> 1.5px dashed amber hairline inside bar
+   2. 85% Warning Line  -> 1px dashed amber hairline inside bar
    3. Protection Pin    -> 3px solid AlDente pill protruding ±5px
    ================================================================ */
 .pool-seam-divider {
@@ -266,15 +266,21 @@
   opacity: 0 !important;
 }
 
+/* Draw the dashes explicitly: a fractional dashed border can collapse to a dot in WebKit. */
+.pool-warn-line,
+.pool-lg-warn {
+  width: 1px;
+  background: repeating-linear-gradient(to bottom, currentColor 0 3px, transparent 3px 5px);
+}
+
 .pool-warn-line {
   position: absolute;
   top: 2px;
   bottom: 2px;
-  width: 0;
-  border-left: 1.5px dashed color-mix(in srgb, var(--warn) 86%, var(--foreground));
+  margin-left: -0.5px;
+  color: color-mix(in srgb, var(--warn) 86%, var(--foreground));
   pointer-events: none;
   z-index: 4;
-  transform: translateX(-0.75px);
   transform-origin: center center;
 }
 
@@ -499,8 +505,8 @@
 
 .pool-lg-warn {
   display: inline-block;
-  height: 11px;
-  border-left: 1.5px dashed var(--warn);
+  height: 13px;
+  color: var(--warn);
 }
 
 .pool-lg-pin {
