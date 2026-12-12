@@ -126,6 +126,7 @@ def make_rt_world(
         instance_names=instance_names,
     )
     tc.addCleanup(store.close)
+    tc.addCleanup(r.wait_for_traffic_refresh)
     for name in account_names:
         r.cfg.accounts[name].komari_uuid = f"uuid-{name.lower()}"
     r.cfg.realtime_traffic = m.RealtimeTrafficCfg(
@@ -426,6 +427,65 @@ class PreemptionAndHandoverTests(unittest.TestCase):
 
 
 class MonthRolloverTests(unittest.TestCase):
+    def test_standby_sampled_before_midnight_is_refetched_before_handover(self):
+        t0 = datetime(2026, 11, 30, 23, 59, 58, tzinfo=clock.APP_TZ)
+        with freeze_wall_clock(t0) as wc:
+            r, fakes, store, sj, tg = make_rt_world(self)
+            fakes["B"].status = "Running"
+            fakes["B"].duty = True
+            ticks(r)
+            assert_one_running(fakes, "B")
+
+            def query_duty():
+                wc.advance(seconds=3)
+                return 195.0
+
+            def query_standby():
+                if wc.current.month == 11:
+                    return 150.0
+                # The current-month duty sample must still be invisible to the scheduler.
+                self.assertEqual(store.latest_traffic(3600), {})
+                return 0.3
+
+            with patch.object(fakes["A"], "get_traffic_gb", side_effect=query_standby) as a, \
+                    patch.object(fakes["B"], "get_traffic_gb", side_effect=query_duty) as b:
+                values, errors = r._refresh_traffic()
+            self.assertEqual(errors, {})
+            self.assertEqual(values, {"A": 0.3, "B": 195.0})
+            self.assertEqual((a.call_count, b.call_count), (2, 2))
+            self.assertEqual(store.latest_traffic(3600), values)
+            history = store._conn.execute(
+                "SELECT substr(ts, 1, 7), gb FROM traffic_snapshots WHERE account='A' ORDER BY id"
+            ).fetchall()
+            self.assertEqual(history[-2:], [("2026-11", 150.0), ("2026-12", 0.3)])
+            r.transition_tick()
+            self.assertFalse(sj.load().get("breaker_latched"))
+            ticks(r)
+            assert_one_running(fakes, "A")
+
+    def test_completed_recovery_refresh_is_consumed_even_when_next_refresh_due(self):
+        for patrol in (60, 120):
+            with self.subTest(patrol=patrol), freeze_wall_clock(
+                datetime(2026, 11, 30, 23, 50, tzinfo=clock.APP_TZ)
+            ) as wc, patch.object(rotator_mod.time, "time", side_effect=lambda: wc.current.timestamp()):
+                r, fakes, store, sj, tg = make_rt_world(self)
+                r.cfg.th.patrol_interval_sec = patrol
+                r.cfg.th.stop_retry_interval_sec = 60
+                r.submit_intent("BREAKER")
+                ticks(r)
+                self.assertEqual(sj.load()["global_state"], m.GS_BREAKER)
+                wc.set(datetime(2026, 12, 1, 0, 5, tzinfo=clock.APP_TZ))
+                r.tick()
+                r.wait_for_traffic_refresh(timeout=2.0)
+                self.assertTrue(sj.load()["breaker_latched"])
+                wc.advance(seconds=patrol)
+                r.tick()
+                r.wait_for_traffic_refresh(timeout=2.0)
+                self.assertEqual(fakes["A"].traffic_calls, 1)
+                self.assertEqual(sj.load()["transition"]["meta"]["reason"], "month_reset")
+                ticks(r)
+                assert_one_running(fakes, "A")
+
     def test_midnight_rollover_proactively_refreshes_cdt_with_zero_false_alerts(self):
         t_before = datetime(2026, 11, 30, 23, 49, 0, tzinfo=clock.APP_TZ)
         with freeze_wall_clock(t_before) as wc:
@@ -698,6 +758,44 @@ class MonthRolloverTests(unittest.TestCase):
 
 
 class TelegramFormattingAndOutboxTests(unittest.TestCase):
+    def test_stopped_standby_uses_cdt_and_never_reports_offline_as_a_fault(self):
+        with freeze_wall_clock(datetime(2026, 12, 4, 12, tzinfo=clock.APP_TZ)) as wc:
+            r, fakes, store, sj, tg = make_rt_world(self)
+            ticks(r)
+            assert_one_running(fakes, "A")
+            poll_komari(r, {
+                "uuid-a": NodeTrafficSample("uuid-a", True, 50 * GiB, 3600, wc.current.isoformat()),
+                "uuid-b": NodeTrafficSample("uuid-b", True, 20 * GiB, 3600, wc.current.isoformat()),
+            })
+            wc.advance(hours=2)
+            poll_komari(r, {
+                "uuid-a": NodeTrafficSample("uuid-a", True, 60 * GiB, 10800, wc.current.isoformat()),
+                "uuid-b": NodeTrafficSample("uuid-b", False, 0, 0, None),
+            })
+            fakes["A"].traffic_gb = 60
+            fakes["B"].traffic_gb = 15
+            r.handle_tg_command("/traffic", 1)
+            r.transition_tick()
+            r.wait_for_traffic_refresh(timeout=2.0)
+            report = tg.messages[-1]
+            self.assertIn("全池：75.0", report)
+            self.assertIn("已用 15.0 GB", report)
+            self.assertNotIn("Komari", report)
+            self.assertNotIn("⚠️", report)
+
+            with patch.object(fakes["B"], "get_traffic_gb", side_effect=m.CloudAPIError("timeout")):
+                r.handle_tg_command("/traffic", 1)
+                r.transition_tick()
+                r.wait_for_traffic_refresh(timeout=2.0)
+            report = tg.messages[-1]
+            self.assertIn("已采样（1/2 节点）", report)
+            self.assertIn("CDT 查询失败", report)
+            self.assertNotIn("🟢 B", report)
+            self.assertNotIn("余 168.0 GB", report)
+            self.assertNotIn("Komari", report)
+            self.assertNotIn("离线", report)
+            self.assertNotIn("timeout", report)
+
     def test_formatted_message_escaping_and_balanced_html_across_chunks(self):
         mb = MessageBuilder()
         mb.bold("标题 <A & B>\n第二行 <C>")
@@ -1245,6 +1343,8 @@ class TelegramFormattingAndOutboxTests(unittest.TestCase):
 
             # A returns 195 GB in Nov; B crosses midnight into Dec and fails.
             def a_nov_query():
+                if wc.current.month == 12:
+                    raise m.CloudAPIError("new month retry failed")
                 wc.set(datetime(2026, 11, 30, 23, 59, 59, tzinfo=clock.APP_TZ))
                 return 195.0
 
@@ -1257,6 +1357,7 @@ class TelegramFormattingAndOutboxTests(unittest.TestCase):
                 values, errors = r._refresh_traffic()
 
             self.assertEqual(values, {})  # A belonged to Nov, not Dec!
+            self.assertIn("A", errors)
             self.assertIn("B", errors)
             # Stored row for A keeps its 2026-11 timestamp, so Dec latest_traffic does NOT see 195 GB!
             details = store.latest_traffic_details()

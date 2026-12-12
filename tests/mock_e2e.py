@@ -254,6 +254,8 @@ def s5_breaker_and_resume():
     sj.save(st)
     with patch.object(clock, "month_recovery_ready", return_value=True):
         r.month_reset()
+        r.tick()
+        r.wait_for_traffic_refresh(timeout=2.0)
         ticks(r)
     duty2 = steady_duty(sj)
     assert_one_running(fakes, duty2)
