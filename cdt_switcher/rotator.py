@@ -51,7 +51,12 @@ from .models import (
     _STATE_UI,
     _STEP_UI,
 )
-from .realtime_traffic import KOMARI_OFFLINE_ERROR, KomariTrafficClient, compute_next_state
+from .realtime_traffic import (
+    KOMARI_MISSING_ERROR,
+    KOMARI_OFFLINE_ERROR,
+    KomariTrafficClient,
+    compute_next_state,
+)
 from .web.snapshot import StatusSnapshotStore, build_snapshot
 from .storage import StateJson, StateStore
 from .telegram import FormattedMessage, MessageBuilder, TGClient, escape_html
@@ -92,6 +97,8 @@ class Rotator:
         self._service_probes: dict[str, tuple[bool, float]] = {}
         self._observation_fails: dict[str, int] = {}  # 每账号连续实例观测失败次数
         self._last_obs: dict[str, InstanceObs] = {}
+        self._stop_charging_at: dict[str, datetime] = {}
+        self._startup_missing: list[str] = []
         self._arrears: set = set()        # 欠费账号（内存态，月重置清空）
         self._cooldown: dict = {}         # 账号/特殊键 -> 退避截止 epoch
         self._target_backoff: dict = {}   # 目标账号 -> (连续失败次数, 退避截止 epoch)
@@ -423,14 +430,36 @@ class Rotator:
         if client is not None:
             client.close()
 
+    def _recent_stop_charging(self, name: str) -> bool:
+        confirmed = self._stop_charging_at.get(name)
+        if confirmed is None:
+            return False
+        age = (datetime.now(clock.APP_TZ) - confirmed).total_seconds()
+        return 0 <= age <= 3 * self.cfg.th.patrol_interval_sec
+
+    def _warn_realtime(self, name: str, warning: str) -> None:
+        if warning == KOMARI_MISSING_ERROR and self._recent_stop_charging(name):
+            return
+        LOGGER.warning("节点 %s %s", name, warning)
+        self._notify_throttled(
+            f"realtime-traffic-anomaly:{name}",
+            self.cfg.th.alert_repeat_interval_sec,
+            "切换异常",
+            f"节点 {self._account_label(name)} {warning}。",
+        )
+
     def realtime_traffic_job(self) -> None:
         """定时拉取 Komari 实时流量并按 UTC+8 自然月累加。"""
         if not self._realtime_traffic_enabled() or self._realtime_client is None:
             return
         try:
             with self._realtime_traffic_lock:
+                # 首轮巡检若被推迟，只保留最近一次采集仍然缺报的节点。
+                if not self._last_obs:
+                    self._startup_missing.clear()
                 try:
-                    samples = self._realtime_client.fetch_latest_status()
+                    invalid_uuids: set[str] = set()
+                    samples = self._realtime_client.fetch_latest_status(invalid_uuids=invalid_uuids)
                 except Exception as exc:
                     err = str(exc)
                     month = clock.current_month()
@@ -462,17 +491,15 @@ class Rotator:
                         counter_timezone=rt_cfg.counter_timezone,
                         stale_sec=rt_cfg.stale_sec,
                         max_rate_mbps=rt_cfg.max_rate_mbps,
+                        invalid_sample=ac.komari_uuid in invalid_uuids,
                     )
                     self.store.save_realtime_traffic(name, month, next_state)
                     rt_map[name] = next_state
-                    if warning:
-                        LOGGER.warning("节点 %s %s", name, warning)
-                        self._notify_throttled(
-                            f"realtime-traffic-anomaly:{name}",
-                            self.cfg.th.alert_repeat_interval_sec,
-                            "切换异常",
-                            f"节点 {self._account_label(name)} {warning}。",
-                        )
+                    # 启动时先采集再巡检。只延后缺报提醒，流量保护立即生效。
+                    if warning == KOMARI_MISSING_ERROR and not self._last_obs:
+                        self._startup_missing.append(name)
+                    elif warning:
+                        self._warn_realtime(name, warning)
 
                 state = self.sj.load()
                 duty = state.get("duty_account")
@@ -944,12 +971,22 @@ class Rotator:
                 self._service_probes.pop(name, None)
         if observed.instance_name and not self.cfg.accounts[name].instance_name:
             self._instance_names[name] = observed.instance_name
-        self._observed_at[name] = datetime.now(clock.APP_TZ).isoformat(timespec="seconds")
+        now = datetime.now(clock.APP_TZ)
+        self._observed_at[name] = now.isoformat(timespec="seconds")
+        # 实时采集与巡检并发，逐节点更新，避免将上一轮状态和本轮时间拼在一起。
+        if observed.obs == OBS_STOPPED_SC:
+            self._stop_charging_at[name] = now
+        else:
+            self._stop_charging_at.pop(name, None)
         return observed
 
     def _observe_all(self) -> dict:
         obs = {name: self._observe_one(name) for name in self.clients}
         self._last_obs = obs
+        if self._startup_missing:
+            for name in self._startup_missing:
+                self._warn_realtime(name, KOMARI_MISSING_ERROR)
+            self._startup_missing.clear()
         return obs
 
     def _account(self, obs: dict) -> None:
@@ -2220,11 +2257,12 @@ class Rotator:
     def _fmt_usd(amount: Decimal) -> str:
         return f"${amount:f}"
 
-    @staticmethod
     def _rt_error_for_display(
-        obs_state: Optional[str], rt_st: Optional[RealtimeTrafficState]
+        self, name: str, obs_state: Optional[str], rt_st: Optional[RealtimeTrafficState]
     ) -> Optional[str]:
         if rt_st is None or not rt_st.error:
+            return None
+        if rt_st.error == KOMARI_MISSING_ERROR and self._recent_stop_charging(name):
             return None
         if rt_st.error == KOMARI_OFFLINE_ERROR:
             if obs_state == OBS_RUNNING:
@@ -2838,7 +2876,7 @@ class Rotator:
                     warnings.append(warning)
             if name in traffic and g is None:
                 warnings.append(f"CDT 流量数据已过期（上次 {traffic[name]:.1f} GB）")
-            rt_err = self._rt_error_for_display(obs_state, rt_st)
+            rt_err = self._rt_error_for_display(name, obs_state, rt_st)
             if rt_err:
                 warnings.append(rt_err)
             if rt >= tmax:
@@ -2945,7 +2983,7 @@ class Rotator:
             obs_state = ob.get("last_observed")
             rt_st = rt_map.get(name) if rt_enabled else None
             rt_gb = reported_rt.get(name)
-            rt_err = self._rt_error_for_display(obs_state, rt_st)
+            rt_err = self._rt_error_for_display(name, obs_state, rt_st)
             is_duty = (name == duty)
             g = fresh.get(name)
             cdt_stale = name in traffic and g is None

@@ -34,7 +34,7 @@ from ..models import (
     STEP_T5,
     _REASON_UI,
 )
-from ..realtime_traffic import KOMARI_OFFLINE_ERROR
+from ..realtime_traffic import KOMARI_MISSING_ERROR, KOMARI_OFFLINE_ERROR
 
 LOGGER = logging.getLogger("cdt_switcher.status_snapshot")
 
@@ -595,6 +595,11 @@ def build_snapshot(
             raw_rt_err = rt_st.error if rt_st is not None else None
             if raw_rt_err == KOMARI_OFFLINE_ERROR and status != OBS_RUNNING:
                 raw_rt_err = None
+            if raw_rt_err == KOMARI_MISSING_ERROR and status == OBS_STOPPED_SC:
+                # ECS 状态可跨月沿用，不能套用流量样本的同月限制。
+                observed_dt = _parse_dt(obs_ts)
+                if observed_dt and 0 <= (ref_dt - observed_dt).total_seconds() <= stale_after_sec:
+                    raw_rt_err = None
             rt_err = _sanitize_error(
                 raw_rt_err,
                 secrets,
