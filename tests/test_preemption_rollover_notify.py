@@ -153,6 +153,116 @@ def poll_komari(r: m.Rotator, samples: dict[str, NodeTrafficSample]) -> None:
         r.realtime_traffic_job()
 
 
+class KomariMissingNodeTests(unittest.TestCase):
+    def test_cold_start_and_repeated_missing_standbys_do_not_use_alert_window(self):
+        with freeze_wall_clock(datetime(2026, 12, 29, 15, 44, tzinfo=clock.APP_TZ)) as wc:
+            r, cloud, store, _, tg = make_rt_world(self, account_names=("A", "B", "C", "D"))
+            cloud["B"].status = "Running"
+            cloud["B"].duty = True
+
+            def only_duty(gb):
+                return {"uuid-b": NodeTrafficSample("uuid-b", True, gb * GiB, 3600, wc.current.isoformat())}
+
+            # app._run collects counters before the very first ECS observation.
+            poll_komari(r, only_duty(10))
+            self.assertEqual(store.get_realtime_traffic("B", "2026-12").gb, 10)
+            self.assertEqual(tg.messages, [])
+            ticks(r)
+            assert_one_running(cloud, "B")
+            wc.advance(seconds=r.cfg.th.alert_repeat_interval_sec + 1)
+            with patch.object(rotator_mod.time, "time", return_value=wc.current.timestamp()):
+                r.tick()
+                poll_komari(r, only_duty(11))
+                self.assertEqual(store.get_realtime_traffic("B", "2026-12").gb, 11)
+                r._tg_check()
+                r._tg_traffic()
+                r.daily_report()
+                self.assertFalse(any("Komari 未返回" in msg for msg in tg.messages), tg.messages)
+                snap = build_snapshot(r, r._observed_at, wc.current.isoformat())
+                for acc in snap["accounts"]:
+                    self.assertIsNone(acc["realtime_traffic"]["error"], acc["key"])
+
+                tg.messages.clear()
+                cloud["A"].status = "Running"
+                r._observe_all()
+                poll_komari(r, only_duty(11))
+                poll_komari(r, only_duty(11))
+                self.assertEqual(len(tg.messages), 1)
+                self.assertIn("节点 A Komari 未返回", tg.messages[0])
+
+    def test_first_observation_releases_running_and_unknown_warnings(self):
+        r, cloud, _, _, tg = make_rt_world(self, account_names=("A", "B", "C"))
+        cloud["A"].status = "Running"
+        poll_komari(r, {})
+        self.assertEqual(tg.messages, [])
+        with patch.object(cloud["B"], "get_instance_obs", side_effect=m.CloudAPIError("timeout")):
+            r.tick()
+        alerts = [msg for msg in tg.messages if "Komari 未返回" in msg]
+        self.assertEqual(len(alerts), 2)
+        for name in ("A", "B"):
+            self.assertTrue(any(f"节点 {name} Komari 未返回" in msg for msg in alerts))
+
+    def test_recovered_sample_before_first_patrol_cancels_pending_warning(self):
+        r, cloud, _, _, tg = make_rt_world(self)
+        cloud["A"].status = "Running"
+        poll_komari(r, {})
+        sample = NodeTrafficSample("uuid-a", True, 0, 10, datetime.now(clock.APP_TZ).isoformat())
+        poll_komari(r, {"uuid-a": sample})
+        r.tick()
+        self.assertFalse(any("Komari 未返回" in msg for msg in tg.messages), tg.messages)
+
+    def test_stop_confirmation_survives_midnight_but_expires_if_patrol_stalls(self):
+        with freeze_wall_clock(datetime(2026, 11, 30, 23, 59, 55, tzinfo=clock.APP_TZ)) as wc:
+            r, _, _, _, tg = make_rt_world(self)
+            r._observe_all()
+            wc.advance(seconds=10)
+            poll_komari(r, {})
+            self.assertEqual(tg.messages, [])
+            snap = build_snapshot(r, r._observed_at, wc.current.isoformat())
+            self.assertIsNone(snap["accounts"][0]["realtime_traffic"]["error"])
+            wc.advance(seconds=3 * r.cfg.th.patrol_interval_sec)
+            snap = build_snapshot(r, r._observed_at, wc.current.isoformat())
+            self.assertIn("未返回", snap["accounts"][0]["realtime_traffic"]["error"])
+
+    def test_only_fresh_stop_charging_suppresses_missing_and_keeps_counters(self):
+        with freeze_wall_clock(datetime(2026, 12, 29, 16, 14, tzinfo=clock.APP_TZ)) as wc:
+            r, cloud, store, _, tg = make_rt_world(self, account_names=("A", "B", "C"))
+            r._observe_all()
+            poll_komari(r, {"uuid-a": NodeTrafficSample("uuid-a", True, 190 * GiB, 3600, wc.current.isoformat())})
+            poll_komari(r, {})
+            self.assertTrue(r._traffic_exceeded("A", {"A": 10}))
+            self.assertEqual(store.get_realtime_traffic("A", "2026-12").last_raw_bytes, 190 * GiB)
+            self.assertEqual(tg.messages, [])
+
+            cloud["B"].stopped_mode = "KeepCharging"
+            with patch.object(cloud["C"], "get_instance_obs", side_effect=m.CloudAPIError("timeout")):
+                r._observe_all()
+            poll_komari(r, {})
+            self.assertEqual(len(tg.messages), 2)
+            self.assertIn("节点 B Komari 未返回", tg.messages[0])
+            self.assertIn("节点 C Komari 未返回", tg.messages[1])
+            wc.advance(seconds=3 * r.cfg.th.patrol_interval_sec + 1)
+            poll_komari(r, {})
+            self.assertEqual(len(tg.messages), 3)
+            self.assertIn("节点 A Komari 未返回", tg.messages[-1])
+
+    def test_stopped_nodes_still_report_bad_samples_and_rpc_failure(self):
+        r, _, _, _, tg = make_rt_world(self)
+        r._observe_all()
+        resp = Mock(ok=True, json=lambda: {"result": {
+            "uuid-a": {"online": True, "net_total_up": "nan"},
+            "uuid-b": {"online": True, "net_total_up": 0, "time": "bad"},
+        }})
+        with patch.object(r._realtime_client._session, "post", return_value=resp):
+            r.realtime_traffic_job()
+        self.assertEqual(len(tg.messages), 2)
+        self.assertIn("节点 A", tg.messages[0])
+        self.assertIn("时间戳", tg.messages[1])
+        with patch.object(r._realtime_client, "fetch_latest_status", side_effect=m.CloudAPIError("timeout")):
+            r.realtime_traffic_job()
+        self.assertIn("实时流量源（Komari）查询失败", tg.messages[-1])
+
+
 class PreemptionAndHandoverTests(unittest.TestCase):
     def test_spot_warning_handover_and_restart_with_komari_persistence_lag(self):
         t0 = datetime(2026, 12, 3, 10, 0, 0, tzinfo=clock.APP_TZ)

@@ -15,6 +15,7 @@ from .models import CloudAPIError, LOGGER, RealtimeTrafficState
 _FRACTION_RE = re.compile(r"\.(\d+)")
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
 KOMARI_OFFLINE_ERROR = "Komari 节点离线"
+KOMARI_MISSING_ERROR = "Komari 未返回有效节点状态，请检查 UUID、访问权限和 Agent 上报"
 _REBOOT_JITTER_SEC = 30.0
 
 
@@ -57,6 +58,7 @@ def compute_next_state(
     counter_timezone: str,
     stale_sec: int,
     max_rate_mbps: float,
+    invalid_sample: bool = False,
 ) -> tuple[RealtimeTrafficState, Optional[str]]:
     """Use day-1 Agent counters to track the portion attributable to the UTC+8 month."""
     now_dt = now_dt.astimezone(clock.APP_TZ)
@@ -67,7 +69,9 @@ def compute_next_state(
         return replace(existing, attempted_at=attempted_at, error=reason), reason if warn else None
 
     if sample is None:
-        return unavailable("Komari 未返回有效节点状态，请检查 UUID、访问权限和 Agent 上报")
+        if invalid_sample:
+            return unavailable("Komari 节点状态格式或流量计数无效")
+        return unavailable(KOMARI_MISSING_ERROR)
     if not sample.online:
         return unavailable(KOMARI_OFFLINE_ERROR, warn=False)
     if sample.counter_mode not in (None, "agent"):
@@ -181,7 +185,7 @@ class KomariTrafficClient:
         text = f"{type(exc).__name__}: {exc}"
         return text.replace(self._api_key, "<redacted>") if self._api_key else text
 
-    def fetch_latest_status(self) -> dict[str, NodeTrafficSample]:
+    def fetch_latest_status(self, *, invalid_uuids: Optional[set[str]] = None) -> dict[str, NodeTrafficSample]:
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
@@ -246,6 +250,9 @@ class KomariTrafficClient:
                 sample_time=sample_time,
                 counter_mode=entry.get("traffic_cycle_mode"),
             )
+        # 区分重启后尚未上报的节点和 RPC 已返回但无法解析的节点。
+        if invalid_uuids is not None:
+            invalid_uuids.update(result.keys() - samples.keys())
         return samples
 
     def close(self) -> None:
